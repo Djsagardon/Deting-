@@ -6,8 +6,8 @@
       "type": "object",
       "properties": {
         "userId": { "type": "string", "description": "Firebase Auth UID" },
-        "memberId": { "type": "string", "description": "Unique Member ID" },
-        "publicUserId": { "type": "string", "description": "Public identifier" },
+        "memberId": { "type": "string", "description": "Unique immutable Bondly Member ID (e.g. BD979241)" },
+        "publicUserId": { "type": "string", "description": "Public identifier mirrored with memberId" },
         "displayName": { "type": "string", "description": "User display name" },
         "dob": { "type": "string", "description": "Date of birth string" },
         "age": { "type": "integer", "description": "User age in years (min 18)" },
@@ -19,12 +19,12 @@
         "maskedMobileNumber": { "type": "string", "description": "10-digit mobile number" },
         "isMobileVerified": { "type": "boolean", "description": "True if confirmed" },
         "mobileConfirmationStatus": { "type": "string", "enum": ["unconfirmed", "in_app_confirmed", "verified"] },
-        "profilePhotoUrls": { "type": "array", "description": "Photo URLs" },
-        "totalPhotoCount": { "type": "integer", "description": "Total photo count" },
+        "profilePhotoUrls": { "type": "array", "description": "Up to 5 ImgBB profile photo URLs" },
+        "totalPhotoCount": { "type": "integer", "description": "Total photo count (0-5)" },
         "datingPreference": { "type": "string", "description": "Dating preference" },
         "rulesAccepted": { "type": "boolean", "description": "Community rules accepted" },
         "profileCompleted": { "type": "boolean", "description": "Onboarding completion status" },
-        "verificationStatus": { "type": "string", "description": "Account verification status" },
+        "verificationStatus": { "type": "string", "enum": ["unverified", "pending", "verified", "rejected"] },
         "accountStatus": { "type": "string", "enum": ["active", "suspended", "banned"] },
         "allowCallsFrom": { "type": "string", "enum": ["matches", "everyone", "nobody"] },
         "showOnlineStatus": { "type": "boolean", "description": "Show online indicator" },
@@ -39,7 +39,7 @@
         "updatedAt": { "type": "string", "format": "date-time" },
         "lastActiveAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["userId", "displayName"]
+      "required": ["userId"]
     },
     "NotificationItem": {
       "title": "NotificationItem",
@@ -50,13 +50,28 @@
         "userId": { "type": "string" },
         "title": { "type": "string" },
         "message": { "type": "string" },
-        "type": { "type": "string" },
+        "type": {
+          "type": "string",
+          "enum": [
+            "match_request",
+            "match_accepted",
+            "match",
+            "chat",
+            "message",
+            "call",
+            "voice_call",
+            "video_call",
+            "admin_announcement",
+            "system",
+            "safety"
+          ]
+        },
         "targetId": { "type": "string" },
         "senderName": { "type": "string" },
         "senderPhotoUrl": { "type": "string" },
         "read": { "type": "boolean" },
         "delivered": { "type": "boolean" },
-        "deliveryStatus": { "type": "string" },
+        "deliveryStatus": { "type": "string", "enum": ["saved", "queued", "delivered", "read"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "deliveredAt": { "type": "string", "format": "date-time" },
         "readAt": { "type": "string", "format": "date-time" }
@@ -82,11 +97,56 @@
         "isOnline": { "type": "boolean" },
         "lastActiveAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["userId", "displayName"]
+      "required": ["userId"]
+    },
+    "Rejection": {
+      "title": "Rejection",
+      "description": "48-hour discovery pass record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "rejectorUid": { "type": "string" },
+        "rejectedUid": { "type": "string" },
+        "rejectedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["rejectorUid", "rejectedUid"]
+    },
+    "MatchRequest": {
+      "title": "MatchRequest",
+      "description": "Directed interest or match request between two users",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "senderId": { "type": "string" },
+        "receiverId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "senderPhotoUrl": { "type": "string" },
+        "senderAge": { "type": "integer" },
+        "senderCity": { "type": "string" },
+        "senderBio": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderId", "receiverId", "status"]
+    },
+    "Like": {
+      "title": "Like",
+      "description": "Discovery like or super-like record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "fromUserId": { "type": "string" },
+        "toUserId": { "type": "string" },
+        "type": { "type": "string", "enum": ["like", "super_like", "superlike"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUserId", "toUserId"]
     },
     "Match": {
       "title": "Match",
-      "description": "Confirmed match between two users",
+      "description": "Confirmed mutual match or admin direct channel between two users",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
@@ -114,7 +174,7 @@
         "senderId": { "type": "string" },
         "text": { "type": "string" },
         "imageUrl": { "type": "string" },
-        "status": { "type": "string" },
+        "status": { "type": "string", "enum": ["sending", "sent", "delivered", "seen"] },
         "deletedForEveryone": { "type": "boolean" },
         "deletedFor": { "type": "array" },
         "localTimestamp": { "type": "integer" },
@@ -139,7 +199,10 @@
         "receiverPhotoUrl": { "type": "string" },
         "channelName": { "type": "string" },
         "callType": { "type": "string", "enum": ["voice", "video"] },
-        "status": { "type": "string", "enum": ["ringing", "accepted", "rejected", "ended", "busy", "timeout", "failed"] },
+        "status": {
+          "type": "string",
+          "enum": ["ringing", "accepted", "active", "rejected", "ended", "missed", "busy", "timeout", "failed"]
+        },
         "offer": { "type": "object" },
         "answer": { "type": "object" },
         "durationSeconds": { "type": "integer" },
@@ -149,9 +212,86 @@
       },
       "required": ["callerUid", "receiverUid", "callType", "status"]
     },
+    "IceCandidateModel": {
+      "title": "IceCandidateModel",
+      "description": "WebRTC ICE candidate for peer connection negotiation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "sdpMid": { "type": "string" },
+        "sdpMLineIndex": { "type": "integer" },
+        "sdp": { "type": "string" },
+        "serverUrl": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sdp"]
+    },
+    "Block": {
+      "title": "Block",
+      "description": "User block record preventing discovery, messaging, and calling",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "blockerUid": { "type": "string" },
+        "blockedUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["blockerUid", "blockedUid"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "Confidential safety moderation report reviewed exclusively by admins",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "reporterUid": { "type": "string" },
+        "reportedUid": { "type": "string" },
+        "reportedName": { "type": "string" },
+        "reportedPhotoUrl": { "type": "string" },
+        "reportedPublicId": { "type": "string" },
+        "reason": { "type": "string" },
+        "reasons": { "type": "array" },
+        "details": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "under_review", "resolved", "dismissed"] },
+        "adminNotes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterUid", "reportedUid", "status"]
+    },
+    "UserSession": {
+      "title": "UserSession",
+      "description": "Active foreground session analytics log",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string" },
+        "userId": { "type": "string" },
+        "userGender": { "type": "string" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "endedAt": { "type": "string", "format": "date-time" },
+        "durationSeconds": { "type": "integer" },
+        "dateString": { "type": "string" }
+      },
+      "required": ["userId", "durationSeconds"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Append-only audit trail of administrative moderation and broadcast actions",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "action": { "type": "string" },
+        "targetUserId": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "action"]
+    },
     "AdminBroadcast": {
       "title": "AdminBroadcast",
-      "description": "System or admin broadcast notification announcement",
+      "description": "Official admin broadcast announcement dispatched via backend Cloud Functions",
       "type": "object",
       "properties": {
         "broadcastId": { "type": "string" },
@@ -161,23 +301,49 @@
         "message": { "type": "string" },
         "targetAudience": { "type": "string", "enum": ["all", "selected", "single"] },
         "targetUserIds": { "type": "array" },
-        "status": { "type": "string", "enum": ["published", "archived", "draft"] },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "status": { "type": "string", "enum": ["draft", "published", "sent", "archived"] },
+        "recipientCount": { "type": "integer" },
+        "pushSuccessCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "sentAt": { "type": "string", "format": "date-time" }
       },
       "required": ["adminUid", "title", "message", "targetAudience"]
+    },
+    "AdminAllowlistEntry": {
+      "title": "AdminAllowlistEntry",
+      "description": "Server-managed administrator UID allowlist entry (never client-writable)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["active"]
+    },
+    "AdminStats": {
+      "title": "AdminStats",
+      "description": "Server-aggregated platform analytics counters readable only by admins",
+      "type": "object",
+      "properties": {
+        "totalUsers": { "type": "integer" },
+        "activeUsers24h": { "type": "integer" },
+        "totalMatches": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
     }
   },
   "firestore": {
     "/users/{userId}": {
-      "schema": "UserProfile",
+      "schema": { "$ref": "#/entities/UserProfile" },
       "description": "User profiles collection"
     },
     "/users/{userId}/notifications/{notificationId}": {
-      "schema": "NotificationItem",
+      "schema": { "$ref": "#/entities/NotificationItem" },
       "description": "User notifications inbox"
     },
     "/public_user_index/{publicId}": {
-      "schema": "PublicUserIndex",
+      "schema": { "$ref": "#/entities/PublicUserIndex" },
       "description": "Public Member ID lookup index"
     },
     "/rejections/{rejectionId}": {
@@ -193,15 +359,15 @@
       "description": "Likes and discovery interest records"
     },
     "/matches/{matchId}": {
-      "schema": "Match",
-      "description": "Active matches collection"
+      "schema": { "$ref": "#/entities/Match" },
+      "description": "Confirmed matches and admin direct channels"
     },
     "/matches/{matchId}/messages/{messageId}": {
-      "schema": "ChatMessage",
+      "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "Match chat messages subcollection"
     },
     "/calls/{callId}": {
-      "schema": "CallSession",
+      "schema": { "$ref": "#/entities/CallSession" },
       "description": "WebRTC P2P signaling session"
     },
     "/calls/{callId}/callerCandidates/{candidateId}": {
@@ -226,11 +392,23 @@
     },
     "/admin_audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/AdminAuditLog" },
-      "description": "Admin actions audit log"
+      "description": "Append-only admin actions audit log"
     },
     "/broadcasts/{broadcastId}": {
-      "schema": "AdminBroadcast",
+      "schema": { "$ref": "#/entities/AdminBroadcast" },
       "description": "Admin broadcast announcements"
+    },
+    "/admin_broadcasts/{broadcastId}": {
+      "schema": { "$ref": "#/entities/AdminBroadcast" },
+      "description": "Alias admin broadcast announcements collection"
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminAllowlistEntry" },
+      "description": "Server-managed admin allowlist (inaccessible to client writes)"
+    },
+    "/admin_stats/{statId}": {
+      "schema": { "$ref": "#/entities/AdminStats" },
+      "description": "Server-managed platform analytics counters"
     }
   }
 }
