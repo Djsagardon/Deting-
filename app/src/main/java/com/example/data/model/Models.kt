@@ -95,8 +95,12 @@ data class CallSession(
     val offer: Map<String, String>? = null, // type: "offer", sdp: "..."
     val answer: Map<String, String>? = null, // type: "answer", sdp: "..."
     val durationSeconds: Int = 0,
+    val callConnected: Boolean = false,
+    val quotaConsumed: Boolean = false,
+    val quotaConsumedDateKey: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val acceptedAt: Timestamp? = null,
+    @ServerTimestamp val connectedAt: Timestamp? = null,
     @ServerTimestamp val endedAt: Timestamp? = null
 ) {
     val startedAt: Timestamp? get() = createdAt
@@ -125,8 +129,25 @@ data class Match(
     val lastMessage: String = "",
     val lastMessageSenderId: String = "",
     val lastMessageTimestamp: Timestamp? = null,
+    val unreadCounts: Map<String, Int> = emptyMap(),
     @ServerTimestamp val createdAt: Timestamp? = null
-)
+) {
+    fun unreadCountFor(uid: String): Int = (unreadCounts[uid] ?: 0).coerceAtLeast(0)
+
+    fun hasRealMessage(): Boolean {
+        return lastMessage.isNotBlank() &&
+            lastMessageSenderId.isNotBlank() &&
+            lastMessageSenderId != "system" &&
+            lastMessage != "It's a match! Say hello 🎉" &&
+            lastMessage != "Start a conversation"
+    }
+
+    fun sortTimestampMillis(): Long {
+        val msgMillis = lastMessageTimestamp?.toDate()?.time ?: 0L
+        val createdMillis = createdAt?.toDate()?.time ?: 0L
+        return maxOf(msgMillis, createdMillis)
+    }
+}
 
 @IgnoreExtraProperties
 data class MatchRequest(
@@ -194,10 +215,11 @@ data class NotificationItem(
     val userId: String = "",
     val title: String = "",
     val message: String = "",
-    val type: String = "system", // "match_request", "match_accepted", "chat", "call", "admin_announcement", "safety"
+    val type: String = "system", // "match_request", "match_accepted", "match_rejected", "chat", "call", "admin_announcement", "safety"
     val targetId: String = "",
     val senderName: String = "",
     val senderPhotoUrl: String = "",
+    val actionStatus: String = "", // "", "pending", "accepted", "rejected"
     val read: Boolean = false,
     val delivered: Boolean = false,
     val deliveryStatus: String = "saved", // "saved", "queued", "delivered", "read"
@@ -266,3 +288,73 @@ data class AdminAuditLog(
     val details: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null
 )
+
+data class DailyUsageQuota(
+    val dateKey: String = "",
+    val messagesSent: Int = 0,
+    val dailyMessageLimit: Int = 20,
+    val connectedCallsCount: Int = 0,
+    val dailyCallLimit: Int = 1,
+    val discoverImpressionsCount: Int = 0,
+    val dailyDiscoverLimit: Int = 10,
+    val countedCallIds: List<String> = emptyList(),
+    val isUnlimited: Boolean = false
+) {
+    val remainingMessages: Int
+        get() = if (isUnlimited) Int.MAX_VALUE else (dailyMessageLimit - messagesSent).coerceAtLeast(0)
+    val remainingCalls: Int
+        get() = if (isUnlimited) Int.MAX_VALUE else (dailyCallLimit - connectedCallsCount).coerceAtLeast(0)
+    val remainingDiscoverImpressions: Int
+        get() = if (isUnlimited) Int.MAX_VALUE else (dailyDiscoverLimit - discoverImpressionsCount).coerceAtLeast(0)
+}
+
+data class DiscoverBatchResult(
+    val profiles: List<UserProfile> = emptyList(),
+    val remainingDailyImpressions: Int = 10,
+    val dailyLimit: Int = 10,
+    val usedToday: Int = 0,
+    val limitReached: Boolean = false,
+    val dateKey: String = "",
+    val isUnlimited: Boolean = false,
+    val message: String = ""
+)
+
+data class MemberSearchResult(
+    val found: Boolean = false,
+    val isSelf: Boolean = false,
+    val profile: UserProfile? = null,
+    val isMatched: Boolean = false,
+    val matchId: String = "",
+    val sentRequestStatus: String = "",
+    val receivedRequestStatus: String = "",
+    val message: String = ""
+)
+
+data class DailyCallEligibility(
+    val allowed: Boolean = false,
+    val connectedCallsToday: Int = 0,
+    val dailyLimit: Int = 1,
+    val remainingCalls: Int = 0,
+    val isUnlimited: Boolean = false,
+    val dateKey: String = "",
+    val reason: String = ""
+)
+
+data class AdminDashboardStats(
+    val totalUsers: Long = 0L,
+    val activeUsers: Long = 0L,
+    val completedProfiles: Long = 0L,
+    val incompleteProfiles: Long = 0L,
+    val maleCount: Long = 0L,
+    val femaleCount: Long = 0L,
+    val matchesCount: Long = 0L,
+    val pendingReportsCount: Long = 0L,
+    val activeCallsCount: Long = 0L
+)
+
+data class AdminUsersPage(
+    val users: List<UserProfile> = emptyList(),
+    val lastDocumentId: String? = null,
+    val hasMore: Boolean = false
+)
+

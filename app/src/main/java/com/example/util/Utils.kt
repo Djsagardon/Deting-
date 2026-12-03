@@ -109,3 +109,76 @@ object UserLevelManager {
         }
     }
 }
+
+object AsiaKolkataTime {
+    private val IST_ZONE = java.util.TimeZone.getTimeZone("Asia/Kolkata")
+
+    fun todayDateKey(nowMillis: Long = System.currentTimeMillis()): String {
+        val formatter = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
+            timeZone = IST_ZONE
+        }
+        return formatter.format(java.util.Date(nowMillis))
+    }
+
+    fun formatRelativeMessageTime(timestamp: com.google.firebase.Timestamp?, nowMillis: Long = System.currentTimeMillis()): String {
+        val date = timestamp?.toDate() ?: return ""
+        val calNow = java.util.Calendar.getInstance(IST_ZONE).apply { timeInMillis = nowMillis }
+        val calMsg = java.util.Calendar.getInstance(IST_ZONE).apply { time = date }
+
+        val sameYear = calNow.get(java.util.Calendar.YEAR) == calMsg.get(java.util.Calendar.YEAR)
+        val sameDay = sameYear && calNow.get(java.util.Calendar.DAY_OF_YEAR) == calMsg.get(java.util.Calendar.DAY_OF_YEAR)
+
+        if (sameDay) {
+            return java.text.SimpleDateFormat("h:mm a", java.util.Locale.US).apply {
+                timeZone = IST_ZONE
+            }.format(date)
+        }
+
+        val calYesterday = java.util.Calendar.getInstance(IST_ZONE).apply {
+            timeInMillis = nowMillis
+            add(java.util.Calendar.DAY_OF_YEAR, -1)
+        }
+        val isYesterday = calYesterday.get(java.util.Calendar.YEAR) == calMsg.get(java.util.Calendar.YEAR) &&
+            calYesterday.get(java.util.Calendar.DAY_OF_YEAR) == calMsg.get(java.util.Calendar.DAY_OF_YEAR)
+        if (isYesterday) {
+            return "Yesterday"
+        }
+
+        val pattern = if (sameYear) "dd MMM" else "dd MMM yyyy"
+        return java.text.SimpleDateFormat(pattern, java.util.Locale.US).apply {
+            timeZone = IST_ZONE
+        }.format(date)
+    }
+}
+
+object GenderDiscoveryPolicy {
+    fun normalizeGenderCategory(rawGender: String?): String {
+        return when (rawGender?.trim()?.lowercase(java.util.Locale.ROOT)) {
+            "male", "man", "men", "m" -> "male"
+            "female", "woman", "women", "f" -> "female"
+            else -> ""
+        }
+    }
+
+    /**
+     * Strict Bondly Discover gender policy:
+     * Male users discover eligible Female profiles; Female users discover eligible Male profiles.
+     * Blank or invalid genders return an empty list and are excluded from Discover.
+     */
+    fun allowedTargetGendersFor(viewerGender: String?): List<String> {
+        return when (normalizeGenderCategory(viewerGender)) {
+            "male" -> listOf("Female", "Woman", "female", "woman", "FEMALE", "WOMAN")
+            "female" -> listOf("Male", "Man", "male", "man", "MALE", "MAN")
+            else -> emptyList()
+        }
+    }
+
+    fun isEligibleDiscoverGender(viewerGender: String?, candidateGender: String?): Boolean {
+        val viewer = normalizeGenderCategory(viewerGender)
+        val candidate = normalizeGenderCategory(candidateGender)
+        if (viewer.isEmpty() || candidate.isEmpty()) return false
+        return (viewer == "male" && candidate == "female") ||
+            (viewer == "female" && candidate == "male")
+    }
+}
+

@@ -45,6 +45,11 @@ fun SettingsScreen(
     onSignOut: () -> Unit
 ) {
     var showSignOutDialog by remember { mutableStateOf(false) }
+    var isVerifiedAdmin by remember(currentUserId) { mutableStateOf(false) }
+
+    LaunchedEffect(currentUserId) {
+        isVerifiedAdmin = repository.checkIsAdmin(currentUserId)
+    }
 
     Scaffold(
         topBar = {
@@ -163,6 +168,29 @@ fun SettingsScreen(
                             iconTint = BondlyGold,
                             onClick = onNavigateToHelp
                         )
+                    }
+                }
+            }
+
+            if (isVerifiedAdmin) {
+                item {
+                    SectionHeader("Administration")
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Card(
+                        shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.cardColors(containerColor = CharcoalCard),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, BondlyGold.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth().testTag("settings_admin_card")
+                    ) {
+                        Column {
+                            SettingsNavigationRow(
+                                title = "Admin Dashboard",
+                                subtitle = "Manage members, stats, reports, and announcements",
+                                icon = Icons.Filled.AdminPanelSettings,
+                                iconTint = BondlyGold,
+                                onClick = onNavigateToAdmin
+                            )
+                        }
                     }
                 }
             }

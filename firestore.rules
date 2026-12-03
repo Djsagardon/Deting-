@@ -165,12 +165,49 @@ service cloud.firestore {
         optionalTimestamp(data, 'lastActiveAt');
     }
 
+    function hasNoPrivateFields(data) {
+      return !data.keys().hasAny([
+        'maskedMobileNumber', 'mobileNumber', 'phoneNumber', 'phone',
+        'fcmTokens', 'email', 'dob'
+      ]);
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.userId == userId &&
+        hasNoPrivateFields(data) &&
+        optionalString(data, 'memberId', 40) &&
+        optionalString(data, 'publicUserId', 40) &&
+        optionalString(data, 'displayName', 80) &&
+        optionalIntRange(data, 'age', 0, 120) &&
+        optionalString(data, 'bio', 1000) &&
+        optionalString(data, 'gender', 40) &&
+        optionalStringList(data, 'interests', 30) &&
+        optionalString(data, 'city', 80) &&
+        optionalString(data, 'state', 80) &&
+        optionalStringList(data, 'profilePhotoUrls', 5) &&
+        optionalString(data, 'photoUrl', 1000) &&
+        optionalIntRange(data, 'totalPhotoCount', 0, 5) &&
+        optionalString(data, 'datingPreference', 40) &&
+        optionalBool(data, 'profileCompleted') &&
+        (!('verificationStatus' in data) || data.verificationStatus == null ||
+          data.verificationStatus in ['unverified', 'pending', 'verified', 'rejected']) &&
+        (!('accountStatus' in data) || data.accountStatus == null ||
+          data.accountStatus in ['active', 'suspended', 'banned']) &&
+        optionalBool(data, 'showOnlineStatus') &&
+        optionalBool(data, 'isOnline') &&
+        optionalIntRange(data, 'userLevel', 1, 100) &&
+        (!('role' in data) || data.role == null || data.role in ['user', 'admin']) &&
+        optionalTimestamp(data, 'createdAt') &&
+        optionalTimestamp(data, 'updatedAt') &&
+        optionalTimestamp(data, 'lastActiveAt');
+    }
+
     function isValidNotification(data, targetUserId) {
       return data.userId == targetUserId &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
         data.message is string && data.message.size() >= 1 && data.message.size() <= 2000 &&
         data.type is string && data.type in [
-          'match_request', 'match_accepted', 'match',
+          'match_request', 'match_accepted', 'match_rejected', 'match',
           'chat', 'message',
           'call', 'voice_call', 'video_call',
           'admin_announcement', 'system', 'safety'
@@ -183,6 +220,8 @@ service cloud.firestore {
         optionalBool(data, 'delivered') &&
         (!('deliveryStatus' in data) || data.deliveryStatus == null ||
           data.deliveryStatus in ['saved', 'queued', 'delivered', 'read']) &&
+        (!('actionStatus' in data) || data.actionStatus == null ||
+          data.actionStatus in ['pending', 'accepted', 'rejected']) &&
         optionalTimestamp(data, 'createdAt') &&
         optionalTimestamp(data, 'deliveredAt') &&
         optionalTimestamp(data, 'readAt');
@@ -190,6 +229,7 @@ service cloud.firestore {
 
     function isValidPublicUserIndex(data) {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        hasNoPrivateFields(data) &&
         optionalString(data, 'memberId', 40) &&
         optionalString(data, 'publicUserId', 40) &&
         optionalString(data, 'displayName', 80) &&
@@ -201,6 +241,8 @@ service cloud.firestore {
         optionalIntRange(data, 'age', 0, 120) &&
         optionalString(data, 'photoUrl', 1000) &&
         optionalBool(data, 'isOnline') &&
+        optionalBool(data, 'showOnlineStatus') &&
+        optionalBool(data, 'profileCompleted') &&
         optionalTimestamp(data, 'lastActiveAt');
     }
 
@@ -251,6 +293,7 @@ service cloud.firestore {
         optionalString(data, 'lastMessage', 2000) &&
         optionalString(data, 'lastMessageSenderId', 128) &&
         optionalTimestamp(data, 'lastMessageTimestamp') &&
+        (!('unreadCounts' in data) || data.unreadCounts == null || (data.unreadCounts is map && data.unreadCounts.size() <= 4)) &&
         optionalTimestamp(data, 'createdAt');
     }
 
@@ -290,6 +333,10 @@ service cloud.firestore {
         (!('offer' in data) || data.offer == null || (data.offer is map && data.offer.size() <= 4)) &&
         (!('answer' in data) || data.answer == null || (data.answer is map && data.answer.size() <= 4)) &&
         optionalIntRange(data, 'durationSeconds', 0, 86400) &&
+        optionalBool(data, 'quotaConsumed') &&
+        optionalString(data, 'quotaConsumedDateKey', 16) &&
+        optionalBool(data, 'callConnected') &&
+        optionalTimestamp(data, 'connectedAt') &&
         optionalTimestamp(data, 'createdAt') &&
         optionalTimestamp(data, 'acceptedAt') &&
         optionalTimestamp(data, 'endedAt');
@@ -419,10 +466,10 @@ service cloud.firestore {
         );
       }
 
-      // Authenticated users can read profiles for discovery, Member ID search, and matching.
-      // Note: See Compatibility Report for migrating private fields (mobile, fcmTokens)
-      // to a separate /users/{uid}/private/account document in a future app release.
-      allow read: if isAuthenticated();
+      // Strictly private: only the account owner or verified admins can read /users/{userId}
+      // (contains private mobile number, DOB, FCM tokens).
+      // Public discovery & Member ID lookups use /public_profiles and /public_user_index.
+      allow read: if isOwner(userId) || isAdmin();
 
       // Users can only create their own document; cannot self-assign admin, premium, verified, or banned status.
       allow create: if isValidId(userId) &&
@@ -456,6 +503,30 @@ service cloud.firestore {
       allow delete: if isOwner(userId) || isAdmin();
 
       // -----------------------------------------------------------------------
+      // Private Account Details Subcollection (Mobile, Verification, Tokens)
+      // -----------------------------------------------------------------------
+      match /private/{docId} {
+        allow read, write: if isOwner(userId) || isAdmin();
+      }
+
+      // -----------------------------------------------------------------------
+      // Server-Managed Daily Quotas (Messages, Calls, Discover Impressions)
+      // Asia/Kolkata calendar-day reset — clients can READ own quota, NEVER write.
+      // -----------------------------------------------------------------------
+      match /daily_usage/{dateKey} {
+        allow read: if isOwner(userId) || isAdmin();
+        allow write: if false;
+      }
+
+      // -----------------------------------------------------------------------
+      // Server-Managed Discover Rotation History
+      // -----------------------------------------------------------------------
+      match /discover_history/{targetUid} {
+        allow read: if isOwner(userId) || isAdmin();
+        allow write: if false;
+      }
+
+      // -----------------------------------------------------------------------
       // User In-App Notifications Subcollection
       // -----------------------------------------------------------------------
       match /notifications/{notificationId} {
@@ -465,6 +536,7 @@ service cloud.firestore {
         // Notification creation rules:
         // - 'admin_announcement' & 'system': verified Admins (or Backend Admin SDK) ONLY.
         // - 'match_request': active non-blocked sender who has created match_requests/{sender}_{target}.
+        // - 'match_rejected': recipient who rejected match_requests/{sender}_{rejector}.
         // - 'match_accepted', 'match': owner or matched peer (not blocked).
         // - 'chat', 'message', 'call', 'voice_call', 'video_call': matched peer (not blocked).
         // - 'safety': owner or verified Admin.
@@ -481,6 +553,12 @@ service cloud.firestore {
                   request.auth.uid != userId &&
                   !isBlockedPair(request.auth.uid, userId) &&
                   exists(/databases/$(database)/documents/match_requests/$(request.auth.uid + '_' + userId))
+                ) ||
+                (
+                  incoming().type == 'match_rejected' &&
+                  request.auth.uid != userId &&
+                  exists(/databases/$(database)/documents/match_requests/$(userId + '_' + request.auth.uid)) &&
+                  get(/databases/$(database)/documents/match_requests/$(userId + '_' + request.auth.uid)).data.status == 'rejected'
                 ) ||
                 (
                   incoming().type in ['match_accepted', 'match'] &&
@@ -503,13 +581,13 @@ service cloud.firestore {
             )
           );
 
-        // Recipient can ONLY update delivery/read receipt fields; cannot edit title, message, type, or sender.
+        // Recipient can ONLY update delivery/read/actionStatus receipt fields; cannot edit title, message, type, or sender.
         allow update: if isValidNotification(incoming(), userId) && (
           (
             isOwner(userId) &&
             resource != null &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'read', 'delivered', 'deliveryStatus', 'readAt', 'deliveredAt'
+              'read', 'delivered', 'deliveryStatus', 'readAt', 'deliveredAt', 'actionStatus'
             ])
           ) || isAdmin()
         );
@@ -520,7 +598,86 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 2. Public User Search Index (Member ID Lookups)
+    // 1B. Approved Public Profiles (Zero Private Fields — Discover & Profile View)
+    // =========================================================================
+
+    match /public_profiles/{userId} {
+      function publicPrivilegedFieldsProtected() {
+        return (!('role' in incoming()) ||
+            ('role' in existing() && incoming().role == existing().role) ||
+            (!('role' in existing()) && incoming().role == 'user')) &&
+          (!('accountStatus' in incoming()) ||
+            ('accountStatus' in existing() && incoming().accountStatus == existing().accountStatus) ||
+            (!('accountStatus' in existing()) && incoming().accountStatus == 'active')) &&
+          (!('verificationStatus' in incoming()) ||
+            ('verificationStatus' in existing() && incoming().verificationStatus == existing().verificationStatus) ||
+            (!('verificationStatus' in existing()) && incoming().verificationStatus == 'unverified'));
+      }
+
+      function publicMemberIdImmutableOnceSet() {
+        return (
+          !incoming().diff(existing()).affectedKeys().hasAny(['memberId']) ||
+          !('memberId' in existing()) ||
+          existing().memberId == null ||
+          existing().memberId == ''
+        ) && (
+          !incoming().diff(existing()).affectedKeys().hasAny(['publicUserId']) ||
+          !('publicUserId' in existing()) ||
+          existing().publicUserId == null ||
+          existing().publicUserId == ''
+        );
+      }
+
+      // Authenticated users may read approved public profiles (phone numbers & private fields strictly excluded).
+      allow read: if isAuthenticated();
+
+      allow create: if isValidId(userId) &&
+        isValidPublicProfile(incoming(), userId) &&
+        (
+          (
+            isOwner(userId) &&
+            (!('role' in incoming()) || incoming().role == 'user' || isAdmin()) &&
+            (!('accountStatus' in incoming()) || incoming().accountStatus == 'active' || isAdmin()) &&
+            (!('verificationStatus' in incoming()) || incoming().verificationStatus == 'unverified' || isAdmin())
+          ) || isAdmin()
+        );
+
+      allow update: if isValidPublicProfile(incoming(), userId) && (
+        (
+          isOwner(userId) &&
+          resource != null &&
+          (!('accountStatus' in existing()) || existing().accountStatus == 'active') &&
+          incoming().userId == existing().userId &&
+          publicPrivilegedFieldsProtected() &&
+          publicMemberIdImmutableOnceSet()
+        ) || isAdmin()
+      );
+
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // =========================================================================
+    // 1C. Permanent Member ID Uniqueness Registry (Immutable Once Claimed)
+    // =========================================================================
+
+    match /member_ids/{memberId} {
+      allow get: if isAuthenticated();
+      allow list: if isAdmin();
+
+      allow create: if isAuthenticated() &&
+        isActiveAccount() &&
+        memberId.matches('^BD[0-9]{6,8}$') &&
+        incoming().memberId == memberId &&
+        incoming().userId == request.auth.uid &&
+        !exists(/databases/$(database)/documents/member_ids/$(memberId));
+
+      // Member IDs are permanent and immutable once allocated.
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // 2. Public User Search Index (Member ID Lookups — Zero Private Fields)
     // =========================================================================
 
     match /public_user_index/{publicId} {
@@ -732,7 +889,7 @@ service cloud.firestore {
           !isBlockedPair(existing().user1Id, existing().user2Id) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'lastMessage', 'lastMessageSenderId', 'lastMessageTimestamp',
-            'user1Name', 'user2Name', 'user1Photo', 'user2Photo'
+            'user1Name', 'user2Name', 'user1Photo', 'user2Photo', 'unreadCounts'
           ]) &&
           incoming().user1Id == existing().user1Id &&
           incoming().user2Id == existing().user2Id &&
@@ -770,18 +927,10 @@ service cloud.firestore {
         // Only confirmed match participants or verified admins can read messages.
         allow read: if isAuthenticated() && (isParentMatchParticipant() || isAdmin());
 
-        // Only active match participant (not blocked) or admin can send messages.
-        // Sender cannot spoof senderId or forge already-seen/deleted status on creation.
-        allow create: if isValidId(messageId) &&
-          isAuthenticated() &&
-          isValidChatMessage(incoming(), matchId) &&
-          incoming().senderId == request.auth.uid &&
-          (!('status' in incoming()) || incoming().status in ['sending', 'sent']) &&
-          (!('deletedForEveryone' in incoming()) || incoming().deletedForEveryone == false) &&
-          (
-            isAdmin() ||
-            (isActiveAccount() && isParentMatchParticipant() && !isParentMatchBlocked())
-          );
+        // Direct client message creation is DISABLED so no client can bypass the
+        // server-enforced 20 messages/day Asia/Kolkata quota.
+        // All messages are created atomically via the trusted sendChatMessage Cloud Function (Admin SDK).
+        allow create: if false;
 
         // Action-based message updates:
         // 1. Delivery/Seen receipts: recipient ONLY (senderId != auth.uid), status -> delivered/seen.
@@ -864,6 +1013,8 @@ service cloud.firestore {
         isValidCallSession(incoming()) &&
         incoming().callerUid == request.auth.uid &&
         incoming().status == 'ringing' &&
+        (!('quotaConsumed' in incoming()) || incoming().quotaConsumed == false) &&
+        (!('callConnected' in incoming()) || incoming().callConnected == false) &&
         (
           isAdmin() ||
           (

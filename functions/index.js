@@ -1,29 +1,28 @@
 /**
- * Bondly Secure Backend Notification & Broadcast Cloud Functions (Gen 2)
+ * Bondly Secure Backend Cloud Functions (Gen 2)
  *
- * All Firebase Cloud Messaging (FCM) pushes are dispatched exclusively from
- * this trusted server environment using Firebase Admin SDK — never from the
- * Android client APK.
- *
- * Covered Workflows:
- * 1. onNotificationCreated  — Dispatches FCM push whenever a valid in-app
- *    notification is created under users/{userId}/notifications/{notificationId}
- *    (covers match requests, match accepted, incoming calls, and admin custom messages).
- * 2. onChatMessageCreated   — Verifies match membership & blocks, creates an
- *    inbox notification for the recipient, and dispatches an FCM push notification.
- * 3. onMatchCreated         — Sends push confirmation if not already triggered.
- * 4. onAdminBroadcastCreated — Fans out broadcasts/{broadcastId} to 'all',
- *    'selected', or 'single' recipients in safe Firestore batches + FCM multicast.
- * 5. sendAdminBroadcast     — HTTPS Callable endpoint for Admin Dashboard
- *    broadcast creation with server-side admin verification and audit logging.
+ * Trusted server-side logic for:
+ * 1. Permanent Member ID allocation (transactional uniqueness, uppercase BD prefix)
+ * 2. Member ID Search & Sanitized Public Profile projection (zero private phone/token leakage)
+ * 3. Smart Discover Profile Rotation (strict male<->female filtering, 10/day Asia/Kolkata limit,
+ *    7-day new-user boost, impression history, indexed paginated queries)
+ * 4. Transactional Match Request System (mutual match, 48h rejection cooldown, sender notification)
+ * 5. Server-Enforced Daily Message Quota (20/day Asia/Kolkata, atomic, zero client bypass)
+ * 6. Server-Enforced Daily Voice/Video Call Quota Foundation (1 connected call/day combined,
+ *    idempotent, Asia/Kolkata reset, zero client bypass)
+ * 7. Trusted Admin Verification, Server Count Aggregations & Broadcast Fan-Out
+ * 8. FCM Push Dispatch Triggers (onNotificationCreated, onChatMessageCreated, onAdminBroadcastCreated)
  */
 
-const { onDocumentCreated } = require("firebase-functions/v2/firestore");
+const { onDocumentCreated, onDocumentWritten } = require("firebase-functions/v2/firestore");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { logger } = require("firebase-functions");
 const admin = require("firebase-admin");
 
-admin.initializeApp();
+if (!admin.apps.length) {
+  admin.initializeApp();
+}
+
 const db = admin.firestore();
 const messaging = admin.messaging();
 
@@ -31,14 +30,322 @@ const ADMIN_EMAILS = new Set(["ckdbengalhoney@gmail.com"]);
 const MAX_MULTICAST_TOKENS = 500;
 const MAX_BATCH_WRITES = 400;
 
+const DAILY_MESSAGE_LIMIT = 20;
+const DAILY_CALL_LIMIT = 1;
+const DAILY_DISCOVER_IMPRESSION_LIMIT = 10;
+const REJECTION_COOLDOWN_MS = 48 * 60 * 60 * 1000; // Exactly 48 hours
+const NEW_USER_BOOST_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // First 7 days
+const MEMBER_ID_REGEX = /^BD[0-9]{6,8}$/;
+const DECLINED_REQUEST_MESSAGE = "Your match request was declined by the user.";
+
+// =============================================================================
+// PURE HELPERS (Exported under _helpers for deterministic unit testing)
+// =============================================================================
+
 /**
- * Verifies whether a callable request originates from a trusted Bondly Admin.
- * Never trusts client-writable /users/{uid}.role.
+ * Returns the current calendar date string (YYYY-MM-DD) in Asia/Kolkata (IST, UTC+05:30).
  */
-async function assertIsAdmin(auth) {
-  if (!auth || !auth.uid) {
-    throw new HttpsError("unauthenticated", "Authentication is required.");
+function getAsiaKolkataDateKey(date = new Date()) {
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  return formatter.format(date);
+}
+
+/**
+ * Normalizes raw gender strings strictly into "male", "female", or null (incomplete/invalid).
+ */
+function normalizeGenderCategory(raw) {
+  if (typeof raw !== "string") return null;
+  const g = raw.trim().toLowerCase();
+  if (g === "male" || g === "man" || g === "men") return "male";
+  if (g === "female" || g === "woman" || g === "women") return "female";
+  return null;
+}
+
+/**
+ * Returns the Firestore gender strings eligible for discovery by a caller with `callerGender`.
+ * Male -> eligible female profiles; Female -> eligible male profiles; invalid -> [].
+ */
+function getTargetGenderValues(callerGender) {
+  const cat = normalizeGenderCategory(callerGender);
+  if (cat === "male") return ["Woman", "Female", "Women", "woman", "female"];
+  if (cat === "female") return ["Man", "Male", "Men", "man", "male"];
+  return [];
+}
+
+/**
+ * Resolves the effective permanent Member ID from a raw Firestore user document.
+ */
+function resolveEffectiveMemberId(raw = {}) {
+  const candidates = [
+    raw.memberId,
+    raw.publicUserId,
+    raw.member_id,
+    raw.public_user_id,
+    raw.bondlyId,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim().length > 0) {
+      const trimmed = c.trim();
+      if (/^bd[0-9]{4,10}$/i.test(trimmed)) {
+        return trimmed.toUpperCase();
+      }
+      return trimmed;
+    }
   }
+  return "";
+}
+
+/**
+ * Extracts photo URLs safely across current & legacy schemas.
+ */
+function extractPhotoUrls(raw = {}) {
+  const listFields = [
+    raw.profilePhotoUrls,
+    raw.photoUrls,
+    raw.photos,
+    raw.profilePhotos,
+    raw.images,
+  ];
+  for (const arr of listFields) {
+    if (Array.isArray(arr)) {
+      const cleaned = arr
+        .filter((u) => typeof u === "string" && u.trim().length > 0)
+        .map((u) => u.trim());
+      if (cleaned.length > 0) return cleaned.slice(0, 5);
+    }
+  }
+  const single = raw.photoUrl || raw.profilePhotoUrl || raw.avatarUrl;
+  if (typeof single === "string" && single.trim().length > 0) {
+    return [single.trim()];
+  }
+  return [];
+}
+
+/**
+ * Converts a Firestore Timestamp, Date, or epoch number to milliseconds.
+ */
+function toEpochMillis(ts) {
+  if (!ts) return 0;
+  if (typeof ts.toMillis === "function") return ts.toMillis();
+  if (ts instanceof Date) return ts.getTime();
+  if (typeof ts._seconds === "number") return ts._seconds * 1000;
+  if (typeof ts.seconds === "number") return ts.seconds * 1000;
+  if (typeof ts === "number") return ts > 10_000_000_000 ? ts : ts * 1000;
+  return 0;
+}
+
+/**
+ * Strips ALL private/confidential fields (phone numbers, DOB, FCM tokens, email)
+ * and builds an approved public profile object safe for Discover, Search, and Public Profile views.
+ */
+function sanitizePublicProfile(uid, raw = {}) {
+  const memberId = resolveEffectiveMemberId(raw);
+  const photoUrls = extractPhotoUrls(raw);
+  const showOnlineStatus = raw.showOnlineStatus !== false;
+  const lastActiveMs = toEpochMillis(raw.lastActiveAt);
+  const isRecentlyActive = lastActiveMs > 0 && Date.now() - lastActiveMs < 90_000;
+  const visibleOnline = showOnlineStatus && raw.isOnline === true && isRecentlyActive;
+
+  const isCompleted =
+    raw.profileCompleted === true ||
+    (raw.profileCompleted === undefined &&
+      Boolean(raw.displayName) &&
+      normalizeGenderCategory(raw.gender) !== null &&
+      Number(raw.age || 0) >= 18 &&
+      memberId.length > 0 &&
+      photoUrls.length >= 5);
+
+  const sanitized = {
+    userId: String(raw.userId || uid),
+    memberId,
+    publicUserId: memberId,
+    displayName: String(raw.displayName || raw.name || raw.fullName || "").trim(),
+    age: Number(raw.age || 0),
+    bio: String(raw.bio || raw.about || "").trim(),
+    gender: String(raw.gender || "").trim(),
+    interests: Array.isArray(raw.interests)
+      ? raw.interests.filter((x) => typeof x === "string" && x.trim().length > 0).slice(0, 30)
+      : [],
+    city: String(raw.city || "").trim(),
+    state: String(raw.state || "").trim(),
+    profilePhotoUrls: photoUrls,
+    photoUrl: photoUrls[0] || "",
+    totalPhotoCount: photoUrls.length,
+    datingPreference: String(raw.datingPreference || "Anyone"),
+    profileCompleted: Boolean(isCompleted),
+    verificationStatus: String(raw.verificationStatus || "unverified"),
+    accountStatus: String(raw.accountStatus || "active"),
+    showOnlineStatus,
+    isOnline: visibleOnline,
+    userLevel: Math.max(1, Number(raw.userLevel || 1)),
+    role: raw.role === "admin" ? "admin" : "user",
+    createdAtMillis: toEpochMillis(raw.createdAt),
+    lastActiveAtMillis: lastActiveMs,
+  };
+
+  return sanitized;
+}
+
+/**
+ * Generates normalized Member ID search candidates for exact/case-insensitive lookups.
+ */
+function normalizeMemberIdCandidates(rawInput) {
+  const raw = String(rawInput || "").trim();
+  if (!raw) return [];
+  const upper = raw.toUpperCase();
+  const candidates = new Set([upper, raw]);
+
+  if (upper.startsWith("BD")) {
+    const digits = upper.slice(2).replace(/[^0-9]/g, "");
+    if (digits.length > 0) {
+      candidates.add(`BD${digits}`);
+      candidates.add(`BD-${digits}`);
+      candidates.add(digits);
+    }
+  } else if (/^[0-9]{4,10}$/.test(upper)) {
+    candidates.add(`BD${upper}`);
+    candidates.add(`BD-${upper}`);
+    candidates.add(`BND-${upper}`);
+  } else {
+    const stripped = upper.replace(/^(BONDLY-|BND-|@)/, "").trim();
+    if (stripped.length > 0) {
+      candidates.add(stripped);
+      candidates.add(`BD${stripped}`);
+      candidates.add(`BND-${stripped}`);
+    }
+  }
+  return Array.from(candidates);
+}
+
+/**
+ * Smart Discover Rotation Algorithm:
+ * - Deduplicates candidates by userId.
+ * - Excludes profiles already shown today or in `sessionExcludeSet`.
+ * - Gives genuinely new users (created within last 7 days) a fair ~40% initial discovery boost.
+ * - Mixes boosted new unseen users and regular unseen users fairly.
+ * - Falls back to oldest previously-seen eligible profiles only after unseen profiles are exhausted.
+ */
+function selectDiscoverBatch({
+  candidates,
+  historyMap,
+  alreadyShownTodaySet,
+  sessionExcludeSet = new Set(),
+  limit = DAILY_DISCOVER_IMPRESSION_LIMIT,
+  nowMs = Date.now(),
+}) {
+  if (!Array.isArray(candidates) || candidates.length === 0 || limit <= 0) {
+    return [];
+  }
+
+  const deduped = new Map();
+  for (const c of candidates) {
+    if (!c || !c.userId) continue;
+    if (alreadyShownTodaySet.has(c.userId) || sessionExcludeSet.has(c.userId)) continue;
+    if (!deduped.has(c.userId)) {
+      deduped.set(c.userId, c);
+    }
+  }
+
+  const unseenBoostedNew = [];
+  const unseenRegular = [];
+  const previouslySeen = [];
+
+  for (const profile of deduped.values()) {
+    const hist = historyMap.get(profile.userId);
+    const createdMs = profile.createdAtMillis || toEpochMillis(profile.createdAt);
+    const isNewUserBoost = createdMs > 0 && nowMs - createdMs <= NEW_USER_BOOST_WINDOW_MS;
+
+    if (!hist || (hist.shownCount || 0) === 0) {
+      if (isNewUserBoost) {
+        unseenBoostedNew.push(profile);
+      } else {
+        unseenRegular.push(profile);
+      }
+    } else {
+      previouslySeen.push({
+        profile,
+        lastShownMs: hist.lastShownMs || 0,
+        shownCount: hist.shownCount || 1,
+        isNewUserBoost,
+      });
+    }
+  }
+
+  // Deterministic-but-fair ordering: newest boosted users first, regular unseen sorted by recent activity
+  unseenBoostedNew.sort((a, b) => (b.createdAtMillis || 0) - (a.createdAtMillis || 0));
+  unseenRegular.sort((a, b) => (b.lastActiveAtMillis || 0) - (a.lastActiveAtMillis || 0));
+
+  // Previously seen: prioritize least-recently-shown and fewest-impressions
+  previouslySeen.sort((a, b) => {
+    if (a.shownCount !== b.shownCount) return a.shownCount - b.shownCount;
+    return a.lastShownMs - b.lastShownMs;
+  });
+
+  const selected = [];
+  const selectedIds = new Set();
+
+  // Target up to 40% of batch from boosted new unseen users (min 1 if available)
+  const boostCap = Math.max(1, Math.floor(limit * 0.4));
+  let bIdx = 0;
+  let rIdx = 0;
+
+  // Fair interleaving: alternate boosted new users & regular unseen users
+  while (selected.length < limit && (bIdx < unseenBoostedNew.length || rIdx < unseenRegular.length)) {
+    if (bIdx < unseenBoostedNew.length && bIdx < boostCap) {
+      const candidate = unseenBoostedNew[bIdx++];
+      if (!selectedIds.has(candidate.userId)) {
+        selected.push(candidate);
+        selectedIds.add(candidate.userId);
+      }
+    }
+    if (selected.length < limit && rIdx < unseenRegular.length) {
+      const candidate = unseenRegular[rIdx++];
+      if (!selectedIds.has(candidate.userId)) {
+        selected.push(candidate);
+        selectedIds.add(candidate.userId);
+      }
+    }
+    // If regular unseen is exhausted, drain remaining boosted unseen
+    if (rIdx >= unseenRegular.length && bIdx >= boostCap && bIdx < unseenBoostedNew.length && selected.length < limit) {
+      const candidate = unseenBoostedNew[bIdx++];
+      if (!selectedIds.has(candidate.userId)) {
+        selected.push(candidate);
+        selectedIds.add(candidate.userId);
+      }
+    }
+  }
+
+  // Fallback to oldest previously seen eligible profiles if unseen pool < limit
+  for (const entry of previouslySeen) {
+    if (selected.length >= limit) break;
+    if (!selectedIds.has(entry.profile.userId)) {
+      selected.push(entry.profile);
+      selectedIds.add(entry.profile.userId);
+    }
+  }
+
+  return selected;
+}
+
+function sortedMatchId(uidA, uidB) {
+  return uidA < uidB ? `${uidA}_${uidB}` : `${uidB}_${uidA}`;
+}
+
+// =============================================================================
+// TRUSTED AUTH & ADMIN VERIFICATION
+// =============================================================================
+
+/**
+ * Returns true if the caller is a trusted Bondly Admin.
+ * NEVER trusts client-writable /users/{uid}.role.
+ */
+async function isTrustedAdmin(auth) {
+  if (!auth || !auth.uid) return false;
 
   const token = auth.token || {};
   const hasAdminClaim = token.role === "admin" || token.admin === true;
@@ -48,21 +355,1386 @@ async function assertIsAdmin(auth) {
     ADMIN_EMAILS.has(token.email.toLowerCase());
 
   if (hasAdminClaim || hasVerifiedAdminEmail) {
-    return;
+    return true;
   }
 
-  // Fallback check against server-managed /admins/{uid} collection
   const adminDoc = await db.collection("admins").doc(auth.uid).get();
-  if (adminDoc.exists && adminDoc.data()?.active !== false) {
-    return;
-  }
+  return adminDoc.exists && adminDoc.data()?.active !== false;
+}
 
-  throw new HttpsError("permission-denied", "Administrator privileges are required.");
+async function assertIsAdmin(auth) {
+  if (!auth || !auth.uid) {
+    throw new HttpsError("unauthenticated", "Authentication is required.");
+  }
+  const ok = await isTrustedAdmin(auth);
+  if (!ok) {
+    throw new HttpsError("permission-denied", "Administrator privileges are required.");
+  }
+}
+
+function assertAuthenticated(request) {
+  if (!request.auth || !request.auth.uid) {
+    throw new HttpsError("unauthenticated", "Authentication is required.");
+  }
+  return request.auth.uid;
+}
+
+async function isBlockedPair(uidA, uidB) {
+  if (!uidA || !uidB || uidA === uidB) return false;
+  const [b1, b2] = await Promise.all([
+    db.collection("blocks").doc(`${uidA}_${uidB}`).get(),
+    db.collection("blocks").doc(`${uidB}_${uidA}`).get(),
+  ]);
+  return b1.exists || b2.exists;
 }
 
 /**
- * Resolves the Android notification channel ID matching BondlyFirebaseMessagingService.
+ * Syncs approved public profile fields to /public_profiles/{uid} and /public_user_index/{memberId}
+ * with ZERO private fields (no phone numbers, DOB, email, or FCM tokens).
  */
+async function syncPublicProjection(uid, rawUserData) {
+  if (!uid || !rawUserData) return null;
+  const pub = sanitizePublicProfile(uid, rawUserData);
+
+  const publicProfileDoc = {
+    userId: pub.userId,
+    memberId: pub.memberId,
+    publicUserId: pub.publicUserId,
+    displayName: pub.displayName,
+    age: pub.age,
+    bio: pub.bio,
+    gender: pub.gender,
+    interests: pub.interests,
+    city: pub.city,
+    state: pub.state,
+    profilePhotoUrls: pub.profilePhotoUrls,
+    photoUrl: pub.photoUrl,
+    totalPhotoCount: pub.totalPhotoCount,
+    datingPreference: pub.datingPreference,
+    profileCompleted: pub.profileCompleted,
+    verificationStatus: pub.verificationStatus,
+    accountStatus: pub.accountStatus,
+    showOnlineStatus: pub.showOnlineStatus,
+    isOnline: rawUserData.isOnline === true,
+    userLevel: pub.userLevel,
+    role: pub.role,
+    createdAt: rawUserData.createdAt || admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    lastActiveAt: rawUserData.lastActiveAt || admin.firestore.FieldValue.serverTimestamp(),
+  };
+
+  const batch = db.batch();
+  batch.set(db.collection("public_profiles").doc(uid), publicProfileDoc, { merge: true });
+
+  if (pub.memberId) {
+    const indexKey = pub.memberId.trim().toUpperCase();
+    batch.set(
+      db.collection("public_user_index").doc(indexKey),
+      {
+        memberId: pub.memberId,
+        publicUserId: pub.memberId,
+        userId: pub.userId,
+        displayName: pub.displayName,
+        city: pub.city,
+        state: pub.state,
+        bio: pub.bio,
+        interests: pub.interests,
+        gender: pub.gender,
+        age: pub.age,
+        photoUrl: pub.photoUrl,
+        isOnline: rawUserData.isOnline === true,
+        showOnlineStatus: pub.showOnlineStatus,
+        profileCompleted: pub.profileCompleted,
+        lastActiveAt: rawUserData.lastActiveAt || admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  }
+
+  await batch.commit();
+  return pub;
+}
+
+// =============================================================================
+// 1. MEMBER ID SYSTEM (Permanent, Uppercase BD + Digits, Transactional)
+// =============================================================================
+
+exports.allocateMemberId = onCall(async (request) => {
+  const uid = assertAuthenticated(request);
+  const userRef = db.collection("users").doc(uid);
+
+  // Fast path: preserve existing valid Member ID forever without regeneration
+  const existingSnap = await userRef.get();
+  if (existingSnap.exists) {
+    const existingId = resolveEffectiveMemberId(existingSnap.data() || {});
+    if (existingId.length > 0) {
+      const normalized = /^bd[0-9]{4,10}$/i.test(existingId) ? existingId.toUpperCase() : existingId;
+      // Ensure reservation & index exist non-destructively
+      if (MEMBER_ID_REGEX.test(normalized)) {
+        const resRef = db.collection("member_ids").doc(normalized);
+        const resSnap = await resRef.get();
+        if (!resSnap.exists) {
+          await resRef.set({
+            memberId: normalized,
+            userId: uid,
+            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+        }
+      }
+      return { memberId: normalized, alreadyExisted: true };
+    }
+  }
+
+  // Transactional allocation: try random 6-digit candidates, expand to 7 digits if dense
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const digits =
+      attempt < 15
+        ? Math.floor(100000 + Math.random() * 900000)
+        : Math.floor(1000000 + Math.random() * 9000000);
+    const candidate = `BD${digits}`;
+
+    const allocated = await db.runTransaction(async (tx) => {
+      const uSnap = await tx.get(userRef);
+      if (uSnap.exists) {
+        const already = resolveEffectiveMemberId(uSnap.data() || {});
+        if (already.length > 0) {
+          return { memberId: already, alreadyExisted: true };
+        }
+      }
+
+      const idRef = db.collection("member_ids").doc(candidate);
+      const indexRef = db.collection("public_user_index").doc(candidate);
+      const [idSnap, idxSnap] = await Promise.all([tx.get(idRef), tx.get(indexRef)]);
+
+      if (idSnap.exists || idxSnap.exists) {
+        return null; // Collision — retry with a fresh candidate
+      }
+
+      const nowTs = admin.firestore.FieldValue.serverTimestamp();
+      tx.set(idRef, {
+        memberId: candidate,
+        userId: uid,
+        createdAt: nowTs,
+      });
+      tx.set(
+        userRef,
+        {
+          userId: uid,
+          memberId: candidate,
+          publicUserId: candidate,
+          updatedAt: nowTs,
+        },
+        { merge: true }
+      );
+      tx.set(
+        indexRef,
+        {
+          memberId: candidate,
+          publicUserId: candidate,
+          userId: uid,
+        },
+        { merge: true }
+      );
+      tx.set(
+        db.collection("public_profiles").doc(uid),
+        {
+          userId: uid,
+          memberId: candidate,
+          publicUserId: candidate,
+          updatedAt: nowTs,
+        },
+        { merge: true }
+      );
+
+      return { memberId: candidate, alreadyExisted: false };
+    });
+
+    if (allocated) {
+      return allocated;
+    }
+  }
+
+  throw new HttpsError("resource-exhausted", "Unable to allocate a unique Member ID. Please retry.");
+});
+
+// =============================================================================
+// 2. MEMBER ID SEARCH & PUBLIC PROFILE PROJECTION (Zero Private Data)
+// =============================================================================
+
+exports.searchMemberById = onCall(async (request) => {
+  const callerUid = assertAuthenticated(request);
+  const rawQuery = String(request.data?.query || request.data?.memberId || "").trim();
+  if (!rawQuery) {
+    throw new HttpsError("invalid-argument", "Please enter a Member ID.");
+  }
+
+  const callerIsAdmin = await isTrustedAdmin(request.auth);
+  const candidates = normalizeMemberIdCandidates(rawQuery);
+
+  let foundUid = null;
+  let foundRaw = null;
+
+  // 1. Direct member_ids registry lookup
+  for (const key of candidates) {
+    const regSnap = await db.collection("member_ids").doc(key).get();
+    if (regSnap.exists && regSnap.data()?.userId) {
+      foundUid = regSnap.data().userId;
+      break;
+    }
+  }
+
+  // 2. Direct public_user_index lookup
+  if (!foundUid) {
+    for (const key of candidates) {
+      const idxSnap = await db.collection("public_user_index").doc(key).get();
+      if (idxSnap.exists && idxSnap.data()?.userId) {
+        foundUid = idxSnap.data().userId;
+        break;
+      }
+    }
+  }
+
+  // 3. Indexed query on public_profiles by memberId / publicUserId
+  if (!foundUid) {
+    for (const field of ["memberId", "publicUserId"]) {
+      const qSnap = await db
+        .collection("public_profiles")
+        .where(field, "in", candidates.slice(0, 10))
+        .limit(1)
+        .get();
+      if (!qSnap.empty) {
+        foundUid = qSnap.docs[0].id;
+        foundRaw = qSnap.docs[0].data();
+        break;
+      }
+    }
+  }
+
+  // 4. Legacy fallback query on users (Admin SDK reads server-side, returns ONLY sanitized public fields!)
+  if (!foundUid) {
+    for (const field of ["memberId", "publicUserId"]) {
+      const qSnap = await db
+        .collection("users")
+        .where(field, "in", candidates.slice(0, 10))
+        .limit(1)
+        .get();
+      if (!qSnap.empty) {
+        foundUid = qSnap.docs[0].id;
+        foundRaw = qSnap.docs[0].data();
+        // Self-heal public projection for legacy user
+        await syncPublicProjection(foundUid, foundRaw).catch(() => {});
+        break;
+      }
+    }
+  }
+
+  // 5. Admin-only extended lookup by Firebase UID or exact displayName
+  if (!foundUid && callerIsAdmin) {
+    const byUidSnap = await db.collection("users").doc(rawQuery).get();
+    if (byUidSnap.exists) {
+      foundUid = byUidSnap.id;
+      foundRaw = byUidSnap.data();
+    } else {
+      const byNameSnap = await db
+        .collection("users")
+        .where("displayName", "==", rawQuery)
+        .limit(1)
+        .get();
+      if (!byNameSnap.empty) {
+        foundUid = byNameSnap.docs[0].id;
+        foundRaw = byNameSnap.docs[0].data();
+      }
+    }
+  }
+
+  if (!foundUid) {
+    return { found: false, isSelf: false, profile: null };
+  }
+
+  // Prevent regular users from searching their own Member ID
+  if (!callerIsAdmin && foundUid === callerUid) {
+    return {
+      found: false,
+      isSelf: true,
+      profile: null,
+      message: "You cannot search for your own Member ID.",
+    };
+  }
+
+  // Fetch authoritative source doc if not loaded yet
+  if (!foundRaw) {
+    const pubSnap = await db.collection("public_profiles").doc(foundUid).get();
+    if (pubSnap.exists) {
+      foundRaw = pubSnap.data();
+    } else {
+      const userSnap = await db.collection("users").doc(foundUid).get();
+      if (userSnap.exists) {
+        foundRaw = userSnap.data();
+        await syncPublicProjection(foundUid, foundRaw).catch(() => {});
+      }
+    }
+  }
+
+  if (!foundRaw) {
+    return { found: false, isSelf: false, profile: null };
+  }
+
+  const sanitized = sanitizePublicProfile(foundUid, foundRaw);
+
+  // Exclude disabled/banned/suspended or blocked users for non-admin searchers
+  if (!callerIsAdmin) {
+    if (sanitized.accountStatus !== "active") {
+      return { found: false, isSelf: false, profile: null };
+    }
+    if (await isBlockedPair(callerUid, foundUid)) {
+      return { found: false, isSelf: false, profile: null };
+    }
+  }
+
+  // Relationship metadata for UI action state
+  const mId = sortedMatchId(callerUid, foundUid);
+  const [matchSnap, sentReqSnap, recvReqSnap] = await Promise.all([
+    db.collection("matches").doc(mId).get(),
+    db.collection("match_requests").doc(`${callerUid}_${foundUid}`).get(),
+    db.collection("match_requests").doc(`${foundUid}_${callerUid}`).get(),
+  ]);
+
+  return {
+    found: true,
+    isSelf: false,
+    profile: sanitized,
+    relationship: {
+      isMatched: matchSnap.exists,
+      matchId: matchSnap.exists ? mId : "",
+      sentRequestStatus: sentReqSnap.exists ? sentReqSnap.data()?.status || "" : "",
+      receivedRequestStatus: recvReqSnap.exists ? recvReqSnap.data()?.status || "" : "",
+    },
+  };
+});
+
+exports.getPublicProfile = onCall(async (request) => {
+  const callerUid = assertAuthenticated(request);
+  const targetUid = String(request.data?.targetUid || "").trim();
+  if (!targetUid) {
+    throw new HttpsError("invalid-argument", "targetUid is required.");
+  }
+
+  const callerIsAdmin = await isTrustedAdmin(request.auth);
+  if (!callerIsAdmin && targetUid !== callerUid && (await isBlockedPair(callerUid, targetUid))) {
+    throw new HttpsError("permission-denied", "Profile is unavailable.");
+  }
+
+  let raw = null;
+  const pubSnap = await db.collection("public_profiles").doc(targetUid).get();
+  if (pubSnap.exists) {
+    raw = pubSnap.data();
+  } else {
+    const userSnap = await db.collection("users").doc(targetUid).get();
+    if (userSnap.exists) {
+      raw = userSnap.data();
+      await syncPublicProjection(targetUid, raw).catch(() => {});
+    }
+  }
+
+  if (!raw) {
+    throw new HttpsError("not-found", "Profile not found.");
+  }
+
+  return { profile: sanitizePublicProfile(targetUid, raw) };
+});
+
+// =============================================================================
+// 3. SMART DISCOVER PROFILE ROTATION (10/day IST, Gender-Locked, 7-day Boost)
+// =============================================================================
+
+exports.getDiscoverRecommendations = onCall(async (request) => {
+  const callerUid = assertAuthenticated(request);
+  const callerIsAdmin = await isTrustedAdmin(request.auth);
+  const excludeIdsInput = Array.isArray(request.data?.excludeIds)
+    ? request.data.excludeIds.filter((x) => typeof x === "string" && x.length > 0).slice(0, 50)
+    : [];
+  const requestedCount = Math.min(
+    DAILY_DISCOVER_IMPRESSION_LIMIT,
+    Math.max(1, Number(request.data?.batchSize || DAILY_DISCOVER_IMPRESSION_LIMIT))
+  );
+
+  // 1. Read caller's authoritative profile from Firestore (NEVER trust client-supplied gender!)
+  const callerSnap = await db.collection("users").doc(callerUid).get();
+  if (!callerSnap.exists) {
+    throw new HttpsError("failed-precondition", "Complete your profile to use Discover.");
+  }
+  const callerData = callerSnap.data() || {};
+  if (callerData.accountStatus && callerData.accountStatus !== "active") {
+    throw new HttpsError("permission-denied", "Account is not active.");
+  }
+
+  // Strict server-side gender enforcement (Male <-> Female only)
+  const targetGenders = getTargetGenderValues(callerData.gender);
+  if (targetGenders.length === 0) {
+    return {
+      profiles: [],
+      remainingDailyImpressions: 0,
+      dailyLimit: DAILY_DISCOVER_IMPRESSION_LIMIT,
+      usedToday: 0,
+      limitReached: false,
+      dateKey: getAsiaKolkataDateKey(),
+      isUnlimited: callerIsAdmin,
+      message: "Please select Male or Female in your profile to discover compatible members.",
+    };
+  }
+
+  const nowMs = Date.now();
+  const dateKey = getAsiaKolkataDateKey(new Date(nowMs));
+  const usageRef = db.collection("users").doc(callerUid).collection("daily_usage").doc(dateKey);
+  const usageSnap = await usageRef.get();
+  const usageData = usageSnap.exists ? usageSnap.data() || {} : {};
+  const usedToday = Number(usageData.discoverImpressionsCount || 0);
+  const shownTodayArray = Array.isArray(usageData.discoverShownIds) ? usageData.discoverShownIds : [];
+  const alreadyShownTodaySet = new Set(shownTodayArray);
+
+  if (!callerIsAdmin && usedToday >= DAILY_DISCOVER_IMPRESSION_LIMIT) {
+    return {
+      profiles: [],
+      remainingDailyImpressions: 0,
+      dailyLimit: DAILY_DISCOVER_IMPRESSION_LIMIT,
+      usedToday,
+      limitReached: true,
+      dateKey,
+      isUnlimited: false,
+      message: `You have viewed all ${DAILY_DISCOVER_IMPRESSION_LIMIT} new recommendations for today. Fresh profiles unlock at 12:00 AM IST.`,
+    };
+  }
+
+  const remainingQuota = callerIsAdmin
+    ? requestedCount
+    : Math.min(requestedCount, DAILY_DISCOVER_IMPRESSION_LIMIT - usedToday);
+
+  // 2. Build exclusion set (self, 48h active rejections, both-direction blocks, matches, pending/accepted requests, likes)
+  const excluded = new Set([callerUid, ...excludeIdsInput]);
+
+  const [
+    rejectionsSnap,
+    blockedByMeSnap,
+    blockedMeSnap,
+    matchesSnap,
+    sentReqSnap,
+    recvReqSnap,
+    likesSnap,
+    historySnap,
+  ] = await Promise.all([
+    db.collection("rejections").where("rejectorUid", "==", callerUid).get(),
+    db.collection("blocks").where("blockerUid", "==", callerUid).get(),
+    db.collection("blocks").where("blockedUid", "==", callerUid).get(),
+    db.collection("matches").where("users", "array-contains", callerUid).get(),
+    db.collection("match_requests").where("senderId", "==", callerUid).get(),
+    db.collection("match_requests").where("receiverId", "==", callerUid).get(),
+    db.collection("likes").where("fromUserId", "==", callerUid).get(),
+    db
+      .collection("users")
+      .doc(callerUid)
+      .collection("discover_history")
+      .orderBy("lastShownAt", "desc")
+      .limit(300)
+      .get(),
+  ]);
+
+  rejectionsSnap.forEach((doc) => {
+    const d = doc.data() || {};
+    const expMs = toEpochMillis(d.expiresAt);
+    if (d.rejectedUid && expMs > nowMs) {
+      excluded.add(d.rejectedUid);
+    }
+  });
+  blockedByMeSnap.forEach((doc) => {
+    if (doc.data()?.blockedUid) excluded.add(doc.data().blockedUid);
+  });
+  blockedMeSnap.forEach((doc) => {
+    if (doc.data()?.blockerUid) excluded.add(doc.data().blockerUid);
+  });
+  matchesSnap.forEach((doc) => {
+    const d = doc.data() || {};
+    const other = d.user1Id === callerUid ? d.user2Id : d.user1Id;
+    if (other) excluded.add(other);
+  });
+  sentReqSnap.forEach((doc) => {
+    const d = doc.data() || {};
+    if (d.receiverId && (d.status === "pending" || d.status === "accepted")) {
+      excluded.add(d.receiverId);
+    }
+  });
+  recvReqSnap.forEach((doc) => {
+    const d = doc.data() || {};
+    if (d.senderId && (d.status === "pending" || d.status === "accepted")) {
+      excluded.add(d.senderId);
+    }
+  });
+  likesSnap.forEach((doc) => {
+    if (doc.data()?.toUserId) excluded.add(doc.data().toUserId);
+  });
+
+  const historyMap = new Map();
+  historySnap.forEach((doc) => {
+    const d = doc.data() || {};
+    historyMap.set(doc.id, {
+      shownCount: Number(d.shownCount || 1),
+      lastShownMs: toEpochMillis(d.lastShownAt),
+    });
+  });
+
+  // 3. Paginated indexed queries (up to 3 pages of 60 docs — never downloads entire collection!)
+  const eligibleCandidates = [];
+  const seenCandidateIds = new Set();
+
+  async function scanCollection(collectionName) {
+    let cursor = null;
+    for (let page = 0; page < 3 && eligibleCandidates.length < remainingQuota * 4; page++) {
+      let q = db
+        .collection(collectionName)
+        .where("accountStatus", "==", "active")
+        .where("profileCompleted", "==", true)
+        .where("gender", "in", targetGenders)
+        .orderBy("createdAt", "desc")
+        .limit(60);
+
+      if (cursor) {
+        q = q.startAfter(cursor);
+      }
+
+      const snap = await q.get();
+      if (snap.empty) break;
+
+      for (const doc of snap.docs) {
+        const uid = doc.id;
+        if (excluded.has(uid) || seenCandidateIds.has(uid)) continue;
+        const pub = sanitizePublicProfile(uid, doc.data() || {});
+        if (
+          pub.profileCompleted &&
+          pub.profilePhotoUrls.length >= 5 &&
+          pub.displayName.length > 0 &&
+          pub.age >= 18 &&
+          normalizeGenderCategory(pub.gender) !== null &&
+          targetGenders.some((g) => g.toLowerCase() === pub.gender.toLowerCase())
+        ) {
+          seenCandidateIds.add(uid);
+          eligibleCandidates.push(pub);
+        }
+      }
+
+      cursor = snap.docs[snap.docs.length - 1];
+      if (snap.docs.length < 60) break;
+    }
+  }
+
+  // Primary: query sanitized public_profiles
+  await scanCollection("public_profiles");
+
+  // Legacy safety net: if public_profiles doesn't have enough yet (pre-migration users), scan indexed users
+  if (eligibleCandidates.length < remainingQuota) {
+    await scanCollection("users");
+  }
+
+  // 4. Smart rotation selection (7-day new-user boost + fair mix + deduplication)
+  const selected = selectDiscoverBatch({
+    candidates: eligibleCandidates,
+    historyMap,
+    alreadyShownTodaySet,
+    sessionExcludeSet: new Set(excludeIdsInput),
+    limit: remainingQuota,
+    nowMs,
+  });
+
+  // 5. Record impressions atomically in daily_usage & discover_history
+  if (selected.length > 0) {
+    const newIds = selected.map((p) => p.userId);
+    const nowTs = admin.firestore.FieldValue.serverTimestamp();
+    const batch = db.batch();
+
+    batch.set(
+      usageRef,
+      {
+        dateKey,
+        discoverImpressionsCount: admin.firestore.FieldValue.increment(newIds.length),
+        discoverShownIds: admin.firestore.FieldValue.arrayUnion(...newIds),
+        updatedAt: nowTs,
+      },
+      { merge: true }
+    );
+
+    for (const p of selected) {
+      const hRef = db.collection("users").doc(callerUid).collection("discover_history").doc(p.userId);
+      const prev = historyMap.get(p.userId);
+      const historyPayload = {
+        targetUid: p.userId,
+        shownCount: (prev?.shownCount || 0) + 1,
+        lastShownAt: nowTs,
+        lastDateKey: dateKey,
+      };
+      if (!prev) {
+        historyPayload.firstShownAt = nowTs;
+      }
+      batch.set(hRef, historyPayload, { merge: true });
+    }
+
+    await batch.commit();
+  }
+
+  const newUsedToday = usedToday + selected.length;
+  const remainingAfter = callerIsAdmin
+    ? DAILY_DISCOVER_IMPRESSION_LIMIT
+    : Math.max(0, DAILY_DISCOVER_IMPRESSION_LIMIT - newUsedToday);
+
+  return {
+    profiles: selected,
+    remainingDailyImpressions: remainingAfter,
+    dailyLimit: DAILY_DISCOVER_IMPRESSION_LIMIT,
+    usedToday: newUsedToday,
+    limitReached: !callerIsAdmin && remainingAfter <= 0,
+    dateKey,
+    isUnlimited: callerIsAdmin,
+    message:
+      selected.length === 0
+        ? "No new compatible profiles are available right now. Check back later or refresh."
+        : "",
+  };
+});
+
+// =============================================================================
+// 4. TRANSACTIONAL MATCH REQUEST SYSTEM (Accept / Reject / 48h Cooldown)
+// =============================================================================
+
+exports.sendMatchRequest = onCall(async (request) => {
+  const myUid = assertAuthenticated(request);
+  const targetUid = String(request.data?.targetUid || "").trim();
+  const likeType = ["like", "superlike", "super_like"].includes(request.data?.type)
+    ? request.data.type
+    : "like";
+
+  if (!targetUid || targetUid === myUid) {
+    throw new HttpsError("invalid-argument", "Cannot send a match request to yourself.");
+  }
+
+  if (await isBlockedPair(myUid, targetUid)) {
+    throw new HttpsError("permission-denied", "Cannot interact with this user.");
+  }
+
+  const matchId = sortedMatchId(myUid, targetUid);
+  const reqId = `${myUid}_${targetUid}`;
+  const reverseReqId = `${targetUid}_${myUid}`;
+
+  const result = await db.runTransaction(async (tx) => {
+    const myUserRef = db.collection("users").doc(myUid);
+    const targetUserRef = db.collection("users").doc(targetUid);
+    const matchRef = db.collection("matches").doc(matchId);
+    const reqRef = db.collection("match_requests").doc(reqId);
+    const reverseReqRef = db.collection("match_requests").doc(reverseReqId);
+    const reverseLikeRef = db.collection("likes").doc(reverseReqId);
+
+    const [mySnap, targetSnap, matchSnap, reqSnap, reverseReqSnap, reverseLikeSnap] =
+      await Promise.all([
+        tx.get(myUserRef),
+        tx.get(targetUserRef),
+        tx.get(matchRef),
+        tx.get(reqRef),
+        tx.get(reverseReqRef),
+        tx.get(reverseLikeRef),
+      ]);
+
+    if (!mySnap.exists) {
+      throw new HttpsError("failed-precondition", "Your profile is not found.");
+    }
+    if (!targetSnap.exists) {
+      throw new HttpsError("not-found", "Target user not found.");
+    }
+    const myData = mySnap.data() || {};
+    const targetData = targetSnap.data() || {};
+    if (myData.accountStatus && myData.accountStatus !== "active") {
+      throw new HttpsError("permission-denied", "Your account is not active.");
+    }
+    if (targetData.accountStatus && targetData.accountStatus !== "active") {
+      throw new HttpsError("failed-precondition", "This user is unavailable.");
+    }
+
+    if (matchSnap.exists) {
+      throw new HttpsError("already-exists", `You are already matched with ${targetData.displayName || "this user"}.`);
+    }
+
+    if (reqSnap.exists && reqSnap.data()?.status === "pending") {
+      throw new HttpsError("already-exists", "Match request is already pending.");
+    }
+
+    const nowTs = admin.firestore.FieldValue.serverTimestamp();
+    const myPhotos = extractPhotoUrls(myData);
+    const targetPhotos = extractPhotoUrls(targetData);
+    const myName = String(myData.displayName || "Someone").trim();
+    const targetName = String(targetData.displayName || "Member").trim();
+
+    const isMutual =
+      (reverseReqSnap.exists && reverseReqSnap.data()?.status === "pending") ||
+      reverseLikeSnap.exists;
+
+    if (isMutual) {
+      // Create ONE unique mutual match atomically
+      tx.set(matchRef, {
+        id: matchId,
+        user1Id: myUid < targetUid ? myUid : targetUid,
+        user2Id: myUid < targetUid ? targetUid : myUid,
+        user1Name: myUid < targetUid ? myName : targetName,
+        user2Name: myUid < targetUid ? targetName : myName,
+        user1Photo: myUid < targetUid ? myPhotos[0] || "" : targetPhotos[0] || "",
+        user2Photo: myUid < targetUid ? targetPhotos[0] || "" : myPhotos[0] || "",
+        users: myUid < targetUid ? [myUid, targetUid] : [targetUid, myUid],
+        lastMessage: "",
+        lastMessageSenderId: "",
+        unreadCounts: { [myUid]: 0, [targetUid]: 0 },
+        lastMessageTimestamp: nowTs,
+        createdAt: nowTs,
+      });
+
+      if (reverseReqSnap.exists) {
+        tx.update(reverseReqRef, { status: "accepted", updatedAt: nowTs });
+      }
+      tx.set(reqRef, {
+        id: reqId,
+        senderId: myUid,
+        receiverId: targetUid,
+        senderName: myName,
+        senderPhotoUrl: myPhotos[0] || "",
+        senderAge: Number(myData.age || 0),
+        senderCity: String(myData.city || ""),
+        senderBio: String(myData.bio || ""),
+        status: "accepted",
+        createdAt: nowTs,
+        updatedAt: nowTs,
+      });
+
+      const n1Ref = db.collection("users").doc(targetUid).collection("notifications").doc();
+      tx.set(n1Ref, {
+        id: n1Ref.id,
+        userId: targetUid,
+        title: "New Match!",
+        message: `${myName} matched with you! Start a conversation now.`,
+        type: "match_accepted",
+        targetId: matchId,
+        senderName: myName,
+        senderPhotoUrl: myPhotos[0] || "",
+        read: false,
+        delivered: false,
+        deliveryStatus: "saved",
+        createdAt: nowTs,
+      });
+
+      const n2Ref = db.collection("users").doc(myUid).collection("notifications").doc();
+      tx.set(n2Ref, {
+        id: n2Ref.id,
+        userId: myUid,
+        title: "New Match!",
+        message: `You matched with ${targetName}! Start a conversation now.`,
+        type: "match_accepted",
+        targetId: matchId,
+        senderName: targetName,
+        senderPhotoUrl: targetPhotos[0] || "",
+        read: false,
+        delivered: false,
+        deliveryStatus: "saved",
+        createdAt: nowTs,
+      });
+
+      return { isMutual: true, matchId };
+    }
+
+    // Create pending match request + like + recipient notification
+    tx.set(reqRef, {
+      id: reqId,
+      senderId: myUid,
+      receiverId: targetUid,
+      senderName: myName,
+      senderPhotoUrl: myPhotos[0] || "",
+      senderAge: Number(myData.age || 0),
+      senderCity: String(myData.city || ""),
+      senderBio: String(myData.bio || ""),
+      status: "pending",
+      createdAt: nowTs,
+      updatedAt: nowTs,
+    });
+
+    tx.set(db.collection("likes").doc(reqId), {
+      id: reqId,
+      fromUserId: myUid,
+      toUserId: targetUid,
+      type: likeType,
+      createdAt: nowTs,
+    });
+
+    const notifRef = db.collection("users").doc(targetUid).collection("notifications").doc();
+    tx.set(notifRef, {
+      id: notifRef.id,
+      userId: targetUid,
+      title: "New Match Request",
+      message: `${myName} sent you a match request!`,
+      type: "match_request",
+      targetId: myUid,
+      senderName: myName,
+      senderPhotoUrl: myPhotos[0] || "",
+      read: false,
+      delivered: false,
+      deliveryStatus: "saved",
+      actionStatus: "pending",
+      createdAt: nowTs,
+    });
+
+    return { isMutual: false, matchId: "" };
+  });
+
+  return result;
+});
+
+exports.respondToMatchRequest = onCall(async (request) => {
+  const myUid = assertAuthenticated(request);
+  const senderUid = String(request.data?.senderUid || "").trim();
+  const action = String(request.data?.action || "").trim().toLowerCase();
+  const notificationId = String(request.data?.notificationId || "").trim();
+
+  if (!senderUid || senderUid === myUid) {
+    throw new HttpsError("invalid-argument", "Valid senderUid is required.");
+  }
+  if (action !== "accept" && action !== "reject") {
+    throw new HttpsError("invalid-argument", "Action must be 'accept' or 'reject'.");
+  }
+
+  const reqId = `${senderUid}_${myUid}`;
+  const reverseReqId = `${myUid}_${senderUid}`;
+  const matchId = sortedMatchId(myUid, senderUid);
+
+  if (action === "accept" && (await isBlockedPair(myUid, senderUid))) {
+    throw new HttpsError("permission-denied", "Cannot accept request from a blocked user.");
+  }
+
+  const response = await db.runTransaction(async (tx) => {
+    const reqRef = db.collection("match_requests").doc(reqId);
+    const reverseReqRef = db.collection("match_requests").doc(reverseReqId);
+    const matchRef = db.collection("matches").doc(matchId);
+    const myUserRef = db.collection("users").doc(myUid);
+    const senderUserRef = db.collection("users").doc(senderUid);
+
+    const [reqSnap, reverseReqSnap, matchSnap, mySnap, senderSnap] = await Promise.all([
+      tx.get(reqRef),
+      tx.get(reverseReqRef),
+      tx.get(matchRef),
+      tx.get(myUserRef),
+      tx.get(senderUserRef),
+    ]);
+
+    if (!reqSnap.exists) {
+      throw new HttpsError("not-found", "Match request not found.");
+    }
+    const reqData = reqSnap.data() || {};
+    if (reqData.receiverId !== myUid) {
+      throw new HttpsError("permission-denied", "You can only respond to requests sent to you.");
+    }
+    if (reqData.status !== "pending") {
+      if (action === "accept" && reqData.status === "accepted" && matchSnap.exists) {
+        return { status: "accepted", matchId };
+      }
+      throw new HttpsError("failed-precondition", `Match request was already ${reqData.status}.`);
+    }
+
+    const nowMs = Date.now();
+    const nowTs = admin.firestore.FieldValue.serverTimestamp();
+    const myData = mySnap.exists ? mySnap.data() || {} : {};
+    const senderData = senderSnap.exists ? senderSnap.data() || {} : {};
+    const myName = String(myData.displayName || "Member").trim();
+    const senderName = String(senderData.displayName || reqData.senderName || "Member").trim();
+    const myPhoto = extractPhotoUrls(myData)[0] || "";
+    const senderPhoto = extractPhotoUrls(senderData)[0] || String(reqData.senderPhotoUrl || "");
+
+    if (action === "accept") {
+      if (!matchSnap.exists) {
+        const u1 = myUid < senderUid ? myUid : senderUid;
+        const u2 = myUid < senderUid ? senderUid : myUid;
+        tx.set(matchRef, {
+          id: matchId,
+          user1Id: u1,
+          user2Id: u2,
+          user1Name: u1 === myUid ? myName : senderName,
+          user2Name: u2 === myUid ? myName : senderName,
+          user1Photo: u1 === myUid ? myPhoto : senderPhoto,
+          user2Photo: u2 === myUid ? myPhoto : senderPhoto,
+          users: [u1, u2],
+          lastMessage: "",
+          lastMessageSenderId: "",
+          unreadCounts: { [myUid]: 0, [senderUid]: 0 },
+          lastMessageTimestamp: nowTs,
+          createdAt: nowTs,
+        });
+      }
+
+      tx.update(reqRef, { status: "accepted", updatedAt: nowTs });
+      if (reverseReqSnap.exists) {
+        tx.update(reverseReqRef, { status: "accepted", updatedAt: nowTs });
+      }
+
+      if (notificationId) {
+        const notifRef = db.collection("users").doc(myUid).collection("notifications").doc(notificationId);
+        tx.set(
+          notifRef,
+          { read: true, deliveryStatus: "read", actionStatus: "accepted", readAt: nowTs },
+          { merge: true }
+        );
+      }
+
+      // Notify BOTH users about the mutual match
+      const senderNotifRef = db.collection("users").doc(senderUid).collection("notifications").doc();
+      tx.set(senderNotifRef, {
+        id: senderNotifRef.id,
+        userId: senderUid,
+        title: "Match Accepted!",
+        message: `${myName} accepted your match request! Start a conversation now.`,
+        type: "match_accepted",
+        targetId: matchId,
+        senderName: myName,
+        senderPhotoUrl: myPhoto,
+        read: false,
+        delivered: false,
+        deliveryStatus: "saved",
+        createdAt: nowTs,
+      });
+
+      const receiverNotifRef = db.collection("users").doc(myUid).collection("notifications").doc();
+      tx.set(receiverNotifRef, {
+        id: receiverNotifRef.id,
+        userId: myUid,
+        title: "New Match!",
+        message: `You and ${senderName} are now matched! Start a conversation.`,
+        type: "match_accepted",
+        targetId: matchId,
+        senderName,
+        senderPhotoUrl: senderPhoto,
+        read: false,
+        delivered: false,
+        deliveryStatus: "saved",
+        createdAt: nowTs,
+      });
+
+      return { status: "accepted", matchId };
+    }
+
+    // REJECT: Do NOT create match, hide sender for exactly 48 hours, notify sender
+    tx.update(reqRef, { status: "rejected", updatedAt: nowTs });
+
+    const rejectionDocId = `${myUid}_${senderUid}`;
+    const expiresAt = admin.firestore.Timestamp.fromMillis(nowMs + REJECTION_COOLDOWN_MS);
+    tx.set(db.collection("rejections").doc(rejectionDocId), {
+      id: rejectionDocId,
+      rejectorUid: myUid,
+      rejectedUid: senderUid,
+      rejectedAt: nowTs,
+      expiresAt,
+    });
+
+    if (notificationId) {
+      const notifRef = db.collection("users").doc(myUid).collection("notifications").doc(notificationId);
+      tx.set(
+        notifRef,
+        { read: true, deliveryStatus: "read", actionStatus: "rejected", readAt: nowTs },
+        { merge: true }
+      );
+    }
+
+    const declineNotifRef = db.collection("users").doc(senderUid).collection("notifications").doc();
+    tx.set(declineNotifRef, {
+      id: declineNotifRef.id,
+      userId: senderUid,
+      title: "Match Request Declined",
+      message: DECLINED_REQUEST_MESSAGE,
+      type: "match_rejected",
+      targetId: myUid,
+      senderName: myName,
+      senderPhotoUrl: myPhoto,
+      read: false,
+      delivered: false,
+      deliveryStatus: "saved",
+      createdAt: nowTs,
+    });
+
+    return { status: "rejected", expiresAtMillis: nowMs + REJECTION_COOLDOWN_MS };
+  });
+
+  return response;
+});
+
+// =============================================================================
+// 5. SERVER-ENFORCED DAILY MESSAGE QUOTA (20/day Asia/Kolkata, Atomic)
+// =============================================================================
+
+exports.sendChatMessage = onCall(async (request) => {
+  const myUid = assertAuthenticated(request);
+  const matchId = String(request.data?.matchId || "").trim();
+  const text = String(request.data?.text || "").trim();
+  const imageUrl = String(request.data?.imageUrl || "").trim();
+
+  if (!matchId) {
+    throw new HttpsError("invalid-argument", "matchId is required.");
+  }
+  if (!text && !imageUrl) {
+    throw new HttpsError("invalid-argument", "Message cannot be empty.");
+  }
+  if (text.length > 4000) {
+    throw new HttpsError("invalid-argument", "Message exceeds maximum length of 4000 characters.");
+  }
+  if (imageUrl.length > 1500) {
+    throw new HttpsError("invalid-argument", "Image URL exceeds maximum length.");
+  }
+
+  const callerIsAdmin = await isTrustedAdmin(request.auth);
+  const dateKey = getAsiaKolkataDateKey();
+
+  const matchRef = db.collection("matches").doc(matchId);
+  const userRef = db.collection("users").doc(myUid);
+  const usageRef = db.collection("users").doc(myUid).collection("daily_usage").doc(dateKey);
+
+  // Verify user account & match before transaction
+  const [userSnap, matchSnapPre] = await Promise.all([userRef.get(), matchRef.get()]);
+  if (!callerIsAdmin && userSnap.exists && userSnap.data()?.accountStatus && userSnap.data().accountStatus !== "active") {
+    throw new HttpsError("permission-denied", "Your account is suspended or banned.");
+  }
+  if (!matchSnapPre.exists) {
+    throw new HttpsError("not-found", "Conversation not found.");
+  }
+  const matchPre = matchSnapPre.data() || {};
+  const participants = Array.isArray(matchPre.users)
+    ? matchPre.users
+    : [matchPre.user1Id, matchPre.user2Id].filter(Boolean);
+
+  if (!callerIsAdmin && !participants.includes(myUid)) {
+    throw new HttpsError("permission-denied", "You are not a participant in this conversation.");
+  }
+
+  const recipientUid = participants.find((u) => u && u !== myUid) || "";
+  if (!callerIsAdmin && recipientUid && (await isBlockedPair(myUid, recipientUid))) {
+    throw new HttpsError("permission-denied", "Messaging is unavailable because this user is blocked.");
+  }
+
+  // Atomic transaction: verify quota + create message + update match + increment quota.
+  // If any step fails, quota is NOT incremented.
+  const txResult = await db.runTransaction(async (tx) => {
+    const [usageSnap, freshMatchSnap] = await Promise.all([tx.get(usageRef), tx.get(matchRef)]);
+    if (!freshMatchSnap.exists) {
+      throw new HttpsError("not-found", "Conversation no longer exists.");
+    }
+
+    const currentSent = usageSnap.exists ? Number(usageSnap.data()?.messagesSent || 0) : 0;
+    if (!callerIsAdmin && currentSent >= DAILY_MESSAGE_LIMIT) {
+      throw new HttpsError(
+        "resource-exhausted",
+        `Daily message limit reached (${DAILY_MESSAGE_LIMIT}/${DAILY_MESSAGE_LIMIT}). Your quota resets at 12:00 AM IST.`
+      );
+    }
+
+    const msgRef = matchRef.collection("messages").doc();
+    const nowTs = admin.firestore.FieldValue.serverTimestamp();
+    const nowMs = Date.now();
+
+    tx.set(msgRef, {
+      id: msgRef.id,
+      matchId,
+      senderId: myUid,
+      text,
+      imageUrl,
+      status: "sent",
+      deletedForEveryone: false,
+      deletedFor: [],
+      localTimestamp: nowMs,
+      createdAt: nowTs,
+    });
+
+    const matchUpdate = {
+      lastMessage: text.length > 0 ? text : "Photo",
+      lastMessageSenderId: myUid,
+      lastMessageTimestamp: nowTs,
+    };
+    if (recipientUid) {
+      matchUpdate[`unreadCounts.${recipientUid}`] = admin.firestore.FieldValue.increment(1);
+    }
+    tx.update(matchRef, matchUpdate);
+
+    const newCount = currentSent + 1;
+    tx.set(
+      usageRef,
+      {
+        dateKey,
+        messagesSent: newCount,
+        updatedAt: nowTs,
+      },
+      { merge: true }
+    );
+
+    return {
+      messageId: msgRef.id,
+      messagesSentToday: newCount,
+      dailyLimit: DAILY_MESSAGE_LIMIT,
+      remainingMessages: callerIsAdmin ? DAILY_MESSAGE_LIMIT : Math.max(0, DAILY_MESSAGE_LIMIT - newCount),
+      isUnlimited: callerIsAdmin,
+      dateKey,
+    };
+  });
+
+  return txResult;
+});
+
+// =============================================================================
+// 6. DAILY VOICE/VIDEO CALL QUOTA FOUNDATION (1 Connected Call/Day Combined, IST)
+// =============================================================================
+
+exports.checkDailyCallEligibility = onCall(async (request) => {
+  const myUid = assertAuthenticated(request);
+  const callerIsAdmin = await isTrustedAdmin(request.auth);
+  const dateKey = getAsiaKolkataDateKey();
+
+  if (callerIsAdmin) {
+    return {
+      allowed: true,
+      connectedCallsToday: 0,
+      dailyLimit: DAILY_CALL_LIMIT,
+      remainingCalls: DAILY_CALL_LIMIT,
+      isUnlimited: true,
+      dateKey,
+      reason: "",
+    };
+  }
+
+  const usageSnap = await db.collection("users").doc(myUid).collection("daily_usage").doc(dateKey).get();
+  const connectedCallsToday = usageSnap.exists ? Number(usageSnap.data()?.connectedCallsCount || 0) : 0;
+  const allowed = connectedCallsToday < DAILY_CALL_LIMIT;
+
+  return {
+    allowed,
+    connectedCallsToday,
+    dailyLimit: DAILY_CALL_LIMIT,
+    remainingCalls: Math.max(0, DAILY_CALL_LIMIT - connectedCallsToday),
+    isUnlimited: false,
+    dateKey,
+    reason: allowed
+      ? ""
+      : "Daily call limit reached (1 connected voice or video call per day). Your quota resets at 12:00 AM IST.",
+  };
+});
+
+/**
+ * Records consumption of the combined daily voice/video call quota ONLY when a call
+ * is genuinely CONNECTED. Ringing, unanswered, rejected, cancelled, missed, busy,
+ * timeout, and failed calls NEVER consume the quota. Idempotent per callId.
+ */
+exports.recordConnectedCallQuota = onCall(async (request) => {
+  const myUid = assertAuthenticated(request);
+  const callId = String(request.data?.callId || "").trim();
+  if (!callId) {
+    throw new HttpsError("invalid-argument", "callId is required.");
+  }
+
+  const callRef = db.collection("calls").doc(callId);
+  const dateKey = getAsiaKolkataDateKey();
+
+  const preCallSnap = await callRef.get();
+  if (!preCallSnap.exists) {
+    throw new HttpsError("not-found", "Call session not found.");
+  }
+  const preCall = preCallSnap.data() || {};
+  if (myUid !== preCall.callerUid && myUid !== preCall.receiverUid) {
+    throw new HttpsError("permission-denied", "Only call participants can confirm connection.");
+  }
+
+  // Check whether the initiating caller is an exempt admin
+  const callerUid = preCall.callerUid;
+  const callerIsAdmin =
+    (callerUid === myUid && (await isTrustedAdmin(request.auth))) ||
+    (await db
+      .collection("admins")
+      .doc(callerUid)
+      .get()
+      .then((s) => s.exists && s.data()?.active !== false));
+
+  const usageRef = db.collection("users").doc(callerUid).collection("daily_usage").doc(dateKey);
+
+  const result = await db.runTransaction(async (tx) => {
+    const [callSnap, usageSnap] = await Promise.all([tx.get(callRef), tx.get(usageRef)]);
+    if (!callSnap.exists) {
+      throw new HttpsError("not-found", "Call session not found.");
+    }
+    const callData = callSnap.data() || {};
+
+    // Strictly reject non-connected states (ringing, rejected, missed, cancelled, busy, timeout, failed)
+    if (!["active", "accepted"].includes(callData.status)) {
+      throw new HttpsError(
+        "failed-precondition",
+        `Call in status '${callData.status}' is not connected and cannot consume quota.`
+      );
+    }
+
+    const usageData = usageSnap.exists ? usageSnap.data() || {} : {};
+    const countedIds = Array.isArray(usageData.countedCallIds) ? usageData.countedCallIds : [];
+    const currentConnectedCount = Number(usageData.connectedCallsCount || 0);
+
+    // Idempotency guard: prevent duplicate counting for the exact same callId
+    if (callData.quotaConsumed === true || countedIds.includes(callId)) {
+      return {
+        recorded: true,
+        alreadyCounted: true,
+        connectedCallsToday: currentConnectedCount,
+        dailyLimit: DAILY_CALL_LIMIT,
+        remainingCalls: callerIsAdmin ? DAILY_CALL_LIMIT : Math.max(0, DAILY_CALL_LIMIT - currentConnectedCount),
+        isUnlimited: callerIsAdmin,
+        dateKey: callData.quotaConsumedDateKey || dateKey,
+      };
+    }
+
+    if (!callerIsAdmin && currentConnectedCount >= DAILY_CALL_LIMIT) {
+      throw new HttpsError(
+        "resource-exhausted",
+        "Daily call limit reached (1 connected voice or video call per day). Resets at 12:00 AM IST."
+      );
+    }
+
+    const nowTs = admin.firestore.FieldValue.serverTimestamp();
+    const newCount = currentConnectedCount + 1;
+
+    tx.update(callRef, {
+      quotaConsumed: true,
+      quotaConsumedDateKey: dateKey,
+      callConnected: true,
+      connectedAt: nowTs,
+    });
+
+    tx.set(
+      usageRef,
+      {
+        dateKey,
+        connectedCallsCount: newCount,
+        countedCallIds: admin.firestore.FieldValue.arrayUnion(callId),
+        lastConnectedCallId: callId,
+        lastConnectedCallType: callData.callType || "voice",
+        updatedAt: nowTs,
+      },
+      { merge: true }
+    );
+
+    return {
+      recorded: true,
+      alreadyCounted: false,
+      connectedCallsToday: newCount,
+      dailyLimit: DAILY_CALL_LIMIT,
+      remainingCalls: callerIsAdmin ? DAILY_CALL_LIMIT : Math.max(0, DAILY_CALL_LIMIT - newCount),
+      isUnlimited: callerIsAdmin,
+      dateKey,
+    };
+  });
+
+  return result;
+});
+
+// =============================================================================
+// 7. TRUSTED ADMIN VERIFICATION, STATS AGGREGATION & LEGACY BACKFILL
+// =============================================================================
+
+exports.verifyAdminAccess = onCall(async (request) => {
+  if (!request.auth || !request.auth.uid) {
+    return { isAdmin: false };
+  }
+  const ok = await isTrustedAdmin(request.auth);
+  return { isAdmin: ok };
+});
+
+exports.getAdminDashboardStats = onCall(async (request) => {
+  await assertIsAdmin(request.auth);
+
+  const [
+    totalUsersAgg,
+    activeUsersAgg,
+    completedUsersAgg,
+    maleUsersAgg,
+    femaleUsersAgg,
+    matchesAgg,
+    reportsAgg,
+    activeCallsAgg,
+  ] = await Promise.all([
+    db.collection("users").count().get(),
+    db.collection("users").where("accountStatus", "==", "active").count().get(),
+    db.collection("users").where("profileCompleted", "==", true).count().get(),
+    db.collection("users").where("gender", "in", ["Man", "Male", "Men"]).count().get(),
+    db.collection("users").where("gender", "in", ["Woman", "Female", "Women"]).count().get(),
+    db.collection("matches").count().get(),
+    db.collection("reports").where("status", "==", "pending").count().get(),
+    db.collection("calls").where("status", "in", ["ringing", "active"]).count().get(),
+  ]);
+
+  const totalUsers = totalUsersAgg.data().count;
+  const completedProfiles = completedUsersAgg.data().count;
+
+  return {
+    totalUsers,
+    activeUsers: activeUsersAgg.data().count,
+    completedProfiles,
+    incompleteProfiles: Math.max(0, totalUsers - completedProfiles),
+    maleCount: maleUsersAgg.data().count,
+    femaleCount: femaleUsersAgg.data().count,
+    matchesCount: matchesAgg.data().count,
+    pendingReportsCount: reportsAgg.data().count,
+    activeCallsCount: activeCallsAgg.data().count,
+  };
+});
+
+/**
+ * Admin-only paginated backfill for legacy pre-update users -> public_profiles, public_user_index, member_ids.
+ */
+exports.backfillPublicProfiles = onCall(async (request) => {
+  await assertIsAdmin(request.auth);
+  const pageSize = Math.min(200, Math.max(10, Number(request.data?.pageSize || 100)));
+  const startAfterUid = typeof request.data?.startAfterUid === "string" ? request.data.startAfterUid : "";
+
+  let q = db.collection("users").orderBy(admin.firestore.FieldPath.documentId()).limit(pageSize);
+  if (startAfterUid) {
+    q = q.startAfter(startAfterUid);
+  }
+
+  const snap = await q.get();
+  let synced = 0;
+  for (const doc of snap.docs) {
+    await syncPublicProjection(doc.id, doc.data() || {});
+    synced++;
+  }
+
+  const lastDocId = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1].id : "";
+  return {
+    syncedCount: synced,
+    hasMore: snap.docs.length === pageSize,
+    lastDocId,
+  };
+});
+
+/**
+ * Automatic Trigger: Keeps /public_profiles/{uid} & /public_user_index/{memberId}
+ * synchronized with approved public fields ONLY whenever /users/{uid} is created or updated.
+ */
+exports.onUserDocumentWritten = onDocumentWritten("users/{userId}", async (event) => {
+  const { userId } = event.params;
+  const afterSnap = event.data?.after;
+
+  if (!afterSnap || !afterSnap.exists) {
+    // User deleted -> remove public profile
+    await db.collection("public_profiles").doc(userId).delete().catch(() => {});
+    return;
+  }
+
+  try {
+    await syncPublicProjection(userId, afterSnap.data() || {});
+  } catch (err) {
+    logger.error("onUserDocumentWritten sync failed", { userId, err: err.message });
+  }
+});
+
+// =============================================================================
+// 8. FCM PUSH NOTIFICATIONS & ADMIN BROADCAST FAN-OUT (Preserved + Enhanced)
+// =============================================================================
+
 function resolveChannelId(type) {
   switch (type) {
     case "call":
@@ -72,6 +1744,7 @@ function resolveChannelId(type) {
     case "match":
     case "match_request":
     case "match_accepted":
+    case "match_rejected":
       return "bondly_matches_channel";
     case "chat":
     case "message":
@@ -84,22 +1757,6 @@ function resolveChannelId(type) {
   }
 }
 
-/**
- * Checks whether either user has blocked the other.
- */
-async function isBlockedPair(uidA, uidB) {
-  if (!uidA || !uidB || uidA === uidB) return false;
-  const [b1, b2] = await Promise.all([
-    db.collection("blocks").doc(`${uidA}_${uidB}`).get(),
-    db.collection("blocks").doc(`${uidB}_${uidA}`).get(),
-  ]);
-  return b1.exists || b2.exists;
-}
-
-/**
- * Sends an FCM push to all registered tokens of a single user and prunes
- * any invalid or unregistered device tokens from users/{userId}.fcmTokens.
- */
 async function sendPushToUser(userId, payload) {
   const userRef = db.collection("users").doc(userId);
   const userSnap = await userRef.get();
@@ -144,7 +1801,6 @@ async function sendPushToUser(userId, payload) {
 
   const response = await messaging.sendEachForMulticast(multicastMessage);
 
-  // Clean up expired / uninstalled tokens
   const staleTokens = [];
   response.responses.forEach((res, idx) => {
     if (!res.success) {
@@ -170,12 +1826,6 @@ async function sendPushToUser(userId, payload) {
   };
 }
 
-/**
- * 1. Firestore Trigger: Dispatches FCM push whenever an inbox notification
- *    is created in users/{userId}/notifications/{notificationId}.
- *    Covers match_request, match_accepted, voice_call, video_call, and
- *    admin_announcement notifications written by the app or Cloud Functions.
- */
 exports.onNotificationCreated = onDocumentCreated(
   "users/{userId}/notifications/{notificationId}",
   async (event) => {
@@ -184,8 +1834,6 @@ exports.onNotificationCreated = onDocumentCreated(
 
     const { userId, notificationId } = event.params;
     const data = snap.data() || {};
-
-    // Skip if already pushed by broadcast fan-out
     if (data.pushDispatched === true) return;
 
     try {
@@ -208,10 +1856,6 @@ exports.onNotificationCreated = onDocumentCreated(
   }
 );
 
-/**
- * 2. Firestore Trigger: Sends real-time FCM push notification for new chat
- *    messages under matches/{matchId}/messages/{messageId}.
- */
 exports.onChatMessageCreated = onDocumentCreated(
   "matches/{matchId}/messages/{messageId}",
   async (event) => {
@@ -232,17 +1876,12 @@ exports.onChatMessageCreated = onDocumentCreated(
         ? match.users
         : [match.user1Id, match.user2Id].filter(Boolean);
 
-      if (!users.includes(senderId)) {
-        logger.warn("Sender not in match participants", { matchId, senderId });
-        return;
-      }
+      if (!users.includes(senderId)) return;
 
       const recipientUid = users.find((u) => u && u !== senderId);
       if (!recipientUid) return;
 
-      if (await isBlockedPair(senderId, recipientUid)) {
-        return;
-      }
+      if (await isBlockedPair(senderId, recipientUid)) return;
 
       const senderName =
         match.user1Id === senderId
@@ -264,10 +1903,6 @@ exports.onChatMessageCreated = onDocumentCreated(
   }
 );
 
-/**
- * Helper to fan out an admin broadcast document to target users' notification
- * inboxes and FCM tokens in safe chunks.
- */
 async function dispatchBroadcast(broadcastRef, broadcastData) {
   const {
     title,
@@ -280,13 +1915,12 @@ async function dispatchBroadcast(broadcastRef, broadcastData) {
   let recipientDocs = [];
 
   if (targetAudience === "all") {
-    const usersSnap = await db
-      .collection("users")
-      .where("accountStatus", "==", "active")
-      .get();
+    const usersSnap = await db.collection("users").where("accountStatus", "==", "active").get();
     recipientDocs = usersSnap.docs;
   } else {
-    const uniqueIds = [...new Set((targetUserIds || []).filter((id) => typeof id === "string" && id.trim().length > 0))];
+    const uniqueIds = [
+      ...new Set((targetUserIds || []).filter((id) => typeof id === "string" && id.trim().length > 0)),
+    ];
     for (let i = 0; i < uniqueIds.length; i += 30) {
       const chunk = uniqueIds.slice(i, i + 30);
       const refs = chunk.map((uid) => db.collection("users").doc(uid));
@@ -298,7 +1932,6 @@ async function dispatchBroadcast(broadcastRef, broadcastData) {
   const allTokens = [];
   const tokenOwnerMap = new Map();
 
-  // 1. Write inbox notifications in safe batches of <= 400
   for (let i = 0; i < recipientDocs.length; i += MAX_BATCH_WRITES) {
     const slice = recipientDocs.slice(i, i + MAX_BATCH_WRITES);
     const batch = db.batch();
@@ -336,7 +1969,6 @@ async function dispatchBroadcast(broadcastRef, broadcastData) {
     await batch.commit();
   }
 
-  // 2. Dispatch FCM multicast pushes in chunks of <= 500
   let pushSuccessCount = 0;
   const staleByUser = new Map();
 
@@ -384,7 +2016,6 @@ async function dispatchBroadcast(broadcastRef, broadcastData) {
     });
   }
 
-  // 3. Prune stale tokens
   for (const [uid, badTokens] of staleByUser.entries()) {
     await db
       .collection("users")
@@ -395,7 +2026,6 @@ async function dispatchBroadcast(broadcastRef, broadcastData) {
       .catch(() => {});
   }
 
-  // 4. Update broadcast record with delivery telemetry
   await broadcastRef.update({
     status: "sent",
     recipientCount: recipientDocs.length,
@@ -409,10 +2039,6 @@ async function dispatchBroadcast(broadcastRef, broadcastData) {
   };
 }
 
-/**
- * 3. Firestore Trigger: Automatically delivers broadcasts written to
- *    /broadcasts/{broadcastId} by a verified Admin when status == 'published'.
- */
 exports.onAdminBroadcastCreated = onDocumentCreated(
   "broadcasts/{broadcastId}",
   async (event) => {
@@ -433,11 +2059,6 @@ exports.onAdminBroadcastCreated = onDocumentCreated(
   }
 );
 
-/**
- * 4. HTTPS Callable Function: Allows Admin Dashboard / Admin tooling to send
- *    an official broadcast to 'all', 'selected', or 'single' users with strict
- *    server-side admin validation and immutable audit logging.
- */
 exports.sendAdminBroadcast = onCall(async (request) => {
   await assertIsAdmin(request.auth);
 
@@ -482,7 +2103,6 @@ exports.sendAdminBroadcast = onCall(async (request) => {
   await broadcastRef.set(payload);
   const stats = await dispatchBroadcast(broadcastRef, payload);
 
-  // Immutable admin audit log
   const auditRef = db.collection("admin_audit_logs").doc();
   await auditRef.set({
     logId: auditRef.id,
@@ -500,3 +2120,21 @@ exports.sendAdminBroadcast = onCall(async (request) => {
     pushSuccessCount: stats.pushSuccessCount,
   };
 });
+
+// Export pure helpers for unit testing
+exports._helpers = {
+  DAILY_MESSAGE_LIMIT,
+  DAILY_CALL_LIMIT,
+  DAILY_DISCOVER_IMPRESSION_LIMIT,
+  REJECTION_COOLDOWN_MS,
+  NEW_USER_BOOST_WINDOW_MS,
+  DECLINED_REQUEST_MESSAGE,
+  getAsiaKolkataDateKey,
+  normalizeGenderCategory,
+  getTargetGenderValues,
+  resolveEffectiveMemberId,
+  sanitizePublicProfile,
+  normalizeMemberIdCandidates,
+  selectDiscoverBatch,
+  sortedMatchId,
+};

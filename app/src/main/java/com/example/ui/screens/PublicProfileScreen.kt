@@ -43,9 +43,12 @@ fun PublicProfileScreen(
 ) {
     val coroutineScope = rememberCoroutineScope()
     val targetProfile by repository.observeProfile(targetUserId).collectAsState(initial = null)
-    val currentUserProfile by repository.observeProfile(currentUserId).collectAsState(initial = null)
-    val isCurrentAdmin = currentUserProfile?.isAdmin == true
+    var isCurrentAdmin by remember(currentUserId) { mutableStateOf(false) }
+    LaunchedEffect(currentUserId) {
+        isCurrentAdmin = repository.checkIsAdmin(currentUserId)
+    }
     val incomingRequest by repository.observeMatchRequest(senderUid = targetUserId, receiverUid = currentUserId).collectAsState(initial = null)
+    val outgoingRequest by repository.observeMatchRequest(senderUid = currentUserId, receiverUid = targetUserId).collectAsState(initial = null)
     val existingMatch by repository.observeMatchBetween(currentUserId, targetUserId).collectAsState(initial = null)
     var likeSent by remember { mutableStateOf(false) }
     var isProcessingAction by remember { mutableStateOf(false) }
@@ -99,13 +102,13 @@ fun PublicProfileScreen(
                 LoadingState(message = "Loading profile...")
             }
         } else {
-            val photos = profile.profilePhotoUrls.ifEmpty {
-                listOf("https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=600&q=80")
+            val photos = remember(profile.profilePhotoUrls) {
+                profile.profilePhotoUrls.filter { it.isNotBlank() }
             }
             var selectedPhotoIndex by remember { mutableIntStateOf(0) }
             var showFullScreenViewer by remember { mutableStateOf(false) }
 
-            if (showFullScreenViewer) {
+            if (showFullScreenViewer && photos.isNotEmpty()) {
                 com.example.ui.components.FullScreenImageViewer(
                     photoUrls = photos,
                     initialIndex = selectedPhotoIndex,
@@ -122,43 +125,62 @@ fun PublicProfileScreen(
             ) {
                 // Photos Carousel
                 item {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        itemsIndexed(photos) { idx, photoUrl ->
-                            Box(
-                                modifier = Modifier
-                                    .width(280.dp)
-                                    .height(360.dp)
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .border(1.dp, CharcoalBorder, RoundedCornerShape(20.dp))
-                                    .clickable {
-                                        selectedPhotoIndex = idx
-                                        showFullScreenViewer = true
-                                    }
-                            ) {
-                                AsyncImage(
-                                    model = photoUrl,
-                                    contentDescription = "Photo ${idx + 1}",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-
+                    if (photos.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(240.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(CharcoalCardElevated)
+                                .border(1.dp, CharcoalBorder, RoundedCornerShape(20.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Person,
+                                contentDescription = profile.displayName,
+                                tint = TextMuted,
+                                modifier = Modifier.size(64.dp)
+                            )
+                        }
+                    } else {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            itemsIndexed(photos) { idx, photoUrl ->
                                 Box(
                                     modifier = Modifier
-                                        .padding(12.dp)
-                                        .align(Alignment.BottomEnd)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(CharcoalDark.copy(alpha = 0.75f))
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        .width(280.dp)
+                                        .height(360.dp)
+                                        .clip(RoundedCornerShape(20.dp))
+                                        .border(1.dp, CharcoalBorder, RoundedCornerShape(20.dp))
+                                        .clickable {
+                                            selectedPhotoIndex = idx
+                                            showFullScreenViewer = true
+                                        }
                                 ) {
-                                    Text(
-                                        text = "${idx + 1}/${photos.size}",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = TextWhite
+                                    AsyncImage(
+                                        model = photoUrl,
+                                        contentDescription = "Photo ${idx + 1}",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
                                     )
+
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(12.dp)
+                                            .align(Alignment.BottomEnd)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(CharcoalDark.copy(alpha = 0.75f))
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = "${idx + 1}/${photos.size}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = TextWhite
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -189,7 +211,7 @@ fun PublicProfileScreen(
                                     Spacer(modifier = Modifier.width(8.dp))
                                     VerifiedBadge()
                                 }
-                                OnlineIndicator(isOnline = profile.isOnline)
+                                OnlineIndicator(isOnline = profile.isVisibleOnlineTo(isCurrentAdmin))
                             }
 
                             Spacer(modifier = Modifier.height(10.dp))
@@ -199,7 +221,11 @@ fun PublicProfileScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                UserIdChip(publicUserId = profile.publicUserId)
+                                if (profile.effectiveMemberId.isNotEmpty()) {
+                                    UserIdChip(publicUserId = profile.effectiveMemberId)
+                                } else {
+                                    Spacer(modifier = Modifier.width(1.dp))
+                                }
                                 LevelBadge(level = profile.userLevel, isAdmin = profile.isAdmin)
                             }
                         }
@@ -410,10 +436,14 @@ fun PublicProfileScreen(
                                             if (!isProcessingAction) {
                                                 isProcessingAction = true
                                                 coroutineScope.launch {
-                                                    repository.rejectUser(profile.userId)
+                                                    val res = repository.rejectMatchRequest(profile.userId)
                                                     isProcessingAction = false
-                                                    android.widget.Toast.makeText(context, "Match request passed", android.widget.Toast.LENGTH_SHORT).show()
-                                                    onBack()
+                                                    if (res.isSuccess) {
+                                                        android.widget.Toast.makeText(context, "Match request declined", android.widget.Toast.LENGTH_SHORT).show()
+                                                        onBack()
+                                                    } else {
+                                                        actionFeedback = res.exceptionOrNull()?.localizedMessage ?: "Failed to decline request"
+                                                    }
                                                 }
                                             }
                                         },
@@ -512,6 +542,7 @@ fun PublicProfileScreen(
                                 }
                             } else {
                                 // CASE 4: UNMATCHED REGULAR MEMBER BROWSING
+                                val isOutgoingPending = likeSent || outgoingRequest?.status == "pending"
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -521,17 +552,23 @@ fun PublicProfileScreen(
                                         // Pass Button
                                         IconButton(
                                             onClick = {
-                                                coroutineScope.launch {
-                                                    repository.rejectUser(profile.userId)
-                                                    actionFeedback = "Passed profile"
-                                                    likeSent = false
+                                                if (!isProcessingAction) {
+                                                    isProcessingAction = true
+                                                    coroutineScope.launch {
+                                                        repository.rejectUser(profile.userId)
+                                                        isProcessingAction = false
+                                                        actionFeedback = "Profile hidden for 48 hours"
+                                                        likeSent = false
+                                                    }
                                                 }
                                             },
+                                            enabled = !isProcessingAction,
                                             modifier = Modifier
                                                 .size(54.dp)
                                                 .clip(CircleShape)
                                                 .background(CharcoalCardElevated)
                                                 .border(1.5.dp, CharcoalBorder, CircleShape)
+                                                .testTag("public_profile_pass_button")
                                         ) {
                                             Icon(Icons.Filled.Close, contentDescription = "Pass", tint = TextMuted, modifier = Modifier.size(24.dp))
                                         }
@@ -539,26 +576,32 @@ fun PublicProfileScreen(
                                         // Match / Like Button
                                         IconButton(
                                             onClick = {
-                                                coroutineScope.launch {
-                                                    val matchRes = repository.sendLike(profile.userId)
-                                                    matchRes.onSuccess { mutual ->
-                                                        likeSent = true
-                                                        actionFeedback = if (mutual) "It's a Mutual Match! 🎉" else "Match request sent! 💖"
-                                                    }.onFailure { err ->
-                                                        actionFeedback = err.localizedMessage ?: "Failed to send request"
+                                                if (!isProcessingAction && !isOutgoingPending) {
+                                                    isProcessingAction = true
+                                                    coroutineScope.launch {
+                                                        val matchRes = repository.sendLike(profile.userId)
+                                                        isProcessingAction = false
+                                                        matchRes.onSuccess { mutual ->
+                                                            likeSent = true
+                                                            actionFeedback = if (mutual) "It's a Mutual Match! Chat is now unlocked." else "Match request sent!"
+                                                        }.onFailure { err ->
+                                                            actionFeedback = err.localizedMessage ?: "Failed to send request"
+                                                        }
                                                     }
                                                 }
                                             },
+                                            enabled = !isProcessingAction && !isOutgoingPending,
                                             modifier = Modifier
                                                 .size(56.dp)
                                                 .clip(CircleShape)
-                                                .background(if (likeSent) BondlyPink else CharcoalCardElevated)
+                                                .background(if (isOutgoingPending) BondlyPink else CharcoalCardElevated)
                                                 .border(1.5.dp, BondlyPink, CircleShape)
+                                                .testTag("public_profile_like_button")
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Filled.Favorite,
-                                                contentDescription = "Match Profile",
-                                                tint = if (likeSent) TextWhite else BondlyPink,
+                                                contentDescription = "Send Match Request",
+                                                tint = if (isOutgoingPending) TextWhite else BondlyPink,
                                                 modifier = Modifier.size(28.dp)
                                             )
                                         }
@@ -566,9 +609,13 @@ fun PublicProfileScreen(
 
                                     Spacer(modifier = Modifier.height(10.dp))
                                     Text(
-                                        text = "🔒 Direct messaging and calls unlock once you both match",
+                                        text = if (isOutgoingPending) {
+                                            "Match request pending response"
+                                        } else {
+                                            "Direct messaging and calls unlock once you both match"
+                                        },
                                         fontSize = 11.sp,
-                                        color = TextMuted
+                                        color = if (isOutgoingPending) BondlyPink else TextMuted
                                     )
                                 }
                             }

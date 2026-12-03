@@ -36,14 +36,16 @@ import com.example.util.UserLevelManager
 fun ProfileScreen(
     currentUserId: String,
     userProfile: UserProfile?,
-    onNavigateToSettings: () -> Unit
+    onNavigateToSettings: () -> Unit,
+    isCurrentAdmin: Boolean = false
 ) {
     val context = LocalContext.current
     val profile = userProfile ?: UserProfile()
     val progression = remember(profile) { UserLevelManager.calculateProgression(profile) }
-    val photos = profile.profilePhotoUrls.ifEmpty {
-        listOf("https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=600&q=80")
+    val photos = remember(profile.profilePhotoUrls) {
+        profile.profilePhotoUrls.filter { it.isNotBlank() }
     }
+    val memberId = profile.effectiveMemberId
     var selectedPhotoIndex by remember { mutableIntStateOf(0) }
     var showFullScreenViewer by remember { mutableStateOf(false) }
 
@@ -95,11 +97,33 @@ fun ProfileScreen(
             // Photos Carousel
             item {
                 Column {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        itemsIndexed(photos) { idx, photoUrl ->
+                    if (photos.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(220.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(CharcoalCardElevated)
+                                .border(1.dp, CharcoalBorder, RoundedCornerShape(20.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    imageVector = Icons.Filled.Person,
+                                    contentDescription = "No profile photos",
+                                    tint = TextMuted,
+                                    modifier = Modifier.size(56.dp)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text("No profile photos uploaded yet", color = TextMuted, fontSize = 13.sp)
+                            }
+                        }
+                    } else {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            itemsIndexed(photos) { idx, photoUrl ->
                             Box(
                                 modifier = Modifier
                                     .width(260.dp)
@@ -151,6 +175,7 @@ fun ProfileScreen(
                                         color = TextWhite
                                     )
                                 }
+                                }
                             }
                         }
                     }
@@ -191,24 +216,27 @@ fun ProfileScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            UserIdChip(publicUserId = profile.publicUserId.ifEmpty { "BONDLY-NEW" })
+                            UserIdChip(publicUserId = memberId.ifEmpty { "Assigning ID..." })
 
                             IconButton(
                                 onClick = {
-                                    val shareIntent = Intent().apply {
-                                        action = Intent.ACTION_SEND
-                                        putExtra(Intent.EXTRA_TEXT, "Connect with me on Bondly! My Public ID is ${profile.publicUserId}.")
-                                        type = "text/plain"
+                                    if (memberId.isNotEmpty()) {
+                                        val shareIntent = Intent().apply {
+                                            action = Intent.ACTION_SEND
+                                            putExtra(Intent.EXTRA_TEXT, "Connect with me on Bondly! My Member ID is $memberId.")
+                                            type = "text/plain"
+                                        }
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share Member ID"))
                                     }
-                                    context.startActivity(Intent.createChooser(shareIntent, "Share Public ID"))
                                 },
-                                modifier = Modifier.size(36.dp)
+                                enabled = memberId.isNotEmpty(),
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Share,
-                                    contentDescription = "Share ID",
-                                    tint = BondlyPink,
-                                    modifier = Modifier.size(18.dp)
+                                    contentDescription = "Share Member ID",
+                                    tint = if (memberId.isNotEmpty()) BondlyPink else TextMuted,
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
@@ -236,16 +264,16 @@ fun ProfileScreen(
                                 fontWeight = FontWeight.Bold,
                                 color = TextWhite
                             )
-                            LevelBadge(level = profile.userLevel, isAdmin = profile.isAdmin)
+                            LevelBadge(level = profile.userLevel, isAdmin = isCurrentAdmin)
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
 
                         Text(
-                            text = if (profile.isAdmin) "Bondly Exclusive Account" else progression.currentLevelName,
+                            text = if (isCurrentAdmin) "Bondly Exclusive Account" else progression.currentLevelName,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (profile.isAdmin) BondlyGold else BondlyPink
+                            color = if (isCurrentAdmin) BondlyGold else BondlyPink
                         )
 
                         Spacer(modifier = Modifier.height(6.dp))
@@ -412,7 +440,7 @@ fun ProfileScreen(
         }
     }
 
-    if (showFullScreenViewer) {
+    if (showFullScreenViewer && photos.isNotEmpty()) {
         com.example.ui.components.FullScreenImageViewer(
             photoUrls = photos,
             initialIndex = selectedPhotoIndex,

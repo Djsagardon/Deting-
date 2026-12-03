@@ -41,22 +41,77 @@ fun DiscoverScreen(
     onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit
 ) {
     val coroutineScope = rememberCoroutineScope()
-    val rawProfiles by repository.observeDiscoveryUsers(
-        myGender = currentUserProfile?.gender ?: "",
-        myPreference = currentUserProfile?.datingPreference ?: "Everyone"
-    ).collectAsState(initial = emptyList())
+    val context = androidx.compose.ui.platform.LocalContext.current
 
-    var excludedIds by remember { mutableStateOf(setOf<String>()) }
-    var currentIndex by remember { mutableIntStateOf(0) }
+    var batchProfiles by remember { mutableStateOf<List<UserProfile>>(emptyList()) }
+    var actedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var sessionSeenIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var isLoading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
+    var limitReached by remember { mutableStateOf(false) }
+    var usedToday by remember { mutableIntStateOf(0) }
+    var dailyLimit by remember { mutableIntStateOf(10) }
+    var isUnlimited by remember { mutableStateOf(false) }
+    var statusMessage by remember { mutableStateOf("") }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
     var matchedUser by remember { mutableStateOf<UserProfile?>(null) }
     var isSwiping by remember { mutableStateOf(false) }
 
-    val candidates = remember(rawProfiles, excludedIds, currentUserId) {
-        rawProfiles.filter {
+    fun loadRecommendations(isRefresh: Boolean) {
+        if (currentUserId.isBlank()) return
+        coroutineScope.launch {
+            if (isRefresh) isRefreshing = true else isLoading = true
+            errorMessage = null
+            val excludeList = (actedIds + if (isRefresh) batchProfiles.map { it.userId } else emptyList()).distinct()
+            val result = repository.fetchDiscoverRecommendations(
+                excludeIds = excludeList,
+                batchSize = 10
+            )
+            result.onSuccess { batch ->
+                val fresh = batch.profiles
+                    .filter { it.userId != currentUserId && it.userId !in actedIds }
+                    .distinctBy { it.userId }
+                batchProfiles = fresh
+                sessionSeenIds = sessionSeenIds + fresh.map { it.userId }
+                usedToday = batch.usedToday
+                dailyLimit = batch.dailyLimit
+                limitReached = batch.limitReached
+                isUnlimited = batch.isUnlimited
+                statusMessage = batch.message
+                if (isRefresh) {
+                    val toastText = when {
+                        fresh.isNotEmpty() -> "Loaded ${fresh.size} fresh profile${if (fresh.size == 1) "" else "s"}."
+                        batch.limitReached -> "Daily discovery limit reached (${batch.dailyLimit}/${batch.dailyLimit}). Resets at 12:00 AM IST."
+                        else -> batch.message.ifBlank { "No new profiles available right now." }
+                    }
+                    android.widget.Toast.makeText(context, toastText, android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { err ->
+                errorMessage = com.example.util.BondlyErrorClassifier.getUserFriendlyMessage(err)
+                if (isRefresh) {
+                    android.widget.Toast.makeText(context, errorMessage, android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+            isLoading = false
+            isRefreshing = false
+        }
+    }
+
+    LaunchedEffect(currentUserId, currentUserProfile?.gender) {
+        if (currentUserId.isNotBlank() && !currentUserProfile?.gender.isNullOrBlank()) {
+            loadRecommendations(isRefresh = false)
+        } else if (currentUserId.isNotBlank() && currentUserProfile != null) {
+            isLoading = false
+            statusMessage = "Please set your gender (Male or Female) in your profile to discover compatible matches."
+        }
+    }
+
+    val candidates = remember(batchProfiles, actedIds, currentUserId) {
+        batchProfiles.filter {
             it.userId != currentUserId &&
-            !excludedIds.contains(it.userId) &&
-            it.profileCompleted &&
-            it.profilePhotoUrls.size >= 5
+                it.userId !in actedIds &&
+                it.profileCompleted &&
+                it.profilePhotoUrls.size >= 5
         }
     }
 
@@ -78,15 +133,34 @@ fun DiscoverScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Discover",
+                            style = MaterialTheme.typography.headlineMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = TextWhite
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = CharcoalCardElevated,
+                            border = androidx.compose.foundation.BorderStroke(
+                                1.dp,
+                                if (limitReached && !isUnlimited) WarningOrange else CharcoalBorder
+                            )
+                        ) {
+                            Text(
+                                text = if (isUnlimited) "Unlimited" else "${usedToday.coerceAtMost(dailyLimit)}/$dailyLimit today",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (limitReached && !isUnlimited) WarningOrange else BondlyPink,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
                     Text(
-                        text = "Discover",
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = TextWhite
-                    )
-                    Text(
-                        text = "Find meaningful Indian connections",
+                        text = "Smart daily recommendations for you",
                         fontSize = 13.sp,
                         color = TextMuted
                     )
@@ -95,28 +169,38 @@ fun DiscoverScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     IconButton(
                         onClick = {
-                            currentIndex = 0
-                            excludedIds = emptySet()
+                            if (!isLoading && !isRefreshing) {
+                                loadRecommendations(isRefresh = true)
+                            }
                         },
+                        enabled = !isLoading && !isRefreshing,
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .background(CharcoalCardElevated)
                             .border(1.dp, CharcoalBorder, CircleShape)
                             .testTag("refresh_discover_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Refresh,
-                            contentDescription = "Refresh",
-                            tint = TextLightGrey,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        if (isRefreshing) {
+                            CircularProgressIndicator(
+                                color = BondlyPink,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = "Refresh recommendations",
+                                tint = TextLightGrey,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
 
                     IconButton(
                         onClick = onNavigateToSearchById,
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .background(CharcoalCardElevated)
                             .border(1.dp, CharcoalBorder, CircleShape)
@@ -124,7 +208,7 @@ fun DiscoverScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Search,
-                            contentDescription = "Search by Bondly ID",
+                            contentDescription = "Search by Member ID",
                             tint = BondlyPink,
                             modifier = Modifier.size(20.dp)
                         )
@@ -133,16 +217,45 @@ fun DiscoverScreen(
             }
 
             // Body
-            if (candidates.isEmpty() || currentIndex >= candidates.size) {
+            if (isLoading) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = BondlyPink)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text(
+                            text = "Finding compatible profiles...",
+                            color = TextMuted,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            } else if (candidates.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val emptyTitle = when {
+                        errorMessage != null -> "Unable to Load Profiles"
+                        limitReached && !isUnlimited -> "Daily Limit Reached ($dailyLimit/$dailyLimit)"
+                        else -> "No More Profiles Right Now"
+                    }
+                    val emptyDesc = when {
+                        errorMessage != null -> errorMessage!!
+                        limitReached && !isUnlimited -> "You've viewed all $dailyLimit daily recommendations. Fresh profiles unlock at 12:00 AM IST."
+                        statusMessage.isNotBlank() -> statusMessage
+                        else -> "No new eligible profiles are available right now. Tap Refresh to check again or search by Member ID."
+                    }
+
                     EmptyState(
-                        title = "No More Profiles Right Now",
-                        description = "You've viewed all compatible profiles. Tap Refresh to check again or search directly by unique Bondly ID.",
+                        title = emptyTitle,
+                        description = emptyDesc,
                         icon = {
                             Box(
                                 modifier = Modifier
@@ -152,9 +265,9 @@ fun DiscoverScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Outlined.PersonSearch,
+                                    imageVector = if (limitReached && !isUnlimited) Icons.Outlined.Schedule else Icons.Outlined.PersonSearch,
                                     contentDescription = null,
-                                    tint = BondlyPink,
+                                    tint = if (limitReached && !isUnlimited) WarningOrange else BondlyPink,
                                     modifier = Modifier.size(36.dp)
                                 )
                             }
@@ -165,14 +278,13 @@ fun DiscoverScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 PrimaryButton(
-                                    text = "Refresh Profiles",
-                                    onClick = {
-                                        currentIndex = 0
-                                        excludedIds = emptySet()
-                                    }
+                                    text = if (isRefreshing) "Refreshing..." else "Refresh Profiles",
+                                    enabled = !isRefreshing,
+                                    onClick = { loadRecommendations(isRefresh = true) },
+                                    modifier = Modifier.testTag("empty_refresh_profiles_button")
                                 )
                                 SecondaryButton(
-                                    text = "Find by Public User ID",
+                                    text = "Search by Member ID",
                                     onClick = onNavigateToSearchById
                                 )
                             }
@@ -180,8 +292,7 @@ fun DiscoverScreen(
                     )
                 }
             } else {
-                val context = androidx.compose.ui.platform.LocalContext.current
-                val currentCandidate = candidates[currentIndex]
+                val currentCandidate = candidates.first()
 
                 Box(
                     modifier = Modifier
@@ -198,20 +309,15 @@ fun DiscoverScreen(
                                 coroutineScope.launch {
                                     val result = repository.sendLike(currentCandidate.userId)
                                     result.onSuccess { isMutual ->
-                                        excludedIds = excludedIds + currentCandidate.userId
+                                        actedIds = actedIds + currentCandidate.userId
                                         if (isMutual) {
                                             matchedUser = currentCandidate
                                         } else {
                                             android.widget.Toast.makeText(
                                                 context,
-                                                "Match request sent to ${currentCandidate.displayName}! 💖",
+                                                "Match request sent to ${currentCandidate.displayName}!",
                                                 android.widget.Toast.LENGTH_SHORT
                                             ).show()
-                                        }
-                                        if (currentIndex < candidates.size - 1) {
-                                            currentIndex++
-                                        } else {
-                                            currentIndex = 0
                                         }
                                     }.onFailure { err ->
                                         android.widget.Toast.makeText(
@@ -228,16 +334,18 @@ fun DiscoverScreen(
                             if (!isSwiping) {
                                 isSwiping = true
                                 val rejectedId = currentCandidate.userId
-                                excludedIds = excludedIds + rejectedId
+                                actedIds = actedIds + rejectedId
                                 coroutineScope.launch {
-                                    repository.rejectUser(rejectedId)
+                                    val rejResult = repository.rejectUser(rejectedId)
+                                    rejResult.onFailure { err ->
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            err.localizedMessage ?: "Could not save pass",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    isSwiping = false
                                 }
-                                if (currentIndex < candidates.size - 1) {
-                                    currentIndex++
-                                } else {
-                                    currentIndex = 0
-                                }
-                                isSwiping = false
                             }
                         },
                         onSuperLike = {
@@ -246,20 +354,15 @@ fun DiscoverScreen(
                                 coroutineScope.launch {
                                     val result = repository.sendLike(currentCandidate.userId, type = "superlike")
                                     result.onSuccess { isMutual ->
-                                        excludedIds = excludedIds + currentCandidate.userId
+                                        actedIds = actedIds + currentCandidate.userId
                                         if (isMutual) {
                                             matchedUser = currentCandidate
                                         } else {
                                             android.widget.Toast.makeText(
                                                 context,
-                                                "Super Like sent to ${currentCandidate.displayName}! ⭐",
+                                                "Super Like sent to ${currentCandidate.displayName}!",
                                                 android.widget.Toast.LENGTH_SHORT
                                             ).show()
-                                        }
-                                        if (currentIndex < candidates.size - 1) {
-                                            currentIndex++
-                                        } else {
-                                            currentIndex = 0
                                         }
                                     }.onFailure { err ->
                                         android.widget.Toast.makeText(

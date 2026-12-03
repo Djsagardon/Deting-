@@ -307,6 +307,11 @@ fun EditProfileScreen(
                             Toast.makeText(context, "Display name cannot be empty", Toast.LENGTH_SHORT).show()
                             return@PrimaryButton
                         }
+                        val effectiveGender = gender.ifBlank { base.gender }.trim()
+                        if (effectiveGender.isBlank()) {
+                            Toast.makeText(context, "Please select your gender", Toast.LENGTH_SHORT).show()
+                            return@PrimaryButton
+                        }
                         if (!com.example.util.NetworkConnectivityManager.isConnected()) {
                             Toast.makeText(context, "No internet connection. Please connect to the internet and try again.", Toast.LENGTH_SHORT).show()
                             return@PrimaryButton
@@ -315,7 +320,7 @@ fun EditProfileScreen(
                         coroutineScope.launch {
                             val updated = base.copy(
                                 displayName = displayName.trim(),
-                                gender = gender.ifEmpty { base.gender },
+                                gender = effectiveGender,
                                 bio = bio.trim(),
                                 city = city.trim(),
                                 state = selectedState.trim(),

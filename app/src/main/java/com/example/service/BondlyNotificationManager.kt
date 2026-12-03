@@ -94,7 +94,7 @@ object BondlyNotificationManager {
 
             val channelId = when (type) {
                 "call", "voice_call", "video_call" -> CHANNEL_CALLS
-                "match_request", "match", "match_accepted" -> CHANNEL_MATCHES
+                "match_request", "match", "match_accepted", "match_rejected" -> CHANNEL_MATCHES
                 "chat", "message" -> CHANNEL_MESSAGES
                 else -> CHANNEL_ANNOUNCEMENTS
             }

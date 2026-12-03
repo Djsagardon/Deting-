@@ -47,8 +47,8 @@ fun ProfileCard(
     val coroutineScope = rememberCoroutineScope()
     var photoIndex by remember(profile.userId) { mutableIntStateOf(0) }
     var showFullScreenViewer by remember { mutableStateOf(false) }
-    val photos = profile.profilePhotoUrls.ifEmpty {
-        listOf("https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=600&q=80")
+    val photos = remember(profile.profilePhotoUrls) {
+        profile.profilePhotoUrls.filter { it.isNotBlank() }
     }
 
     var dragOffsetY by remember(profile.userId) { mutableFloatStateOf(0f) }
@@ -113,12 +113,28 @@ fun ProfileCard(
                             }
                         }
                 ) {
-                    AsyncImage(
-                        model = photos.getOrElse(photoIndex) { photos[0] },
-                        contentDescription = profile.displayName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    if (photos.isNotEmpty()) {
+                        AsyncImage(
+                            model = photos.getOrElse(photoIndex) { photos[0] },
+                            contentDescription = profile.displayName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(CharcoalCardElevated),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Person,
+                                contentDescription = profile.displayName,
+                                tint = TextMuted,
+                                modifier = Modifier.size(72.dp)
+                            )
+                        }
+                    }
 
                     // Dark Bottom Gradient
                     Box(
@@ -174,14 +190,16 @@ fun ProfileCard(
                                 }
                                 Spacer(modifier = Modifier.width(6.dp))
                             }
-                            IconButton(
-                                onClick = { showFullScreenViewer = true },
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.Black.copy(alpha = 0.65f))
-                            ) {
-                                Icon(Icons.Default.Fullscreen, contentDescription = "View Fullscreen", tint = TextWhite, modifier = Modifier.size(18.dp))
+                            if (photos.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { showFullScreenViewer = true },
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.65f))
+                                ) {
+                                    Icon(Icons.Default.Fullscreen, contentDescription = "View Fullscreen", tint = TextWhite, modifier = Modifier.size(18.dp))
+                                }
                             }
                         }
                     }
@@ -215,7 +233,7 @@ fun ProfileCard(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = "${profile.displayName}, ${if (profile.age > 0) profile.age else 24}",
+                                text = if (profile.age > 0) "${profile.displayName}, ${profile.age}" else profile.displayName,
                                 style = MaterialTheme.typography.headlineMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = TextWhite
@@ -349,7 +367,7 @@ fun ProfileCard(
         }
     }
 
-    if (showFullScreenViewer) {
+    if (showFullScreenViewer && photos.isNotEmpty()) {
         FullScreenImageViewer(
             photoUrls = photos,
             initialIndex = photoIndex,

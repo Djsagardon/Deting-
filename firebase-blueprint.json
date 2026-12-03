@@ -55,6 +55,7 @@
           "enum": [
             "match_request",
             "match_accepted",
+            "match_rejected",
             "match",
             "chat",
             "message",
@@ -69,6 +70,7 @@
         "targetId": { "type": "string" },
         "senderName": { "type": "string" },
         "senderPhotoUrl": { "type": "string" },
+        "actionStatus": { "type": "string", "enum": ["", "pending", "accepted", "rejected"] },
         "read": { "type": "boolean" },
         "delivered": { "type": "boolean" },
         "deliveryStatus": { "type": "string", "enum": ["saved", "queued", "delivered", "read"] },
@@ -160,6 +162,7 @@
         "lastMessage": { "type": "string" },
         "lastMessageSenderId": { "type": "string" },
         "lastMessageTimestamp": { "type": "string", "format": "date-time" },
+        "unreadCounts": { "type": "object", "description": "Per-UID unread message counters" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["user1Id", "user2Id", "users"]
@@ -206,8 +209,12 @@
         "offer": { "type": "object" },
         "answer": { "type": "object" },
         "durationSeconds": { "type": "integer" },
+        "callConnected": { "type": "boolean", "description": "Server-verified flag true only when audio/video media genuinely connected" },
+        "quotaConsumed": { "type": "boolean", "description": "Server-only flag preventing double counting of daily call quota" },
+        "quotaConsumedDateKey": { "type": "string", "description": "Asia/Kolkata YYYY-MM-DD date key when call quota was counted" },
         "createdAt": { "type": "string", "format": "date-time" },
         "acceptedAt": { "type": "string", "format": "date-time" },
+        "connectedAt": { "type": "string", "format": "date-time" },
         "endedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["callerUid", "receiverUid", "callType", "status"]
@@ -331,16 +338,118 @@
         "totalMatches": { "type": "integer" },
         "updatedAt": { "type": "string", "format": "date-time" }
       }
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Sanitized public projection of a Bondly user profile without private phone numbers, DOB, email, or FCM tokens",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "memberId": { "type": "string" },
+        "publicUserId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "age": { "type": "integer" },
+        "bio": { "type": "string" },
+        "gender": { "type": "string" },
+        "interests": { "type": "array" },
+        "city": { "type": "string" },
+        "state": { "type": "string" },
+        "profilePhotoUrls": { "type": "array" },
+        "totalPhotoCount": { "type": "integer" },
+        "profileCompleted": { "type": "boolean" },
+        "verificationStatus": { "type": "string" },
+        "accountStatus": { "type": "string", "enum": ["active", "suspended", "banned"] },
+        "allowCallsFrom": { "type": "string" },
+        "showOnlineStatus": { "type": "boolean" },
+        "isOnline": { "type": "boolean" },
+        "userLevel": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastActiveAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId"]
+    },
+    "MemberIdReservation": {
+      "title": "MemberIdReservation",
+      "description": "Permanent atomic Member ID reservation preventing duplicate BD IDs",
+      "type": "object",
+      "properties": {
+        "memberId": { "type": "string" },
+        "userId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["memberId", "userId"]
+    },
+    "PrivateAccountData": {
+      "title": "PrivateAccountData",
+      "description": "Owner-only and admin-only private user contact and notification device data",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "maskedMobileNumber": { "type": "string" },
+        "isMobileVerified": { "type": "boolean" },
+        "mobileConfirmationStatus": { "type": "string" },
+        "dob": { "type": "string" },
+        "fcmTokens": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId"]
+    },
+    "DailyUsageQuota": {
+      "title": "DailyUsageQuota",
+      "description": "Server-managed daily usage quotas keyed by Asia/Kolkata YYYY-MM-DD date",
+      "type": "object",
+      "properties": {
+        "dateKey": { "type": "string" },
+        "messagesSent": { "type": "integer" },
+        "connectedCallsCount": { "type": "integer" },
+        "discoverImpressionsCount": { "type": "integer" },
+        "countedCallIds": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["dateKey"]
+    },
+    "DiscoverHistoryEntry": {
+      "title": "DiscoverHistoryEntry",
+      "description": "Server-managed impression tracking record for smart Discover profile rotation",
+      "type": "object",
+      "properties": {
+        "targetUid": { "type": "string" },
+        "shownCount": { "type": "integer" },
+        "lastShownAt": { "type": "string", "format": "date-time" },
+        "lastDateKey": { "type": "string" }
+      },
+      "required": ["targetUid"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "User profiles collection"
+      "description": "Private-protected user account profiles collection (owner & admin readable)"
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/PrivateAccountData" },
+      "description": "Owner-only and admin-only private contact and device token subcollection"
+    },
+    "/users/{userId}/daily_usage/{dateKey}": {
+      "schema": { "$ref": "#/entities/DailyUsageQuota" },
+      "description": "Server-only daily message, call, and Discover impression counters (Asia/Kolkata date)"
+    },
+    "/users/{userId}/discover_history/{targetUid}": {
+      "schema": { "$ref": "#/entities/DiscoverHistoryEntry" },
+      "description": "Server-only Discover impression rotation history per viewer"
     },
     "/users/{userId}/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/NotificationItem" },
       "description": "User notifications inbox"
+    },
+    "/public_profiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Sanitized public user profiles for Discover, search, and partner status"
+    },
+    "/member_ids/{memberId}": {
+      "schema": { "$ref": "#/entities/MemberIdReservation" },
+      "description": "Permanent unique Member ID registry (BD + digits)"
     },
     "/public_user_index/{publicId}": {
       "schema": { "$ref": "#/entities/PublicUserIndex" },

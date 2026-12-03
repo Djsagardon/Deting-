@@ -50,18 +50,48 @@ fun AdminDashboardScreen(
     val coroutineScope = rememberCoroutineScope()
 
     var selectedTab by remember { mutableIntStateOf(0) } // 0: Overview, 1: Users, 2: Message, 3: Analytics, 4: Audit & Reports
-    val allUsers by repository.observeAllUsersForAdmin().collectAsState(initial = emptyList())
     val allSessions by repository.observeUserSessions().collectAsState(initial = emptyList())
     val allReports by repository.observeModerationReports().collectAsState(initial = emptyList())
     val allLogs by repository.observeAdminAuditLogs().collectAsState(initial = emptyList())
-    val matches by repository.observeMatches().collectAsState(initial = emptyList())
     val activeCallsCount by repository.observeActiveCallsCount().collectAsState(initial = 0)
 
-    // Verification check: ensure current user is actually admin
+    // Verification check: ensure current user is actually a trusted admin
     var isAuthorizedAdmin by remember { mutableStateOf<Boolean?>(null) }
+    var adminStats by remember { mutableStateOf<AdminDashboardStats?>(null) }
+    var isLoadingStats by remember { mutableStateOf(false) }
+    var isBackfilling by remember { mutableStateOf(false) }
+
+    // Cursor-based paginated users list
+    var paginatedUsers by remember { mutableStateOf<List<UserProfile>>(emptyList()) }
+    var lastUserDocId by remember { mutableStateOf<String?>(null) }
+    var hasMoreUsers by remember { mutableStateOf(false) }
+    var isLoadingUsers by remember { mutableStateOf(false) }
+
+    suspend fun loadStatsAndFirstPage() {
+        isLoadingStats = true
+        isLoadingUsers = true
+        repository.fetchAdminDashboardStats().onSuccess { stats ->
+            adminStats = stats
+        }.onFailure { err ->
+            Toast.makeText(context, "Stats error: ${err.localizedMessage}", Toast.LENGTH_SHORT).show()
+        }
+        repository.fetchAdminUsersPage(lastDocumentId = null, pageSize = 25).onSuccess { page ->
+            paginatedUsers = page.users
+            lastUserDocId = page.lastDocumentId
+            hasMoreUsers = page.hasMore
+        }.onFailure { err ->
+            Toast.makeText(context, "Users load error: ${err.localizedMessage}", Toast.LENGTH_SHORT).show()
+        }
+        isLoadingStats = false
+        isLoadingUsers = false
+    }
+
     LaunchedEffect(currentUserId) {
         val isAdmin = repository.checkIsAdmin(currentUserId)
         isAuthorizedAdmin = isAdmin
+        if (isAdmin) {
+            loadStatsAndFirstPage()
+        }
     }
 
     if (isAuthorizedAdmin == false) {
@@ -109,6 +139,18 @@ fun AdminDashboardScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextWhite)
                     }
                 },
+                actions = {
+                    IconButton(
+                        onClick = {
+                            if (!isLoadingStats && !isLoadingUsers) {
+                                coroutineScope.launch { loadStatsAndFirstPage() }
+                            }
+                        },
+                        enabled = !isLoadingStats && !isLoadingUsers
+                    ) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh Dashboard", tint = BondlyPink)
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalDark)
             )
         },
@@ -119,6 +161,7 @@ fun AdminDashboardScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            val totalUsersDisplay = adminStats?.totalUsers ?: paginatedUsers.size.toLong()
             // Tab Row
             ScrollableTabRow(
                 selectedTabIndex = selectedTab,
@@ -135,7 +178,7 @@ fun AdminDashboardScreen(
                 Tab(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    text = { Text("Users (${allUsers.size})", fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Normal) }
+                    text = { Text("Users ($totalUsersDisplay)", fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Normal) }
                 )
                 Tab(
                     selected = selectedTab == 2,
@@ -158,19 +201,64 @@ fun AdminDashboardScreen(
 
             when (selectedTab) {
                 0 -> AdminOverviewTab(
-                    users = allUsers,
-                    matchesCount = matches.size,
+                    stats = adminStats,
+                    isLoadingStats = isLoadingStats,
                     sessions = allSessions,
-                    reportsCount = allReports.size,
-                    activeCallsCount = activeCallsCount
+                    liveReportsCount = allReports.size,
+                    liveActiveCallsCount = activeCallsCount,
+                    isBackfilling = isBackfilling,
+                    onRefreshStats = {
+                        coroutineScope.launch { loadStatsAndFirstPage() }
+                    },
+                    onBackfillPublicProfiles = {
+                        if (!isBackfilling) {
+                            isBackfilling = true
+                            coroutineScope.launch {
+                                val res = repository.backfillLegacyPublicProfiles()
+                                isBackfilling = false
+                                res.onSuccess { (processed, more) ->
+                                    val suffix = if (more) " (more remaining, run again)" else ""
+                                    Toast.makeText(context, "Synced $processed legacy profiles$suffix", Toast.LENGTH_LONG).show()
+                                    loadStatsAndFirstPage()
+                                }.onFailure { err ->
+                                    Toast.makeText(context, "Backfill failed: ${err.localizedMessage}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    }
                 )
                 1 -> AdminUserManagementTab(
-                    users = allUsers,
+                    users = paginatedUsers,
+                    totalUsersCount = totalUsersDisplay,
+                    hasMore = hasMoreUsers,
+                    isLoading = isLoadingUsers,
+                    repository = repository,
+                    onLoadMore = {
+                        if (!isLoadingUsers && hasMoreUsers) {
+                            isLoadingUsers = true
+                            coroutineScope.launch {
+                                repository.fetchAdminUsersPage(lastDocumentId = lastUserDocId, pageSize = 25)
+                                    .onSuccess { page ->
+                                        val existingIds = paginatedUsers.map { it.userId }.toSet()
+                                        paginatedUsers = paginatedUsers + page.users.filter { it.userId !in existingIds }
+                                        lastUserDocId = page.lastDocumentId
+                                        hasMoreUsers = page.hasMore
+                                    }
+                                    .onFailure { err ->
+                                        Toast.makeText(context, "Load more failed: ${err.localizedMessage}", Toast.LENGTH_SHORT).show()
+                                    }
+                                isLoadingUsers = false
+                            }
+                        }
+                    },
                     onViewProfile = onViewUserProfile,
                     onUpdateStatus = { uid, status, reason ->
                         coroutineScope.launch {
                             val res = repository.updateAccountStatusByAdmin(uid, status, reason)
                             if (res.isSuccess) {
+                                paginatedUsers = paginatedUsers.map {
+                                    if (it.userId == uid) it.copy(accountStatus = status) else it
+                                }
                                 Toast.makeText(context, "Account status updated to $status", Toast.LENGTH_SHORT).show()
                             } else {
                                 Toast.makeText(context, "Failed: ${res.exceptionOrNull()?.localizedMessage}", Toast.LENGTH_SHORT).show()
@@ -179,7 +267,8 @@ fun AdminDashboardScreen(
                     }
                 )
                 2 -> AdminCustomMessageTab(
-                    users = allUsers,
+                    users = paginatedUsers,
+                    repository = repository,
                     onSendMessage = { targetUid, title, body, onReport ->
                         coroutineScope.launch {
                             val res = repository.sendAdminCustomMessage(targetUid, title, body)
@@ -197,7 +286,7 @@ fun AdminDashboardScreen(
                 )
                 3 -> AdminTimeAnalyticsTab(
                     sessions = allSessions,
-                    totalUsers = allUsers.size
+                    totalUsers = totalUsersDisplay.toInt()
                 )
                 4 -> AdminReportsAndAuditTab(
                     reports = allReports,
@@ -240,35 +329,24 @@ fun AdminDashboardScreen(
 // =============================================================================
 @Composable
 private fun AdminOverviewTab(
-    users: List<UserProfile>,
-    matchesCount: Int,
+    stats: AdminDashboardStats?,
+    isLoadingStats: Boolean,
     sessions: List<UserSession>,
-    reportsCount: Int,
-    activeCallsCount: Int
+    liveReportsCount: Int,
+    liveActiveCallsCount: Int,
+    isBackfilling: Boolean,
+    onRefreshStats: () -> Unit,
+    onBackfillPublicProfiles: () -> Unit
 ) {
-    val totalUsers = users.size
-    val completedProfiles = users.count { it.profileCompleted && it.profilePhotoUrls.size >= 5 }
-    val incompleteProfiles = totalUsers - completedProfiles
-    val onlineUsers = users.count { it.isOnline }
-    val offlineUsers = totalUsers - onlineUsers
-
-    val maleCount = users.count { it.gender.equals("Man", ignoreCase = true) || it.gender.equals("Male", ignoreCase = true) }
-    val femaleCount = users.count { it.gender.equals("Woman", ignoreCase = true) || it.gender.equals("Female", ignoreCase = true) }
-    val activeUsers = users.count { it.accountStatus == "active" }
-
-    val nowSeconds = System.currentTimeMillis() / 1000L
-    val oneDaySeconds = 86400L
-    val sevenDaysSeconds = 86400L * 7L
-
-    val newToday = users.count { u ->
-        val created = u.createdAt?.seconds ?: 0L
-        (nowSeconds - created) <= oneDaySeconds
-    }
-
-    val newThisWeek = users.count { u ->
-        val created = u.createdAt?.seconds ?: 0L
-        (nowSeconds - created) <= sevenDaysSeconds
-    }
+    val totalUsers = stats?.totalUsers ?: 0L
+    val activeUsers = stats?.activeUsers ?: 0L
+    val completedProfiles = stats?.completedProfiles ?: 0L
+    val incompleteProfiles = stats?.incompleteProfiles ?: 0L
+    val maleCount = stats?.maleCount ?: 0L
+    val femaleCount = stats?.femaleCount ?: 0L
+    val matchesCount = stats?.matchesCount ?: 0L
+    val pendingReports = stats?.pendingReportsCount ?: liveReportsCount.toLong()
+    val activeCalls = stats?.activeCallsCount ?: liveActiveCallsCount.toLong()
 
     LazyColumn(
         modifier = Modifier
@@ -277,7 +355,23 @@ private fun AdminOverviewTab(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
-            Text("Platform Overview", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextWhite)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("Platform Overview", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextWhite)
+                    Text("Live Firebase server count aggregations", fontSize = 11.sp, color = TextMuted)
+                }
+                if (isLoadingStats) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), color = BondlyPink, strokeWidth = 2.dp)
+                } else {
+                    TextButton(onClick = onRefreshStats) {
+                        Text("Refresh", color = BondlyPink, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         }
 
         item {
@@ -289,15 +383,8 @@ private fun AdminOverviewTab(
 
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                AdminStatCard("Completed (5 Photos)", "$completedProfiles", Icons.Filled.VerifiedUser, OnlineGreen, modifier = Modifier.weight(1f))
+                AdminStatCard("Completed Profiles", "$completedProfiles", Icons.Filled.VerifiedUser, OnlineGreen, modifier = Modifier.weight(1f))
                 AdminStatCard("Incomplete Profiles", "$incompleteProfiles", Icons.Filled.PendingActions, WarningOrange, modifier = Modifier.weight(1f))
-            }
-        }
-
-        item {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                AdminStatCard("Online Now", "$onlineUsers", Icons.Filled.Wifi, OnlineGreen, modifier = Modifier.weight(1f))
-                AdminStatCard("Offline Users", "$offlineUsers", Icons.Filled.WifiOff, TextMuted, modifier = Modifier.weight(1f))
             }
         }
 
@@ -310,22 +397,41 @@ private fun AdminOverviewTab(
 
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                AdminStatCard("New Today", "+$newToday", Icons.Filled.PersonAdd, Color(0xFFFFD700), modifier = Modifier.weight(1f))
-                AdminStatCard("New This Week", "+$newThisWeek", Icons.Filled.TrendingUp, Color(0xFF00E5FF), modifier = Modifier.weight(1f))
-            }
-        }
-
-        item {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 AdminStatCard("Confirmed Matches", "$matchesCount", Icons.Filled.Favorite, BondlyPink, modifier = Modifier.weight(1f))
-                AdminStatCard("Active Calls Now", "$activeCallsCount", Icons.Filled.Call, SuperLikeBlue, modifier = Modifier.weight(1f))
+                AdminStatCard("Active Calls Now", "$activeCalls", Icons.Filled.Call, SuperLikeBlue, modifier = Modifier.weight(1f))
             }
         }
 
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                AdminStatCard("Active Sessions", "${sessions.size}", Icons.Filled.Timer, BondlyPurple, modifier = Modifier.weight(1f))
-                AdminStatCard("Reports / Flagged", "$reportsCount", Icons.Filled.Report, if (reportsCount > 0) ErrorRed else TextMuted, modifier = Modifier.weight(1f))
+                AdminStatCard("Tracked Sessions", "${sessions.size}", Icons.Filled.Timer, BondlyPurple, modifier = Modifier.weight(1f))
+                AdminStatCard("Pending Reports", "$pendingReports", Icons.Filled.Report, if (pendingReports > 0) ErrorRed else TextMuted, modifier = Modifier.weight(1f))
+            }
+        }
+
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = CharcoalCard),
+                border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("Legacy Data Maintenance", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextWhite)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        "Backfill sanitized public profiles and permanent Member IDs for existing legacy accounts without overwriting user data.",
+                        fontSize = 12.sp,
+                        color = TextMuted
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    SecondaryButton(
+                        text = if (isBackfilling) "Syncing Legacy Profiles..." else "Sync Legacy Public Profiles",
+                        onClick = onBackfillPublicProfiles,
+                        enabled = !isBackfilling,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
         }
     }
@@ -366,6 +472,11 @@ private fun AdminStatCard(
 @Composable
 private fun AdminUserManagementTab(
     users: List<UserProfile>,
+    totalUsersCount: Long,
+    hasMore: Boolean,
+    isLoading: Boolean,
+    repository: BondlyRepository,
+    onLoadMore: () -> Unit,
     onViewProfile: (String) -> Unit,
     onUpdateStatus: (uid: String, status: String, reason: String) -> Unit
 ) {
@@ -374,29 +485,68 @@ private fun AdminUserManagementTab(
     var selectedUserForAction by remember { mutableStateOf<UserProfile?>(null) }
     var actionReason by remember { mutableStateOf("") }
     var actionType by remember { mutableStateOf("suspend") }
+    var remoteSearchResults by remember { mutableStateOf<List<UserProfile>?>(null) }
+    var isSearchingRemote by remember { mutableStateOf(false) }
 
-    val filteredUsers = remember(users, searchQuery, statusFilter) {
+    LaunchedEffect(searchQuery) {
+        val clean = searchQuery.trim()
+        if (clean.length < 2) {
+            remoteSearchResults = null
+            isSearchingRemote = false
+            return@LaunchedEffect
+        }
+        isSearchingRemote = true
+        kotlinx.coroutines.delay(350L)
+        repository.searchAdminUsers(clean)
+            .onSuccess { results -> remoteSearchResults = results }
+            .onFailure { remoteSearchResults = null }
+        isSearchingRemote = false
+    }
+
+    val filteredUsers = remember(users, remoteSearchResults, searchQuery, statusFilter) {
         val cleanQuery = searchQuery.trim()
-        val strippedQuery = cleanQuery.removePrefix("BND-").removePrefix("BONDLY-")
-        users.filter { user ->
-            val matchQuery = cleanQuery.isBlank() ||
+        val baseList = if (cleanQuery.length >= 2 && remoteSearchResults != null) {
+            val byId = linkedMapOf<String, UserProfile>()
+            remoteSearchResults!!.forEach { byId[it.userId] = it }
+            users.filter { u ->
+                u.displayName.contains(cleanQuery, ignoreCase = true) ||
+                    u.effectiveMemberId.contains(cleanQuery, ignoreCase = true) ||
+                    u.userId.contains(cleanQuery, ignoreCase = true) ||
+                    u.city.contains(cleanQuery, ignoreCase = true)
+            }.forEach { byId.putIfAbsent(it.userId, it) }
+            byId.values.toList()
+        } else {
+            val strippedQuery = cleanQuery.removePrefix("BND-").removePrefix("BONDLY-")
+            users.filter { user ->
+                cleanQuery.isBlank() ||
                     user.displayName.contains(cleanQuery, ignoreCase = true) ||
-                    user.publicUserId.contains(cleanQuery, ignoreCase = true) ||
-                    (strippedQuery.isNotEmpty() && user.publicUserId.contains(strippedQuery, ignoreCase = true)) ||
+                    user.effectiveMemberId.contains(cleanQuery, ignoreCase = true) ||
+                    (strippedQuery.isNotEmpty() && user.effectiveMemberId.contains(strippedQuery, ignoreCase = true)) ||
                     user.userId.contains(cleanQuery, ignoreCase = true) ||
                     user.city.contains(cleanQuery, ignoreCase = true)
-            val matchStatus = statusFilter == "All" || user.accountStatus.equals(statusFilter, ignoreCase = true)
-            matchQuery && matchStatus
+            }
+        }
+        baseList.filter { user ->
+            statusFilter == "All" || user.accountStatus.equals(statusFilter, ignoreCase = true)
         }
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        // Search Input
+        // Search Input (Firestore-backed across Member ID, UID, and Display Name)
         OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
-            placeholder = { Text("Search by name, ID or city...", color = TextMuted) },
+            placeholder = { Text("Search by Member ID (BD...), name, or UID...", color = TextMuted) },
             leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = BondlyPink) },
+            trailingIcon = {
+                if (isSearchingRemote) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = BondlyPink, strokeWidth = 2.dp)
+                } else if (searchQuery.isNotEmpty()) {
+                    IconButton(onClick = { searchQuery = "" }) {
+                        Icon(Icons.Filled.Close, contentDescription = "Clear search", tint = TextMuted)
+                    }
+                }
+            },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
@@ -410,7 +560,18 @@ private fun AdminUserManagementTab(
             )
         )
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = if (searchQuery.trim().length >= 2) {
+                "Showing ${filteredUsers.size} search match(es) from Firebase"
+            } else {
+                "Loaded ${users.size} of $totalUsersCount registered users"
+            },
+            fontSize = 11.sp,
+            color = TextMuted
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
 
         // Filter chips
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -444,34 +605,48 @@ private fun AdminUserManagementTab(
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            AsyncImage(
-                                model = user.profilePhotoUrls.firstOrNull() ?: "",
-                                contentDescription = user.displayName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(52.dp)
-                                    .clip(CircleShape)
-                                    .border(1.5.dp, BondlyPink, CircleShape)
-                            )
+                            val avatarUrl = user.profilePhotoUrls.firstOrNull().orEmpty()
+                            if (avatarUrl.isNotBlank()) {
+                                AsyncImage(
+                                    model = avatarUrl,
+                                    contentDescription = user.displayName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(52.dp)
+                                        .clip(CircleShape)
+                                        .border(1.5.dp, BondlyPink, CircleShape)
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(52.dp)
+                                        .clip(CircleShape)
+                                        .background(CharcoalCardElevated)
+                                        .border(1.5.dp, CharcoalBorder, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Filled.Person, contentDescription = user.displayName, tint = TextMuted)
+                                }
+                            }
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        "${user.displayName}, ${user.age}",
+                                        if (user.age > 0) "${user.displayName.ifBlank { "Unnamed" }}, ${user.age}" else user.displayName.ifBlank { "Unnamed" },
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 15.sp,
                                         color = TextWhite
                                     )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    if (user.isAdmin) {
-                                        ExclusiveAccountBadge()
-                                    }
                                 }
                                 Spacer(modifier = Modifier.height(2.dp))
-                                Text("ID: ${user.publicUserId} · ${user.gender} · ${user.city}", fontSize = 12.sp, color = TextMuted)
+                                Text(
+                                    "ID: ${user.effectiveMemberId.ifEmpty { "Pending" }} · ${user.gender.ifEmpty { "—" }} · ${user.city.ifEmpty { "—" }}",
+                                    fontSize = 12.sp,
+                                    color = TextMuted
+                                )
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    "Status: ${user.accountStatus.uppercase()} · Role: ${user.role.uppercase()}",
+                                    "Status: ${user.accountStatus.uppercase()} · Profile: ${if (user.profileCompleted) "COMPLETE" else "INCOMPLETE"}",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = when (user.accountStatus) {
@@ -540,6 +715,17 @@ private fun AdminUserManagementTab(
                             }
                         }
                     }
+                }
+            }
+
+            if (searchQuery.trim().length < 2 && hasMore) {
+                item {
+                    SecondaryButton(
+                        text = if (isLoading) "Loading more users..." else "Load More Users",
+                        onClick = onLoadMore,
+                        enabled = !isLoading,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                    )
                 }
             }
         }
@@ -613,6 +799,7 @@ private fun AdminUserManagementTab(
 @Composable
 private fun AdminCustomMessageTab(
     users: List<UserProfile>,
+    repository: BondlyRepository,
     onSendMessage: (targetUid: String, title: String, body: String, onReport: (AdminMessageDeliveryReport) -> Unit) -> Unit
 ) {
     var searchUserText by remember { mutableStateOf("") }
@@ -621,17 +808,33 @@ private fun AdminCustomMessageTab(
     var messageBody by remember { mutableStateOf("") }
     var showPreview by remember { mutableStateOf(false) }
     var deliveryReport by remember { mutableStateOf<AdminMessageDeliveryReport?>(null) }
+    var remoteCandidates by remember { mutableStateOf<List<UserProfile>>(emptyList()) }
 
-    val matchedCandidates = remember(searchUserText, users) {
+    LaunchedEffect(searchUserText) {
+        val clean = searchUserText.trim()
+        if (clean.length < 2) {
+            remoteCandidates = emptyList()
+            return@LaunchedEffect
+        }
+        kotlinx.coroutines.delay(350L)
+        repository.searchAdminUsers(clean).onSuccess { remoteCandidates = it }
+    }
+
+    val matchedCandidates = remember(searchUserText, users, remoteCandidates) {
         val clean = searchUserText.trim()
         val stripped = clean.removePrefix("BND-").removePrefix("BONDLY-")
         if (clean.isBlank()) emptyList()
-        else users.filter {
-            it.displayName.contains(clean, ignoreCase = true) ||
-            it.publicUserId.contains(clean, ignoreCase = true) ||
-            (stripped.isNotEmpty() && it.publicUserId.contains(stripped, ignoreCase = true)) ||
-            it.userId.contains(clean, ignoreCase = true)
-        }.take(8)
+        else {
+            val combined = linkedMapOf<String, UserProfile>()
+            remoteCandidates.forEach { combined[it.userId] = it }
+            users.filter {
+                it.displayName.contains(clean, ignoreCase = true) ||
+                    it.effectiveMemberId.contains(clean, ignoreCase = true) ||
+                    (stripped.isNotEmpty() && it.effectiveMemberId.contains(stripped, ignoreCase = true)) ||
+                    it.userId.contains(clean, ignoreCase = true)
+            }.forEach { combined.putIfAbsent(it.userId, it) }
+            combined.values.take(8)
+        }
     }
 
     LazyColumn(
@@ -693,7 +896,7 @@ private fun AdminCustomMessageTab(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Column {
                                     Text(candidate.displayName, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = TextWhite)
-                                    Text("ID: ${candidate.publicUserId}", fontSize = 11.sp, color = TextMuted)
+                                    Text("ID: ${candidate.effectiveMemberId.ifEmpty { candidate.userId.take(8) }}", fontSize = 11.sp, color = TextMuted)
                                 }
                             }
                         }
@@ -705,7 +908,7 @@ private fun AdminCustomMessageTab(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = OnlineGreen, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Recipient: ${chosen.displayName} (${chosen.publicUserId})", fontSize = 12.sp, color = OnlineGreen)
+                            Text("Recipient: ${chosen.displayName} (${chosen.effectiveMemberId.ifEmpty { chosen.userId.take(8) }})", fontSize = 12.sp, color = OnlineGreen)
                         }
                     }
                 }
@@ -1011,15 +1214,28 @@ private fun AdminReportsAndAuditTab(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            AsyncImage(
-                                model = report.reportedPhotoUrl.ifEmpty { "https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80" },
-                                contentDescription = report.reportedName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(46.dp)
-                                    .clip(CircleShape)
-                                    .border(1.5.dp, BondlyPink, CircleShape)
-                            )
+                            if (report.reportedPhotoUrl.isNotBlank()) {
+                                AsyncImage(
+                                    model = report.reportedPhotoUrl,
+                                    contentDescription = report.reportedName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(46.dp)
+                                        .clip(CircleShape)
+                                        .border(1.5.dp, BondlyPink, CircleShape)
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(46.dp)
+                                        .clip(CircleShape)
+                                        .background(CharcoalCardElevated)
+                                        .border(1.5.dp, CharcoalBorder, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Filled.Person, contentDescription = report.reportedName, tint = TextMuted)
+                                }
+                            }
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(

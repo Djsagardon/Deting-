@@ -36,6 +36,7 @@ private enum class SearchErrorCategory {
     NONE,
     NETWORK,
     PERMISSION,
+    SELF_SEARCH,
     NOT_FOUND,
     GENERAL
 }
@@ -50,14 +51,18 @@ fun SearchByIdScreen(
     onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit,
     onNavigateToAdminDashboard: () -> Unit = {}
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     var searchInput by remember { mutableStateOf("") }
     var isSearching by remember { mutableStateOf(false) }
-    var searchResult by remember { mutableStateOf<UserProfile?>(null) }
+    var searchResultState by remember { mutableStateOf<com.example.data.model.MemberSearchResult?>(null) }
     var hasSearched by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
     var errorCategory by remember { mutableStateOf(SearchErrorCategory.NONE) }
     var showFullImageViewer by remember { mutableStateOf(false) }
+    var isSendingRequest by remember { mutableStateOf(false) }
+
+    val searchResult = searchResultState?.profile
 
     Scaffold(
         topBar = {
@@ -92,7 +97,7 @@ fun SearchByIdScreen(
         ) {
             item {
                 Text(
-                    text = "Enter an exact Member ID (e.g. BD979241 or bd979241) to locate their live profile.",
+                    text = "Enter an exact Bondly Member ID (e.g. BD979241) to view their public profile and send a match request.",
                     fontSize = 13.sp,
                     color = TextMuted
                 )
@@ -146,10 +151,11 @@ fun SearchByIdScreen(
                                 isSearching = true
                                 hasSearched = true
                                 searchError = null
+                                searchResultState = null
                                 errorCategory = SearchErrorCategory.NONE
                                 coroutineScope.launch {
                                     try {
-                                        // Secret admin access shortcut
+                                        // Secret admin access shortcut (verified strictly via trusted admin policy)
                                         if (rawQuery.equals("admin@123", ignoreCase = true)) {
                                             val isAdmin = repository.checkIsAdmin(currentUserId)
                                             if (isAdmin) {
@@ -158,32 +164,44 @@ fun SearchByIdScreen(
                                                 return@launch
                                             } else {
                                                 errorCategory = SearchErrorCategory.NOT_FOUND
-                                                searchError = "No member found with ID: $rawQuery"
+                                                searchError = "No Member Found"
                                                 isSearching = false
                                                 return@launch
                                             }
                                         }
 
-                                        val user = repository.findUserByPublicId(rawQuery, currentUserId)
-                                        searchResult = user
-                                        if (user == null) {
-                                            errorCategory = SearchErrorCategory.NOT_FOUND
-                                            val normalizedUpper = rawQuery.uppercase(Locale.ROOT)
-                                            searchError = "No member found with ID: $normalizedUpper. Please verify the ID and try again."
-                                        }
-                                    } catch (e: Exception) {
-                                        when {
-                                            e is NoInternetException -> {
-                                                errorCategory = SearchErrorCategory.NETWORK
-                                                searchError = "No internet connection. Please verify your connection and retry."
+                                        val outcome = repository.searchMemberByIdSecure(rawQuery)
+                                        outcome.onSuccess { res ->
+                                            when {
+                                                res.isSelf -> {
+                                                    searchResultState = null
+                                                    errorCategory = SearchErrorCategory.SELF_SEARCH
+                                                    searchError = res.message.ifBlank { "You cannot search for your own Member ID." }
+                                                }
+                                                !res.found || res.profile == null -> {
+                                                    searchResultState = null
+                                                    errorCategory = SearchErrorCategory.NOT_FOUND
+                                                    val normalizedUpper = rawQuery.uppercase(Locale.ROOT)
+                                                    searchError = "No member found with ID $normalizedUpper. Please check the Member ID and try again."
+                                                }
+                                                else -> {
+                                                    searchResultState = res
+                                                }
                                             }
-                                            e is FirebaseFirestoreException && e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED -> {
-                                                errorCategory = SearchErrorCategory.PERMISSION
-                                                searchError = "Access denied: Missing permissions to query member index."
-                                            }
-                                            else -> {
-                                                errorCategory = SearchErrorCategory.GENERAL
-                                                searchError = BondlyErrorClassifier.getUserFriendlyMessage(e)
+                                        }.onFailure { e ->
+                                            when {
+                                                e is NoInternetException -> {
+                                                    errorCategory = SearchErrorCategory.NETWORK
+                                                    searchError = "No internet connection. Please verify your connection and retry."
+                                                }
+                                                e is FirebaseFirestoreException && e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED -> {
+                                                    errorCategory = SearchErrorCategory.PERMISSION
+                                                    searchError = "Access denied: Missing permissions to query member index."
+                                                }
+                                                else -> {
+                                                    errorCategory = SearchErrorCategory.GENERAL
+                                                    searchError = BondlyErrorClassifier.getUserFriendlyMessage(e)
+                                                }
                                             }
                                         }
                                     } finally {
@@ -208,9 +226,10 @@ fun SearchByIdScreen(
                 }
             }
 
-            // Results View
-            val result = searchResult
-            if (result != null) {
+            // Results View (approved public profile fields only — never phone numbers or private account data)
+            val resultState = searchResultState
+            val result = resultState?.profile
+            if (resultState != null && result != null) {
                 item {
                     Card(
                         modifier = Modifier
@@ -223,31 +242,47 @@ fun SearchByIdScreen(
                         Column(modifier = Modifier.padding(18.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 val photo = result.profilePhotoUrls.firstOrNull() ?: ""
-                                AsyncImage(
-                                    model = photo,
-                                    contentDescription = result.displayName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(68.dp)
-                                        .clip(CircleShape)
-                                        .border(2.dp, BondlyPink, CircleShape)
-                                        .clickable {
-                                            if (photo.isNotBlank()) {
-                                                showFullImageViewer = true
-                                            }
-                                        }
-                                )
+                                if (photo.isNotBlank()) {
+                                    AsyncImage(
+                                        model = photo,
+                                        contentDescription = result.displayName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(68.dp)
+                                            .clip(CircleShape)
+                                            .border(2.dp, BondlyPink, CircleShape)
+                                            .clickable { showFullImageViewer = true }
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(68.dp)
+                                            .clip(CircleShape)
+                                            .background(CharcoalCardElevated)
+                                            .border(2.dp, BondlyPink, CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Person,
+                                            contentDescription = result.displayName,
+                                            tint = TextMuted,
+                                            modifier = Modifier.size(34.dp)
+                                        )
+                                    }
+                                }
                                 Spacer(modifier = Modifier.width(14.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text(
-                                            text = "${result.displayName}, ${if (result.age > 0) result.age else 24}",
+                                            text = if (result.age > 0) "${result.displayName}, ${result.age}" else result.displayName,
                                             fontSize = 18.sp,
                                             fontWeight = FontWeight.Bold,
                                             color = TextWhite
                                         )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        VerifiedBadge()
+                                        if (result.verificationStatus == "verified") {
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            VerifiedBadge()
+                                        }
                                     }
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Row(
@@ -255,13 +290,13 @@ fun SearchByIdScreen(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         UserIdChip(publicUserId = result.effectiveMemberId, showCopy = true)
-                                        LevelBadge(level = result.userLevel, isAdmin = result.isAdmin)
+                                        LevelBadge(level = result.userLevel, isAdmin = false)
                                     }
 
-                                    // Online indicator
+                                    // Real online status respecting showOnlineStatus privacy toggle
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        val online = result.isCurrentlyOnline
+                                        val online = result.isVisibleOnlineTo(false)
                                         Box(
                                             modifier = Modifier
                                                 .size(8.dp)
@@ -308,7 +343,7 @@ fun SearchByIdScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    result.interests.take(4).forEach { hobby ->
+                                    result.interests.take(6).forEach { hobby ->
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
                                             color = CharcoalCardElevated,
@@ -327,36 +362,149 @@ fun SearchByIdScreen(
 
                             Spacer(modifier = Modifier.height(16.dp))
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                PrimaryButton(
-                                    text = "View Profile",
-                                    onClick = { onViewProfile(result.userId) },
-                                    modifier = Modifier.weight(1f)
-                                )
-
-                                IconButton(
-                                    onClick = { onStartCall(result.userId, result.displayName, false) },
-                                    modifier = Modifier
-                                        .size(50.dp)
-                                        .clip(CircleShape)
-                                        .background(CharcoalCardElevated)
-                                        .border(1.dp, CharcoalBorder, CircleShape)
-                                ) {
-                                    Icon(Icons.Filled.Call, contentDescription = "Voice Call", tint = OnlineGreen)
+                            // Direct Match Request action based on live relationship state
+                            when {
+                                resultState.isMatched -> {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        PrimaryButton(
+                                            text = "View Profile",
+                                            onClick = { onViewProfile(result.userId) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(
+                                            onClick = { onStartCall(result.userId, result.displayName, false) },
+                                            modifier = Modifier
+                                                .size(50.dp)
+                                                .clip(CircleShape)
+                                                .background(CharcoalCardElevated)
+                                                .border(1.dp, CharcoalBorder, CircleShape)
+                                        ) {
+                                            Icon(Icons.Filled.Call, contentDescription = "Voice Call", tint = OnlineGreen)
+                                        }
+                                        IconButton(
+                                            onClick = { onStartCall(result.userId, result.displayName, true) },
+                                            modifier = Modifier
+                                                .size(50.dp)
+                                                .clip(CircleShape)
+                                                .background(CharcoalCardElevated)
+                                                .border(1.dp, CharcoalBorder, CircleShape)
+                                        ) {
+                                            Icon(Icons.Filled.Videocam, contentDescription = "Video Call", tint = BondlyPink)
+                                        }
+                                    }
                                 }
-
-                                IconButton(
-                                    onClick = { onStartCall(result.userId, result.displayName, true) },
-                                    modifier = Modifier
-                                        .size(50.dp)
-                                        .clip(CircleShape)
-                                        .background(CharcoalCardElevated)
-                                        .border(1.dp, CharcoalBorder, CircleShape)
-                                ) {
-                                    Icon(Icons.Filled.Videocam, contentDescription = "Video Call", tint = BondlyPink)
+                                resultState.sentRequestStatus == "pending" -> {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = BondlyPink.copy(alpha = 0.14f),
+                                            border = androidx.compose.foundation.BorderStroke(1.dp, BondlyPink.copy(alpha = 0.5f)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.Center
+                                            ) {
+                                                Icon(Icons.Filled.HourglassTop, contentDescription = null, tint = BondlyPink, modifier = Modifier.size(16.dp))
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = "Match Request Pending",
+                                                    color = BondlyPink,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+                                        SecondaryButton(
+                                            text = "View Full Profile",
+                                            onClick = { onViewProfile(result.userId) },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                                resultState.receivedRequestStatus == "pending" -> {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        PrimaryButton(
+                                            text = if (isSendingRequest) "Accepting..." else "Accept Match Request",
+                                            enabled = !isSendingRequest,
+                                            onClick = {
+                                                isSendingRequest = true
+                                                coroutineScope.launch {
+                                                    val res = repository.acceptMatchRequest(result.userId)
+                                                    res.onSuccess {
+                                                        searchResultState = resultState.copy(isMatched = true, receivedRequestStatus = "accepted")
+                                                        android.widget.Toast.makeText(
+                                                            context,
+                                                            "You matched with ${result.displayName}!",
+                                                            android.widget.Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    }.onFailure { err ->
+                                                        android.widget.Toast.makeText(
+                                                            context,
+                                                            err.localizedMessage ?: "Failed to accept match request",
+                                                            android.widget.Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    }
+                                                    isSendingRequest = false
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("search_accept_match_button")
+                                        )
+                                        SecondaryButton(
+                                            text = "View Full Profile",
+                                            onClick = { onViewProfile(result.userId) },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        PrimaryButton(
+                                            text = if (isSendingRequest) "Sending Request..." else "Send Match Request",
+                                            enabled = !isSendingRequest,
+                                            onClick = {
+                                                isSendingRequest = true
+                                                coroutineScope.launch {
+                                                    val res = repository.sendLike(result.userId)
+                                                    res.onSuccess { isMutual ->
+                                                        searchResultState = if (isMutual) {
+                                                            resultState.copy(isMatched = true, sentRequestStatus = "accepted")
+                                                        } else {
+                                                            resultState.copy(sentRequestStatus = "pending")
+                                                        }
+                                                        val msg = if (isMutual) {
+                                                            "It's a Match with ${result.displayName}!"
+                                                        } else {
+                                                            "Match request sent to ${result.displayName}!"
+                                                        }
+                                                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                                                    }.onFailure { err ->
+                                                        android.widget.Toast.makeText(
+                                                            context,
+                                                            err.localizedMessage ?: "Could not send match request",
+                                                            android.widget.Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    }
+                                                    isSendingRequest = false
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("search_send_match_request_button")
+                                        )
+                                        SecondaryButton(
+                                            text = "View Full Profile",
+                                            onClick = { onViewProfile(result.userId) },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -389,6 +537,15 @@ fun SearchByIdScreen(
                                     }
                                 )
                             }
+                            SearchErrorCategory.SELF_SEARCH -> {
+                                EmptyState(
+                                    title = "That's Your Own Member ID",
+                                    description = searchError ?: "You cannot search for your own Member ID.",
+                                    icon = {
+                                        Icon(Icons.Filled.AccountCircle, contentDescription = null, tint = BondlyPink, modifier = Modifier.size(48.dp))
+                                    }
+                                )
+                            }
                             else -> {
                                 EmptyState(
                                     title = "No Member Found",
@@ -407,7 +564,7 @@ fun SearchByIdScreen(
 
     if (showFullImageViewer && searchResult?.profilePhotoUrls?.isNotEmpty() == true) {
         FullScreenImageViewer(
-            photoUrls = searchResult!!.profilePhotoUrls,
+            photoUrls = searchResult.profilePhotoUrls,
             initialIndex = 0,
             onDismiss = { showFullImageViewer = false }
         )

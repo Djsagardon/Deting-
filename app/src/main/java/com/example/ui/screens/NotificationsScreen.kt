@@ -48,6 +48,8 @@ fun NotificationsScreen(
     val coroutineScope = rememberCoroutineScope()
     val notifications by repository.observeNotifications().collectAsState(initial = emptyList())
     var selectedAnnouncement by remember { mutableStateOf<NotificationItem?>(null) }
+    var processingNotifId by remember { mutableStateOf<String?>(null) }
+    var localActionStates by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
 
     Scaffold(
         topBar = {
@@ -112,8 +114,11 @@ fun NotificationsScreen(
                         else "notif_${index}_${item.createdAt?.seconds ?: System.currentTimeMillis()}"
                     }
                 ) { _, item ->
+                    val effectiveActionStatus = localActionStates[item.id] ?: item.actionStatus
                     NotificationCard(
                         item = item,
+                        effectiveActionStatus = effectiveActionStatus,
+                        isProcessing = processingNotifId == item.id,
                         onClick = {
                             coroutineScope.launch {
                                 repository.markNotificationAsRead(item.id)
@@ -134,27 +139,37 @@ fun NotificationsScreen(
                                     onNavigateToMatches()
                                 }
                                 else -> {
-                                    // standard acknowledge
+                                    // standard acknowledge (including match_rejected)
                                 }
                             }
                         },
                         onAcceptMatch = {
+                            if (processingNotifId != null) return@NotificationCard
+                            processingNotifId = item.id
                             coroutineScope.launch {
-                                repository.markNotificationAsRead(item.id)
-                                val result = repository.acceptMatchRequest(item.targetId)
+                                val result = repository.acceptMatchRequest(item.targetId, item.id)
                                 result.onSuccess {
-                                    Toast.makeText(context, "Matched with ${item.senderName}! 🎉", Toast.LENGTH_SHORT).show()
+                                    localActionStates = localActionStates + (item.id to "accepted")
+                                    Toast.makeText(context, "Matched with ${item.senderName}!", Toast.LENGTH_SHORT).show()
                                     onNavigateToMatches()
                                 }.onFailure {
                                     Toast.makeText(context, "Could not accept match: ${it.localizedMessage}", Toast.LENGTH_SHORT).show()
                                 }
+                                processingNotifId = null
                             }
                         },
                         onRejectMatch = {
+                            if (processingNotifId != null) return@NotificationCard
+                            processingNotifId = item.id
                             coroutineScope.launch {
-                                repository.markNotificationAsRead(item.id)
-                                repository.rejectUser(item.targetId)
-                                Toast.makeText(context, "Request passed", Toast.LENGTH_SHORT).show()
+                                val result = repository.rejectMatchRequest(item.targetId, item.id)
+                                result.onSuccess {
+                                    localActionStates = localActionStates + (item.id to "rejected")
+                                    Toast.makeText(context, "Match request declined.", Toast.LENGTH_SHORT).show()
+                                }.onFailure {
+                                    Toast.makeText(context, "Could not decline request: ${it.localizedMessage}", Toast.LENGTH_SHORT).show()
+                                }
+                                processingNotifId = null
                             }
                         }
                     )
@@ -226,6 +241,8 @@ fun NotificationsScreen(
 @Composable
 private fun NotificationCard(
     item: NotificationItem,
+    effectiveActionStatus: String,
+    isProcessing: Boolean,
     onClick: () -> Unit,
     onAcceptMatch: () -> Unit,
     onRejectMatch: () -> Unit
@@ -234,6 +251,7 @@ private fun NotificationCard(
         "call", "voice_call", "video_call" -> Icons.Filled.Call to Color(0xFF00B0FF)
         "admin_announcement" -> Icons.Filled.Campaign to Color(0xFFFFD700)
         "match_accepted", "match" -> Icons.Filled.Celebration to BondlyPink
+        "match_rejected" -> Icons.Filled.Cancel to WarningOrange
         "match_request" -> Icons.Filled.Favorite to BondlyPink
         "chat", "message" -> Icons.Filled.Chat to OnlineGreen
         "safety" -> Icons.Filled.Security to Color(0xFFFF9100)
@@ -343,34 +361,80 @@ private fun NotificationCard(
             // Quick Actions for Match Request
             if (item.type == "match_request") {
                 Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    OutlinedButton(
-                        onClick = onRejectMatch,
-                        shape = RoundedCornerShape(18.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = TextLightGrey),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder),
-                        modifier = Modifier.height(36.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
-                    ) {
-                        Text("Pass", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                when (effectiveActionStatus) {
+                    "accepted" -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = OnlineGreen.copy(alpha = 0.14f),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, OnlineGreen.copy(alpha = 0.5f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = OnlineGreen, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Match Accepted", color = OnlineGreen, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                     }
+                    "rejected" -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = CharcoalCardElevated,
+                            border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.Cancel, contentDescription = null, tint = TextMuted, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Request Declined", color = TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                    else -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            OutlinedButton(
+                                onClick = onRejectMatch,
+                                enabled = !isProcessing,
+                                shape = RoundedCornerShape(18.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextLightGrey),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder),
+                                modifier = Modifier.height(38.dp),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp)
+                            ) {
+                                Text("Reject", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
 
-                    Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
 
-                    Button(
-                        onClick = onAcceptMatch,
-                        shape = RoundedCornerShape(18.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = BondlyPink),
-                        modifier = Modifier.height(36.dp),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.Favorite, contentDescription = null, tint = TextWhite, modifier = Modifier.size(14.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Match", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Button(
+                                onClick = onAcceptMatch,
+                                enabled = !isProcessing,
+                                shape = RoundedCornerShape(18.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = BondlyPink),
+                                modifier = Modifier.height(38.dp),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp)
+                            ) {
+                                if (isProcessing) {
+                                    CircularProgressIndicator(
+                                        color = TextWhite,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                } else {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Filled.Favorite, contentDescription = null, tint = TextWhite, modifier = Modifier.size(14.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Accept", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
                         }
                     }
                 }

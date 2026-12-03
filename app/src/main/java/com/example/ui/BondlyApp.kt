@@ -278,6 +278,13 @@ private fun AuthenticatedAppContent(
     val liveProfile by remember(currentUserId) { repository.observeProfile(currentUserId) }.collectAsState(initial = initialProfile)
     val currentProfile = liveProfile ?: initialProfile
     val incomingCall by remember(currentUserId) { repository.observeIncomingCalls() }.collectAsState(initial = null)
+    var isCurrentAdmin by remember(currentUserId) { mutableStateOf(false) }
+
+    LaunchedEffect(currentUserId) {
+        if (currentUserId.isNotEmpty()) {
+            isCurrentAdmin = repository.checkIsAdmin(currentUserId)
+        }
+    }
 
     // Accurate real-time online presence management
     DisposableEffect(currentUserId, isOnline) {
@@ -339,7 +346,7 @@ private fun AuthenticatedAppContent(
                 selectedTab = 1 // Matches tab
                 currentScreen = Screen.Main
             }
-            "admin_announcement", "announcement", "system" -> {
+            "admin_announcement", "announcement", "system", "match_rejected" -> {
                 selectedTab = 2 // Alerts / Notifications tab
                 currentScreen = Screen.Main
             }
@@ -396,30 +403,46 @@ private fun AuthenticatedAppContent(
         }
         val profile = currentProfile
         val progression = UserLevelManager.calculateProgression(profile)
-        if (isVideo) {
-            if (!progression.isVideoCallAllowed) {
-                Toast.makeText(
-                    context,
-                    "Video Calling is unlocked at Level 3 (Trusted). Keep using Bondly to progress!\n\nRequirement: 30+ days on Bondly and 15 active days.",
-                    Toast.LENGTH_LONG
-                ).show()
-                return
-            }
-        } else {
-            if (!progression.isVoiceCallAllowed) {
-                Toast.makeText(
-                    context,
-                    "Voice Calling is unlocked at Level 2 (Member). Keep using Bondly to progress!\n\nRequirement: 7+ days on Bondly and 5 active days.",
-                    Toast.LENGTH_LONG
-                ).show()
-                return
+        if (!isCurrentAdmin) {
+            if (isVideo) {
+                if (!progression.isVideoCallAllowed) {
+                    Toast.makeText(
+                        context,
+                        "Video Calling is unlocked at Level 3 (Trusted). Keep using Bondly to progress!\n\nRequirement: 30+ days on Bondly and 15 active days.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return
+                }
+            } else {
+                if (!progression.isVoiceCallAllowed) {
+                    Toast.makeText(
+                        context,
+                        "Voice Calling is unlocked at Level 2 (Member). Keep using Bondly to progress!\n\nRequirement: 7+ days on Bondly and 5 active days.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return
+                }
             }
         }
 
-        pendingCallParams = Triple(targetUid, targetName, isVideo)
-        val perms = if (isVideo) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
-        else arrayOf(Manifest.permission.RECORD_AUDIO)
-        callPermissionLauncher.launch(perms)
+        coroutineScope.launch {
+            val eligibility = repository.checkDailyCallEligibility()
+            eligibility.onSuccess { status ->
+                if (!status.allowed && !status.isUnlimited) {
+                    val msg = status.reason.ifBlank {
+                        "Daily call limit reached (1 connected voice/video call per day). Resets at midnight IST."
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                pendingCallParams = Triple(targetUid, targetName, isVideo)
+                val perms = if (isVideo) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+                else arrayOf(Manifest.permission.RECORD_AUDIO)
+                callPermissionLauncher.launch(perms)
+            }.onFailure { err ->
+                Toast.makeText(context, err.localizedMessage ?: "Unable to verify call eligibility.", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     // Incoming Call Dialog
@@ -605,7 +628,8 @@ private fun AuthenticatedAppContent(
                         3 -> ProfileScreen(
                             currentUserId = currentUserId,
                             userProfile = currentProfile,
-                            onNavigateToSettings = { navigateTo(Screen.Settings) }
+                            onNavigateToSettings = { navigateTo(Screen.Settings) },
+                            isCurrentAdmin = isCurrentAdmin
                         )
                     }
                 }
