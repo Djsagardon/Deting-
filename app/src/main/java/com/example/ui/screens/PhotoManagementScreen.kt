@@ -40,6 +40,8 @@ import com.example.data.repository.ServerHealthResult
 import com.example.data.upload.PhotoSlotState
 import com.example.data.upload.ProfilePhotoUploadManager
 import com.example.ui.theme.*
+import com.example.ui.viewmodel.BondlySessionUiViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -48,16 +50,26 @@ fun PhotoManagementScreen(
     currentUserId: String = "",
     profile: UserProfile,
     repository: BondlyRepository,
+    sessionUiViewModel: BondlySessionUiViewModel = viewModel(),
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    val imageRepo = remember { ImageUploadRepository(context) }
+    val imageRepo = remember { ImageUploadRepository(context.applicationContext ?: context) }
 
-    // Upload manager manages the 5 slots and sequential uploads
-    val uploadManager = remember {
-        ProfilePhotoUploadManager(repository = repository, imageRepo = imageRepo).apply {
-            initializeFromExisting(profile.profilePhotoUrls)
+    // Lifecycle-safe upload manager preserved across Photo Picker round-trips & config changes
+    val uploadManager = remember(currentUserId, sessionUiViewModel) {
+        sessionUiViewModel.getOrCreatePhotoManager(
+            userId = currentUserId,
+            existingPhotoUrls = profile.profilePhotoUrls,
+            repository = repository,
+            appContext = context.applicationContext ?: context
+        )
+    }
+
+    LaunchedEffect(profile.profilePhotoUrls) {
+        if (profile.profilePhotoUrls.isNotEmpty()) {
+            uploadManager.initializeFromExisting(profile.profilePhotoUrls)
         }
     }
 
@@ -65,54 +77,23 @@ fun PhotoManagementScreen(
     val isSequentialUploading by uploadManager.isSequentialUploading.collectAsState()
     val activeSlotIndex by uploadManager.activeSlotIndex.collectAsState()
 
-    var targetSingleSlotIndex by remember { mutableIntStateOf(-1) }
     var showImgbbSettingsDialog by remember { mutableStateOf(false) }
     var currentApiKey by remember { mutableStateOf(ImageUploadConfig.getApiKey(context)) }
 
-    // Multi-photo picker launcher: Selects up to 5 photos in ONE operation
+    // Multi-photo picker launcher: Selects up to 5 photos in ONE operation without leaving this screen
     val multiPhotoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(5)
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
-            uploadManager.onMultiplePhotosSelected(context, uris, currentUserId)
+            sessionUiViewModel.onPhotoManagementMultipleSelected(context, uris, currentUserId)
         }
     }
 
-    // Single-photo picker launcher: Target a specific slot
+    // Single-photo picker launcher: Target a specific slot (preserved in ViewModel across picker lifecycle)
     val singlePhotoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
-        if (uri != null && targetSingleSlotIndex in 0 until ProfilePhotoUploadManager.MAX_SLOTS) {
-            uploadManager.onSinglePhotoSelected(context, targetSingleSlotIndex, uri, currentUserId)
-        }
-    }
-
-    // Automatically sync successfully uploaded remote URLs to Firestore
-    LaunchedEffect(photoSlots) {
-        val successfulUrls = uploadManager.getSuccessfulUrls().filter {
-            it.isNotBlank() && (it.startsWith("http://") || it.startsWith("https://"))
-        }
-
-        // Only save if the URLs have genuinely changed
-        if (successfulUrls != profile.profilePhotoUrls) {
-            val allFiveCompleted = successfulUrls.size == ProfilePhotoUploadManager.MAX_SLOTS
-            val isNowCompleted = if (profile.profileCompleted) {
-                allFiveCompleted
-            } else {
-                allFiveCompleted &&
-                        profile.displayName.isNotBlank() &&
-                        profile.gender.isNotBlank() &&
-                        profile.age >= 18 &&
-                        profile.rulesAccepted
-            }
-
-            val updatedProfile = profile.copy(
-                profilePhotoUrls = successfulUrls,
-                totalPhotoCount = successfulUrls.size,
-                profileCompleted = isNowCompleted
-            )
-            repository.saveProfile(updatedProfile)
-        }
+        sessionUiViewModel.onPhotoManagementSingleSelected(context, uri, currentUserId)
     }
 
     // Count successful and failed slots
@@ -343,7 +324,7 @@ fun PhotoManagementScreen(
                                     // Busy uploading, ignore clicks
                                 }
                                 else -> {
-                                    targetSingleSlotIndex = slotIndex
+                                    sessionUiViewModel.targetSinglePhotoSlotIndex = slotIndex
                                     singlePhotoPickerLauncher.launch(
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                     )

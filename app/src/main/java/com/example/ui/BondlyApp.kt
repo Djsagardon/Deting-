@@ -45,6 +45,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.viewmodel.AuthViewModel
 import com.example.ui.viewmodel.AppAuthState
+import com.example.ui.viewmodel.BondlySessionUiViewModel
+import com.example.ui.viewmodel.OnboardingViewModel
 import com.google.firebase.auth.FirebaseUser
 
 import com.example.NotificationPayload
@@ -62,8 +64,17 @@ fun BondlyApp(
     }
 
     val authViewModel: AuthViewModel = viewModel()
+    val onboardingViewModel: OnboardingViewModel = viewModel()
+    val sessionUiViewModel: BondlySessionUiViewModel = viewModel()
     val authState by authViewModel.authState.collectAsState()
     val isOnline by NetworkConnectivityManager.isOnline.collectAsState()
+
+    LaunchedEffect(authState) {
+        if (authState is AppAuthState.Unauthenticated) {
+            onboardingViewModel.resetForSignOut()
+            sessionUiViewModel.resetForSignOut()
+        }
+    }
 
     // Strict online-only barrier for authenticated users
     if (!isOnline && authState !is AppAuthState.Unauthenticated) {
@@ -125,39 +136,26 @@ fun BondlyApp(
             }
         }
 
-        is AppAuthState.AuthenticatedProfileNotCreated -> {
-            key(state.userId) {
-                OnboardingProfileScreen(
-                    currentUserId = state.userId,
-                    repository = repository,
-                    initialProfile = null,
-                    onProfileCreated = { completedProfile ->
-                        authViewModel.onProfileCreationSuccess(completedProfile)
-                    }
-                )
-            }
-        }
-
-        is AppAuthState.AuthenticatedProfileIncomplete -> {
-            key(state.userId) {
-                OnboardingProfileScreen(
-                    currentUserId = state.userId,
-                    repository = repository,
-                    initialProfile = state.profile,
-                    onProfileCreated = { completedProfile ->
-                        authViewModel.onProfileCreationSuccess(completedProfile)
-                    }
-                )
-            }
-        }
-
+        is AppAuthState.AuthenticatedProfileNotCreated,
+        is AppAuthState.AuthenticatedProfileIncomplete,
         is AppAuthState.ProfileSetupInProgress -> {
-            key(state.userId) {
+            val onboardingUserId = when (state) {
+                is AppAuthState.AuthenticatedProfileNotCreated -> state.userId
+                is AppAuthState.AuthenticatedProfileIncomplete -> state.userId
+                is AppAuthState.ProfileSetupInProgress -> state.userId
+                else -> ""
+            }
+            val onboardingInitialProfile = (state as? AppAuthState.AuthenticatedProfileIncomplete)?.profile
+            // Single shared branch keyed by UID prevents destroying OnboardingProfileScreen
+            // when authState transitions between NotCreated and Incomplete during setup.
+            key(onboardingUserId) {
                 OnboardingProfileScreen(
-                    currentUserId = state.userId,
+                    currentUserId = onboardingUserId,
                     repository = repository,
-                    initialProfile = null,
+                    initialProfile = onboardingInitialProfile,
+                    onboardingViewModel = onboardingViewModel,
                     onProfileCreated = { completedProfile ->
+                        onboardingViewModel.resetForSignOut()
                         authViewModel.onProfileCreationSuccess(completedProfile)
                     }
                 )
@@ -170,9 +168,12 @@ fun BondlyApp(
                     currentUserId = state.userId,
                     initialProfile = state.profile,
                     repository = repository,
+                    sessionUiViewModel = sessionUiViewModel,
                     incomingNotification = incomingNotification,
                     onConsumeNotification = onConsumeNotification,
                     onSignOut = {
+                        onboardingViewModel.resetForSignOut()
+                        sessionUiViewModel.resetForSignOut()
                         authViewModel.signOut(context)
                     }
                 )
@@ -187,12 +188,17 @@ private fun AuthenticatedAppContent(
     currentUserId: String,
     initialProfile: UserProfile,
     repository: BondlyRepository,
+    sessionUiViewModel: BondlySessionUiViewModel,
     incomingNotification: NotificationPayload? = null,
     onConsumeNotification: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(currentUserId) {
+        sessionUiViewModel.bindSession(currentUserId)
+    }
 
     val isOnline by NetworkConnectivityManager.isOnline.collectAsState()
     var refreshTrigger by remember { mutableIntStateOf(0) }
@@ -310,14 +316,12 @@ private fun AuthenticatedAppContent(
         }
     }
 
-    var currentScreen by remember { mutableStateOf<Screen>(Screen.Main) }
-    val screenStack = remember { mutableStateListOf<Screen>() }
-    var selectedTab by remember { mutableIntStateOf(0) } // 0: Discover, 1: Matches, 2: Alerts, 3: Profile
-    var pendingChatPartnerUid by remember { mutableStateOf<String?>(null) }
+    val currentScreen by sessionUiViewModel.currentScreen.collectAsState()
+    val selectedTab by sessionUiViewModel.selectedTab.collectAsState() // 0: Discover, 1: Matches, 2: Alerts, 3: Profile
+    val pendingChatPartnerUid by sessionUiViewModel.pendingChatPartnerUid.collectAsState()
 
     fun navigateTo(screen: Screen) {
-        screenStack.add(currentScreen)
-        currentScreen = screen
+        sessionUiViewModel.navigateTo(screen)
     }
 
     // Automatic Notification Tap Navigation handler
@@ -328,27 +332,23 @@ private fun AuthenticatedAppContent(
                 if (payload.targetId.isNotBlank()) {
                     navigateTo(Screen.PublicProfile(payload.targetId))
                 } else {
-                    selectedTab = 2 // Alerts tab
-                    currentScreen = Screen.Main
+                    sessionUiViewModel.resetToMainTab(2) // Alerts tab
                 }
             }
             "chat", "message" -> {
                 if (payload.targetId.isNotBlank()) {
-                    pendingChatPartnerUid = payload.targetId
+                    sessionUiViewModel.setPendingChatPartner(payload.targetId)
                 }
-                selectedTab = 1 // Matches and Chat tab
-                currentScreen = Screen.Main
+                sessionUiViewModel.resetToMainTab(1) // Matches and Chat tab
             }
             "match", "match_accepted" -> {
                 if (payload.targetId.isNotBlank()) {
-                    pendingChatPartnerUid = payload.targetId
+                    sessionUiViewModel.setPendingChatPartner(payload.targetId)
                 }
-                selectedTab = 1 // Matches tab
-                currentScreen = Screen.Main
+                sessionUiViewModel.resetToMainTab(1) // Matches tab
             }
             "admin_announcement", "announcement", "system", "match_rejected" -> {
-                selectedTab = 2 // Alerts / Notifications tab
-                currentScreen = Screen.Main
+                sessionUiViewModel.resetToMainTab(2) // Alerts / Notifications tab
             }
             else -> {
                 if (payload.targetId.isNotBlank()) {
@@ -361,11 +361,7 @@ private fun AuthenticatedAppContent(
 
 
     fun navigateBack() {
-        if (screenStack.isNotEmpty()) {
-            currentScreen = screenStack.removeAt(screenStack.lastIndex)
-        } else {
-            currentScreen = Screen.Main
-        }
+        sessionUiViewModel.navigateBack()
     }
 
     BackHandler(enabled = currentScreen != Screen.Main) {
@@ -485,7 +481,7 @@ private fun AuthenticatedAppContent(
                     // Tab 0: Discover
                     NavigationBarItem(
                         selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
+                        onClick = { sessionUiViewModel.setSelectedTab(0) },
                         icon = {
                             Icon(
                                 imageVector = if (selectedTab == 0) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
@@ -509,7 +505,7 @@ private fun AuthenticatedAppContent(
                     // Tab 1: Matches
                     NavigationBarItem(
                         selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
+                        onClick = { sessionUiViewModel.setSelectedTab(1) },
                         icon = {
                             Icon(
                                 imageVector = if (selectedTab == 1) Icons.Filled.Chat else Icons.Outlined.Chat,
@@ -533,7 +529,7 @@ private fun AuthenticatedAppContent(
                     // Tab 2: Alerts
                     NavigationBarItem(
                         selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
+                        onClick = { sessionUiViewModel.setSelectedTab(2) },
                         icon = {
                             Icon(
                                 imageVector = if (selectedTab == 2) Icons.Filled.Notifications else Icons.Outlined.Notifications,
@@ -557,7 +553,7 @@ private fun AuthenticatedAppContent(
                     // Tab 3: Profile
                     NavigationBarItem(
                         selected = selectedTab == 3,
-                        onClick = { selectedTab = 3 },
+                        onClick = { sessionUiViewModel.setSelectedTab(3) },
                         icon = {
                             Icon(
                                 imageVector = if (selectedTab == 3) Icons.Filled.Person else Icons.Outlined.Person,
@@ -598,8 +594,8 @@ private fun AuthenticatedAppContent(
                             onNavigateToSearchById = { navigateTo(Screen.SearchById) },
                             onNavigateToProfileDetails = { uid -> navigateTo(Screen.PublicProfile(uid)) },
                             onNavigateToChat = { targetUid ->
-                                pendingChatPartnerUid = targetUid
-                                selectedTab = 1
+                                sessionUiViewModel.setPendingChatPartner(targetUid)
+                                sessionUiViewModel.setSelectedTab(1)
                             },
                             onStartCall = { targetUid, targetName, isVideo ->
                                 handleStartCall(targetUid, targetName, isVideo)
@@ -616,13 +612,13 @@ private fun AuthenticatedAppContent(
                                 navigateTo(Screen.PublicProfile(uid))
                             },
                             initialPartnerUid = pendingChatPartnerUid,
-                            onClearInitialPartner = { pendingChatPartnerUid = null }
+                            onClearInitialPartner = { sessionUiViewModel.setPendingChatPartner(null) }
                         )
                         2 -> NotificationsScreen(
                             currentUserId = currentUserId,
                             repository = repository,
-                            onBack = { selectedTab = 0 },
-                            onNavigateToMatches = { selectedTab = 1 },
+                            onBack = { sessionUiViewModel.setSelectedTab(0) },
+                            onNavigateToMatches = { sessionUiViewModel.setSelectedTab(1) },
                             onNavigateToProfile = { uid -> navigateTo(Screen.PublicProfile(uid)) }
                         )
                         3 -> ProfileScreen(
@@ -660,9 +656,8 @@ private fun AuthenticatedAppContent(
                             navigateTo(Screen.ReportUser(targetUid, targetName))
                         },
                         onNavigateToChat = { targetUid ->
-                            pendingChatPartnerUid = targetUid
-                            selectedTab = 1
-                            currentScreen = Screen.Main
+                            sessionUiViewModel.setPendingChatPartner(targetUid)
+                            sessionUiViewModel.resetToMainTab(1)
                         }
                     )
                 }
@@ -680,6 +675,7 @@ private fun AuthenticatedAppContent(
                         currentUserId = currentUserId,
                         profile = currentProfile ?: UserProfile(),
                         repository = repository,
+                        sessionUiViewModel = sessionUiViewModel,
                         onBack = { navigateBack() }
                     )
                 }

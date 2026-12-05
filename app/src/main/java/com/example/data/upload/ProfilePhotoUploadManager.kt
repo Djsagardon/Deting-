@@ -7,12 +7,25 @@ import com.example.data.repository.BondlyRepository
 import com.example.data.repository.ImageUploadRepository
 import com.example.util.BondlyErrorClassifier
 import com.example.util.NetworkConnectivityManager
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 
 sealed class PhotoSlotState {
     data object Empty : PhotoSlotState()
@@ -41,17 +54,32 @@ sealed class PhotoSlotState {
 }
 
 class ProfilePhotoUploadManager(
-    private val repository: BondlyRepository = BondlyRepository(),
-    private val imageRepo: ImageUploadRepository = ImageUploadRepository()
+    private val repository: BondlyRepository? = null,
+    private val imageRepo: ImageUploadRepository = ImageUploadRepository(),
+    private val persistToProfileImmediately: Boolean = true,
+    externalScope: CoroutineScope? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val connectivityChecker: () -> Boolean = { NetworkConnectivityManager.isConnected() },
+    private val customUploader: (suspend (Context, Uri, String, Int) -> Result<String>)? = null,
+    private val customRemoteSlotPersister: (suspend (String, Int, String) -> Result<Unit>)? = null,
+    private val customRemoteSlotRemover: (suspend (String, Int) -> Result<Unit>)? = null
 ) {
     companion object {
         private const val TAG = "PhotoUploadManager"
         const val MAX_SLOTS = 5
     }
 
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val resolvedRepository: BondlyRepository by lazy { repository ?: BondlyRepository() }
+    private val ownsScope: Boolean = externalScope == null
+    private val scope: CoroutineScope = externalScope ?: CoroutineScope(ioDispatcher + SupervisorJob())
     private val uploadMutex = Mutex()
+    private val stateLock = Any()
     private var activeUploadJob: Job? = null
+
+    // Per-slot version counter prevents stale/cancelled uploads from overwriting newer selections or removals
+    private val slotVersions = IntArray(MAX_SLOTS) { 0 }
+    // Tracks the original picker URI string per slot to prevent duplicate uploads of the same image
+    private val slotSourceKeys = arrayOfNulls<String>(MAX_SLOTS)
 
     private val _slots = MutableStateFlow<List<PhotoSlotState>>(
         List(MAX_SLOTS) { PhotoSlotState.Empty }
@@ -65,95 +93,153 @@ class ProfilePhotoUploadManager(
     val activeSlotIndex: StateFlow<Int?> = _activeSlotIndex.asStateFlow()
 
     /**
-     * Initializes slot states with existing profile URLs if present.
+     * Initializes EMPTY slot states with existing remote profile URLs without overwriting
+     * any active local selection, ongoing upload, or user edits.
      */
     fun initializeFromExisting(urls: List<String>) {
-        val current = _slots.value.toMutableList()
-        var updated = false
-        for (i in 0 until MAX_SLOTS) {
-            val existingUrl = urls.getOrNull(i)
-            if (!existingUrl.isNullOrEmpty() && current[i] is PhotoSlotState.Empty) {
-                current[i] = PhotoSlotState.Success(null, existingUrl)
-                updated = true
+        synchronized(stateLock) {
+            val current = _slots.value.toMutableList()
+            var updated = false
+            for (i in 0 until MAX_SLOTS) {
+                val existingUrl = urls.getOrNull(i)
+                if (!existingUrl.isNullOrBlank() && current[i] is PhotoSlotState.Empty) {
+                    current[i] = PhotoSlotState.Success(null, existingUrl)
+                    slotSourceKeys[i] = existingUrl
+                    updated = true
+                }
             }
-        }
-        if (updated) {
-            _slots.value = current
+            if (updated) {
+                _slots.value = current
+            }
         }
     }
 
     /**
      * Assigns multiple selected images from a single gallery operation into the 5 slots.
-     * Fills empty or failed slots sequentially without overwriting already uploaded photos.
+     * Fills empty or failed slots sequentially without overwriting already uploaded photos
+     * or duplicating identical in-flight/uploaded URIs.
      */
     fun onMultiplePhotosSelected(context: Context, uris: List<Uri>, userId: String = "") {
         if (uris.isEmpty()) return
 
-        val current = _slots.value.toMutableList()
+        val appContext = context.applicationContext ?: context
         val distinctUris = uris.distinctBy { it.toString() }
+        var changed = false
 
-        var uriIndex = 0
+        synchronized(stateLock) {
+            val current = _slots.value.toMutableList()
+            var uriIndex = 0
 
-        // 1. If user selected 5 photos at once, assign them directly to slots 0..4
-        if (distinctUris.size == MAX_SLOTS) {
-            for (i in 0 until MAX_SLOTS) {
-                val existing = current[i]
-                if (existing is PhotoSlotState.Success && existing.uri == distinctUris[i]) {
-                    continue
+            if (distinctUris.size == MAX_SLOTS) {
+                for (i in 0 until MAX_SLOTS) {
+                    val targetUri = distinctUris[i]
+                    val targetKey = targetUri.toString()
+                    val existing = current[i]
+                    if (slotSourceKeys[i] == targetKey &&
+                        (existing is PhotoSlotState.Success || existing is PhotoSlotState.Uploading || existing is PhotoSlotState.Selected)
+                    ) {
+                        continue
+                    }
+                    slotVersions[i]++
+                    slotSourceKeys[i] = targetKey
+                    current[i] = PhotoSlotState.Selected(targetUri)
+                    changed = true
                 }
-                current[i] = PhotoSlotState.Selected(distinctUris[i])
+            } else {
+                // Fill empty or failed slots first
+                for (i in 0 until MAX_SLOTS) {
+                    if (uriIndex >= distinctUris.size) break
+                    val slot = current[i]
+                    if (slot is PhotoSlotState.Empty || slot is PhotoSlotState.Failed) {
+                        val targetUri = distinctUris[uriIndex]
+                        slotVersions[i]++
+                        slotSourceKeys[i] = targetUri.toString()
+                        current[i] = PhotoSlotState.Selected(targetUri)
+                        uriIndex++
+                        changed = true
+                    }
+                }
+
+                // If there are still selected URIs, replace queued Selected slots (never overwriting Success/Uploading)
+                for (i in 0 until MAX_SLOTS) {
+                    if (uriIndex >= distinctUris.size) break
+                    val slot = current[i]
+                    if (slot is PhotoSlotState.Selected) {
+                        val targetUri = distinctUris[uriIndex]
+                        if (slotSourceKeys[i] != targetUri.toString()) {
+                            slotVersions[i]++
+                            slotSourceKeys[i] = targetUri.toString()
+                            current[i] = PhotoSlotState.Selected(targetUri)
+                            changed = true
+                        }
+                        uriIndex++
+                    }
+                }
             }
-        } else {
-            // 2. Otherwise fill empty or failed slots first
-            for (i in 0 until MAX_SLOTS) {
-                if (uriIndex >= distinctUris.size) break
-                val slot = current[i]
-                if (slot is PhotoSlotState.Empty || slot is PhotoSlotState.Failed) {
-                    current[i] = PhotoSlotState.Selected(distinctUris[uriIndex])
-                    uriIndex++
-                }
-            }
 
-            // 3. If there are still selected URIs, replace un-uploaded Selected slots
-            for (i in 0 until MAX_SLOTS) {
-                if (uriIndex >= distinctUris.size) break
-                val slot = current[i]
-                if (slot is PhotoSlotState.Selected) {
-                    current[i] = PhotoSlotState.Selected(distinctUris[uriIndex])
-                    uriIndex++
-                }
+            if (changed) {
+                _slots.value = current
             }
         }
 
-        _slots.value = current
-        triggerSequentialUpload(context.applicationContext, userId)
+        if (changed) {
+            triggerSequentialUpload(appContext, userId)
+        }
     }
 
     /**
-     * Sets a single photo into a specific slot and triggers sequential upload.
+     * Sets a single photo into a specific slot and starts/resumes background upload
+     * without duplicating an identical already-uploading or already-uploaded URI.
      */
     fun onSinglePhotoSelected(context: Context, slotIndex: Int, uri: Uri, userId: String = "") {
         if (slotIndex !in 0 until MAX_SLOTS) return
 
-        val current = _slots.value.toMutableList()
-        current[slotIndex] = PhotoSlotState.Selected(uri)
-        _slots.value = current
+        val appContext = context.applicationContext ?: context
+        val uriKey = uri.toString()
+        var shouldTrigger = false
 
-        triggerSequentialUpload(context.applicationContext, userId)
+        synchronized(stateLock) {
+            val current = _slots.value.toMutableList()
+            val existing = current[slotIndex]
+            if (slotSourceKeys[slotIndex] == uriKey &&
+                (existing is PhotoSlotState.Success || existing is PhotoSlotState.Uploading || existing is PhotoSlotState.Selected)
+            ) {
+                return
+            }
+            slotVersions[slotIndex]++
+            slotSourceKeys[slotIndex] = uriKey
+            current[slotIndex] = PhotoSlotState.Selected(uri)
+            _slots.value = current
+            shouldTrigger = true
+        }
+
+        if (shouldTrigger) {
+            triggerSequentialUpload(appContext, userId)
+        }
     }
 
     /**
      * Retries uploading a specific failed slot without restarting other successful slots.
-     * If ImgBB upload previously succeeded, it preserves and reuses the cached remote URL for Firestore save.
+     * If remote image upload previously succeeded, reuses cachedRemoteUrl for Firestore persistence.
      */
     fun retrySlot(context: Context, slotIndex: Int, userId: String = "") {
         if (slotIndex !in 0 until MAX_SLOTS) return
-        val current = _slots.value.toMutableList()
-        val slot = current[slotIndex]
-        if (slot is PhotoSlotState.Failed) {
-            current[slotIndex] = PhotoSlotState.Selected(slot.uri, cachedRemoteUrl = slot.cachedRemoteUrl)
-            _slots.value = current
-            triggerSequentialUpload(context.applicationContext, userId)
+        val appContext = context.applicationContext ?: context
+        var shouldTrigger = false
+
+        synchronized(stateLock) {
+            val current = _slots.value.toMutableList()
+            val slot = current[slotIndex]
+            if (slot is PhotoSlotState.Failed) {
+                slotVersions[slotIndex]++
+                current[slotIndex] = PhotoSlotState.Selected(slot.uri, cachedRemoteUrl = slot.cachedRemoteUrl)
+                _slots.value = current
+                shouldTrigger = true
+            }
+        }
+
+        if (shouldTrigger) {
+            triggerSequentialUpload(appContext, userId)
         }
     }
 
@@ -161,72 +247,198 @@ class ProfilePhotoUploadManager(
      * Retries all currently failed slots.
      */
     fun retryAllFailed(context: Context, userId: String = "") {
-        val current = _slots.value.toMutableList()
+        val appContext = context.applicationContext ?: context
         var hasFailed = false
-        for (i in 0 until MAX_SLOTS) {
-            val slot = current[i]
-            if (slot is PhotoSlotState.Failed) {
-                current[i] = PhotoSlotState.Selected(slot.uri, cachedRemoteUrl = slot.cachedRemoteUrl)
-                hasFailed = true
+
+        synchronized(stateLock) {
+            val current = _slots.value.toMutableList()
+            for (i in 0 until MAX_SLOTS) {
+                val slot = current[i]
+                if (slot is PhotoSlotState.Failed) {
+                    slotVersions[i]++
+                    current[i] = PhotoSlotState.Selected(slot.uri, cachedRemoteUrl = slot.cachedRemoteUrl)
+                    hasFailed = true
+                }
+            }
+            if (hasFailed) {
+                _slots.value = current
             }
         }
+
         if (hasFailed) {
-            _slots.value = current
-            triggerSequentialUpload(context.applicationContext, userId)
+            triggerSequentialUpload(appContext, userId)
         }
     }
 
     /**
-     * Clears a specific slot back to Empty and removes from Firestore.
+     * Clears a specific slot back to Empty. Increments slot version so any in-flight upload
+     * for this slot cannot overwrite the removal. Only removes from Firestore immediately
+     * when persistToProfileImmediately is true.
      */
     fun clearSlot(slotIndex: Int, userId: String = "") {
         if (slotIndex !in 0 until MAX_SLOTS) return
-        val current = _slots.value.toMutableList()
-        current[slotIndex] = PhotoSlotState.Empty
-        _slots.value = current
-        if (userId.isNotEmpty()) {
-            scope.launch {
-                repository.removePhotoSlot(userId, slotIndex)
+        synchronized(stateLock) {
+            slotVersions[slotIndex]++
+            slotSourceKeys[slotIndex] = null
+            val current = _slots.value.toMutableList()
+            current[slotIndex] = PhotoSlotState.Empty
+            _slots.value = current
+        }
+
+        if (persistToProfileImmediately && userId.isNotEmpty()) {
+            scope.launch(ioDispatcher) {
+                try {
+                    val remover = customRemoteSlotRemover
+                    if (remover != null) {
+                        remover(userId, slotIndex)
+                    } else {
+                        resolvedRepository.removePhotoSlot(userId, slotIndex)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Remote slot removal note for slot $slotIndex: ${e.message}")
+                }
             }
         }
     }
 
     /**
-     * Starts or continues the background queue to upload images ONE BY ONE sequentially.
+     * Suspends until all currently queued/uploading photos have reached a terminal state
+     * (Success, Failed, or Empty). Returns true iff all 5 slots succeeded.
+     */
+    suspend fun awaitPendingUploads(): Boolean {
+        combine(_isSequentialUploading, _slots) { running, currentSlots ->
+            val hasPending = currentSlots.any { it is PhotoSlotState.Selected || it is PhotoSlotState.Uploading }
+            !running && !hasPending
+        }.first { done -> done }
+        return allUploaded()
+    }
+
+    /**
+     * Resets all slots and cancels any background upload work (e.g. on sign-out or account switch).
+     */
+    fun reset() {
+        activeUploadJob?.cancel()
+        activeUploadJob = null
+        synchronized(stateLock) {
+            for (i in 0 until MAX_SLOTS) {
+                slotVersions[i]++
+                slotSourceKeys[i] = null
+            }
+            _slots.value = List(MAX_SLOTS) { PhotoSlotState.Empty }
+            _activeSlotIndex.value = -1
+            _isSequentialUploading.value = false
+        }
+    }
+
+    fun close() {
+        reset()
+        if (ownsScope) {
+            scope.cancel()
+        }
+    }
+
+    /**
+     * Copies a temporary Photo Picker content:// URI into an app-private cache file on IO
+     * so permission grants do not expire across navigation steps or retries.
+     */
+    private suspend fun stageUriIfNeeded(appContext: Context, uri: Uri, userId: String, slotIndex: Int, version: Int): Uri {
+        if (uri.scheme == "file" || uri.scheme == "http" || uri.scheme == "https") {
+            return uri
+        }
+        return withContext(ioDispatcher) {
+            try {
+                val safeUser = userId.ifBlank { "onboarding" }.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                val dir = File(appContext.cacheDir, "bondly_staged_photos/$safeUser")
+                if (!dir.exists()) dir.mkdirs()
+                val stagedFile = File(dir, "slot_${slotIndex}_v${version}.jpg")
+                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(stagedFile).use { output ->
+                        input.copyTo(output)
+                    }
+                } ?: return@withContext uri
+                if (stagedFile.exists() && stagedFile.length() > 0L) {
+                    Uri.fromFile(stagedFile)
+                } else {
+                    uri
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Staging photo URI fallback to direct content URI: ${e.message}")
+                uri
+            }
+        }
+    }
+
+    /**
+     * Starts or continues the background queue to upload images sequentially on Dispatchers.IO.
+     * Never blocks UI navigation.
      */
     private fun triggerSequentialUpload(appContext: Context, userId: String) {
         if (activeUploadJob?.isActive == true) {
             return
         }
 
-        activeUploadJob = scope.launch {
+        activeUploadJob = scope.launch(ioDispatcher) {
             uploadMutex.withLock {
                 _isSequentialUploading.value = true
                 try {
                     while (isActive) {
-                        val currentSlots = _slots.value
-                        val nextIndex = currentSlots.indexOfFirst { it is PhotoSlotState.Selected }
-                        if (nextIndex == -1) {
+                        var nextIndex = -1
+                        var selectedSlot: PhotoSlotState.Selected? = null
+                        var capturedVersion = 0
+
+                        synchronized(stateLock) {
+                            val currentSlots = _slots.value
+                            nextIndex = currentSlots.indexOfFirst { it is PhotoSlotState.Selected }
+                            if (nextIndex != -1) {
+                                selectedSlot = currentSlots[nextIndex] as PhotoSlotState.Selected
+                                capturedVersion = slotVersions[nextIndex]
+                                val updated = currentSlots.toMutableList()
+                                updated[nextIndex] = PhotoSlotState.Uploading(
+                                    uri = selectedSlot!!.uri,
+                                    progressPercent = 10,
+                                    cachedRemoteUrl = selectedSlot!!.cachedRemoteUrl
+                                )
+                                _slots.value = updated
+                            }
+                        }
+
+                        if (nextIndex == -1 || selectedSlot == null) {
                             break
                         }
 
-                        val selectedSlot = currentSlots[nextIndex] as PhotoSlotState.Selected
-                        val uriToUpload = selectedSlot.uri
-                        val cachedRemoteUrl = selectedSlot.cachedRemoteUrl
-
+                        val originalUri = selectedSlot!!.uri
+                        val cachedRemoteUrl = selectedSlot!!.cachedRemoteUrl
                         _activeSlotIndex.value = nextIndex
-                        updateSlotState(
+
+                        // Stage temporary picker URI to app-private cache so retries never lose URI read permission
+                        val durableUri = if (customUploader == null) {
+                            stageUriIfNeeded(appContext, originalUri, userId, nextIndex, capturedVersion)
+                        } else {
+                            originalUri
+                        }
+
+                        if (!isVersionCurrent(nextIndex, capturedVersion)) {
+                            continue
+                        }
+
+                        updateSlotStateIfVersionMatches(
                             nextIndex,
-                            PhotoSlotState.Uploading(uriToUpload, progressPercent = 0, cachedRemoteUrl = cachedRemoteUrl)
+                            capturedVersion,
+                            PhotoSlotState.Uploading(durableUri, progressPercent = 25, cachedRemoteUrl = cachedRemoteUrl)
                         )
 
-                        Log.d(TAG, "Starting sequential upload for slot $nextIndex: $uriToUpload (cachedUrl=$cachedRemoteUrl)")
+                        Log.d(TAG, "Starting background upload for slot $nextIndex (persistNow=$persistToProfileImmediately)")
 
-                        if (!NetworkConnectivityManager.isConnected()) {
-                            updateSlotState(
+                        if (!connectivityChecker()) {
+                            updateSlotStateIfVersionMatches(
                                 nextIndex,
+                                capturedVersion,
                                 PhotoSlotState.Failed(
-                                    uriToUpload,
+                                    durableUri,
                                     "No internet connection. Please connect to the internet and try again.",
                                     cachedRemoteUrl = cachedRemoteUrl
                                 )
@@ -234,49 +446,88 @@ class ProfilePhotoUploadManager(
                             continue
                         }
 
-                        // If remote URL is already cached from previous ImgBB success, bypass ImgBB upload and directly save
+                        // Reuse cached remote URL if ImgBB already succeeded and only Firestore save failed earlier
                         val remoteUrlResult = if (!cachedRemoteUrl.isNullOrEmpty()) {
-                            Log.d(TAG, "Slot $nextIndex reusing existing cached ImgBB URL: $cachedRemoteUrl")
                             Result.success(cachedRemoteUrl)
                         } else {
-                            imageRepo.uploadProfilePhoto(
-                                appContext = appContext,
-                                uri = uriToUpload,
-                                userId = userId,
-                                slotIndex = nextIndex
-                            )
+                            try {
+                                val uploader = customUploader
+                                if (uploader != null) {
+                                    uploader(appContext, durableUri, userId, nextIndex)
+                                } else {
+                                    imageRepo.uploadProfilePhoto(
+                                        appContext = appContext,
+                                        uri = durableUri,
+                                        userId = userId,
+                                        slotIndex = nextIndex
+                                    )
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
+                        }
+
+                        if (!isVersionCurrent(nextIndex, capturedVersion)) {
+                            Log.d(TAG, "Discarding stale upload result for slot $nextIndex (replaced or removed)")
+                            continue
                         }
 
                         remoteUrlResult.onSuccess { remoteUrl ->
-                            Log.d(TAG, "Slot $nextIndex ImgBB URL confirmed: $remoteUrl. Now persisting to live Firestore server...")
-                            if (userId.isNotEmpty()) {
-                                val saveResult = repository.updatePhotoSlotUrl(userId, nextIndex, remoteUrl)
+                            if (persistToProfileImmediately && userId.isNotEmpty()) {
+                                updateSlotStateIfVersionMatches(
+                                    nextIndex,
+                                    capturedVersion,
+                                    PhotoSlotState.Uploading(durableUri, progressPercent = 85, cachedRemoteUrl = remoteUrl)
+                                )
+                                val saveResult = try {
+                                    val persister = customRemoteSlotPersister
+                                    if (persister != null) {
+                                        persister(userId, nextIndex, remoteUrl)
+                                    } else {
+                                        resolvedRepository.updatePhotoSlotUrl(userId, nextIndex, remoteUrl)
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    Result.failure(e)
+                                }
+
                                 if (saveResult.isSuccess) {
-                                    Log.d(TAG, "Slot $nextIndex confirmed saved in live Firestore database.")
-                                    updateSlotState(nextIndex, PhotoSlotState.Success(uriToUpload, remoteUrl))
+                                    updateSlotStateIfVersionMatches(
+                                        nextIndex,
+                                        capturedVersion,
+                                        PhotoSlotState.Success(durableUri, remoteUrl)
+                                    )
                                 } else {
                                     val saveErr = saveResult.exceptionOrNull()
                                     val errFriendly = BondlyErrorClassifier.getUserFriendlyMessage(saveErr)
-                                    Log.e(TAG, "Slot $nextIndex failed to save in Firestore: $errFriendly")
-                                    updateSlotState(
+                                    updateSlotStateIfVersionMatches(
                                         nextIndex,
+                                        capturedVersion,
                                         PhotoSlotState.Failed(
-                                            uriToUpload,
+                                            durableUri,
                                             "Photo uploaded, but server failed to save: $errFriendly",
-                                            cachedRemoteUrl = remoteUrl // Retain for retry without re-uploading
+                                            cachedRemoteUrl = remoteUrl
                                         )
                                     )
                                 }
                             } else {
-                                updateSlotState(nextIndex, PhotoSlotState.Success(uriToUpload, remoteUrl))
+                                updateSlotStateIfVersionMatches(
+                                    nextIndex,
+                                    capturedVersion,
+                                    PhotoSlotState.Success(durableUri, remoteUrl)
+                                )
                             }
                         }.onFailure { err ->
                             val friendlyMsg = BondlyErrorClassifier.getUserFriendlyMessage(err)
                             Log.e(TAG, "Slot $nextIndex upload failed: $friendlyMsg")
-                            updateSlotState(
+                            updateSlotStateIfVersionMatches(
                                 nextIndex,
+                                capturedVersion,
                                 PhotoSlotState.Failed(
-                                    uriToUpload,
+                                    durableUri,
                                     friendlyMsg,
                                     cachedRemoteUrl = null
                                 )
@@ -291,35 +542,56 @@ class ProfilePhotoUploadManager(
         }
     }
 
-    private fun updateSlotState(index: Int, state: PhotoSlotState) {
-        val current = _slots.value.toMutableList()
-        if (index in 0 until MAX_SLOTS) {
-            current[index] = state
-            _slots.value = current
+    private fun isVersionCurrent(index: Int, expectedVersion: Int): Boolean {
+        synchronized(stateLock) {
+            return index in 0 until MAX_SLOTS && slotVersions[index] == expectedVersion
         }
     }
 
-    /**
-     * Checks if all 5 slots have uploaded successfully.
-     */
+    private fun updateSlotStateIfVersionMatches(index: Int, expectedVersion: Int, state: PhotoSlotState) {
+        synchronized(stateLock) {
+            if (index in 0 until MAX_SLOTS && slotVersions[index] == expectedVersion) {
+                val current = _slots.value.toMutableList()
+                current[index] = state
+                _slots.value = current
+            }
+        }
+    }
+
     fun allUploaded(): Boolean {
         val current = _slots.value
         return current.size == MAX_SLOTS && current.all { it is PhotoSlotState.Success }
     }
 
-    /**
-     * Returns the 5 successfully uploaded image URLs.
-     */
     fun getSuccessfulUrls(): List<String> {
         return _slots.value.mapNotNull {
             (it as? PhotoSlotState.Success)?.remoteUrl
         }
     }
 
-    /**
-     * Counts how many slots are uploaded.
-     */
     fun countSuccessful(): Int {
         return _slots.value.count { it is PhotoSlotState.Success }
+    }
+
+    /**
+     * Counts slots that have an active photo chosen (Selected, Uploading, or Success).
+     * Used so Step 3 Continue can advance immediately without blocking on in-flight uploads.
+     */
+    fun countReadyOrInFlight(): Int {
+        return _slots.value.count {
+            it is PhotoSlotState.Selected || it is PhotoSlotState.Uploading || it is PhotoSlotState.Success
+        }
+    }
+
+    fun countInProgress(): Int {
+        return _slots.value.count { it is PhotoSlotState.Selected || it is PhotoSlotState.Uploading }
+    }
+
+    fun countFailed(): Int {
+        return _slots.value.count { it is PhotoSlotState.Failed }
+    }
+
+    fun hasPendingUploads(): Boolean {
+        return _isSequentialUploading.value || countInProgress() > 0
     }
 }

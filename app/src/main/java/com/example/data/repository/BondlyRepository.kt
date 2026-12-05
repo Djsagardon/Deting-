@@ -2,10 +2,15 @@ package com.example.data.repository
 
 import com.example.data.model.*
 import com.example.util.AsiaKolkataTime
+import com.example.util.AuthExpiredException
 import com.example.util.BondlyErrorClassifier
+import com.example.util.DatabasePermissionException
 import com.example.util.GenderDiscoveryPolicy
+import com.example.util.MemberIdAllocationException
 import com.example.util.NoInternetException
 import com.example.util.NetworkConnectivityManager
+import com.example.util.ServerTimeoutException
+import com.example.util.ServerUnavailableException
 import com.example.util.UserLevelManager
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -16,6 +21,7 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.MemoryCacheSettings
 import com.google.firebase.firestore.MetadataChanges
@@ -25,11 +31,16 @@ import com.google.firebase.firestore.Source
 import com.google.firebase.functions.FirebaseFunctions
 import com.google.firebase.functions.FirebaseFunctionsException
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -47,7 +58,37 @@ class BondlyRepository(
         private const val DAILY_CALL_LIMIT = 1
         private const val REJECTION_COOLDOWN_MS = 48L * 60L * 60L * 1000L
         const val MATCH_REJECTED_NOTIFICATION_MESSAGE = "Your match request was declined by the user."
+        val MEMBER_ID_REGEX = Regex("^BD[0-9]{6,8}$")
+
+        private val secureRandom = SecureRandom()
+
+        /**
+         * Generates a cryptographically strong candidate Member ID:
+         * - attempts 0..5: 6 digits (BD100000..BD999999)
+         * - attempts 6..8: 7 digits (BD1000000..BD9999999)
+         * - attempt 9+:    8 digits (BD10000000..BD99999999)
+         */
+        fun generateMemberIdCandidate(attempt: Int, random: java.util.Random = secureRandom): String {
+            val number = when {
+                attempt < 6 -> 100_000 + random.nextInt(900_000)
+                attempt < 9 -> 1_000_000 + random.nextInt(9_000_000)
+                else -> 10_000_000 + random.nextInt(90_000_000)
+            }
+            return "BD$number"
+        }
+
+        fun normalizeMemberId(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return ""
+            return if (Regex("^bd[0-9]{4,10}$", RegexOption.IGNORE_CASE).matches(trimmed)) {
+                trimmed.uppercase(Locale.ROOT)
+            } else {
+                trimmed
+            }
+        }
     }
+
+    private val memberIdMutex = Mutex()
 
     @Volatile
     private var cachedAdminUid: String? = null
@@ -209,19 +250,12 @@ class BondlyRepository(
                             Log.w("BondlyRepo", "Non-destructive schema backfill skipped: ${e.message}")
                         }
                     }
-                    // Ensure existing users missing a Member ID receive one permanently without touching other fields
+                    // Ensure existing users missing a Member ID receive one permanently without touching other fields.
+                    // allocateUniqueMemberId already writes memberId & publicUserId atomically to users/{uid}.
                     if (resolvedProfile.effectiveMemberId.isBlank()) {
                         try {
                             val assignedId = allocateUniqueMemberId(uid)
                             if (assignedId.isNotBlank()) {
-                                docRef.set(
-                                    mapOf(
-                                        "memberId" to assignedId,
-                                        "publicUserId" to assignedId,
-                                        "updatedAt" to Timestamp.now()
-                                    ),
-                                    SetOptions.merge()
-                                ).await()
                                 resolvedProfile = resolvedProfile.copy(
                                     memberId = assignedId,
                                     publicUserId = assignedId
@@ -358,25 +392,46 @@ class BondlyRepository(
         }
     }
 
-    suspend fun saveProfile(profile: UserProfile): Result<Unit> {
+    /**
+     * Completes onboarding or updates a profile idempotently, guaranteeing ONE permanent unique
+     * Member ID, preserving existing user fields, syncing private & public projections, and
+     * returning the confirmed persisted UserProfile only after Firestore acknowledges the write.
+     */
+    suspend fun completeOnboardingProfile(profile: UserProfile): Result<UserProfile> {
         if (!NetworkConnectivityManager.isConnected()) {
-            return Result.failure(NoInternetException("No internet connection. Please connect to the internet and try again."))
+            return Result.failure(NoInternetException())
         }
         return try {
             val uid = profile.userId.ifEmpty { currentUid }
-            if (uid.isEmpty()) return Result.failure(Exception("Not logged in"))
+            if (uid.isEmpty() || auth.currentUser == null) {
+                return Result.failure(AuthExpiredException("Authentication session is not ready. Please sign in again."))
+            }
 
-            // Fetch existing server state to prevent overwriting immutable/earned fields or blanking existing user data
+            // 1. Read authoritative server state (never swallow permission/auth errors)
             val existing = try {
                 val snap = firestore.collection("users").document(uid).get(Source.SERVER).await()
-                UserProfileParser.fromSnapshot(snap)
-            } catch (_: Exception) { null }
+                if (snap.exists()) UserProfileParser.fromSnapshot(snap) else null
+            } catch (e: FirebaseFirestoreException) {
+                when (e.code) {
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                        throw DatabasePermissionException("Cannot access your profile due to database permissions. Please update Firebase rules or sign in again.")
+                    FirebaseFirestoreException.Code.UNAUTHENTICATED -> throw AuthExpiredException()
+                    FirebaseFirestoreException.Code.UNAVAILABLE -> throw ServerUnavailableException()
+                    FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> throw ServerTimeoutException()
+                    else -> throw e
+                }
+            }
+
+            // 2. Preserve existing valid Member ID or atomically allocate ONE permanent ID
+            val existingServerId = normalizeMemberId(existing?.effectiveMemberId)
+            val assignedMemberId = if (existingServerId.isNotBlank()) {
+                existingServerId
+            } else {
+                allocateUniqueMemberId(uid)
+            }
 
             val calculatedLevel = UserLevelManager.calculateLevel(profile)
             val preservedLevel = maxOf(existing?.userLevel ?: 1, maxOf(profile.userLevel, calculatedLevel))
-            val assignedMemberId = existing?.effectiveMemberId?.takeIf { it.isNotBlank() }
-                ?: profile.effectiveMemberId.takeIf { it.isNotBlank() }
-                ?: allocateUniqueMemberId(uid)
 
             val mergedPhotos = profile.profilePhotoUrls.filter { it.isNotBlank() }.ifEmpty {
                 existing?.profilePhotoUrls?.filter { it.isNotBlank() } ?: emptyList()
@@ -434,22 +489,31 @@ class BondlyRepository(
                         ),
                         SetOptions.merge()
                     ).await()
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                Log.w("BondlyRepo", "Private account subcollection sync note: ${e.message}")
+            }
 
             syncPublicProjection(updated)
-            Result.success(Unit)
+            Result.success(updated)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
+    suspend fun saveProfile(profile: UserProfile): Result<Unit> {
+        return completeOnboardingProfile(profile).map { Unit }
+    }
+
     /**
      * Persists an uploaded photo URL directly into the user's Firestore document on the live server.
      * Guarantees server acknowledgement before reporting slot success.
+     * Never resets an already-completed user's profileCompleted flag back to false.
      */
     suspend fun updatePhotoSlotUrl(uid: String, slotIndex: Int, url: String): Result<Unit> {
         if (!NetworkConnectivityManager.isConnected()) {
-            return Result.failure(NoInternetException("No internet connection. Please connect to the internet and try again."))
+            return Result.failure(NoInternetException())
         }
         return try {
             val docRef = firestore.collection("users").document(uid)
@@ -467,16 +531,13 @@ class BondlyRepository(
             val cleanUrls = currentUrls.filter { it.isNotBlank() }
 
             val allFiveCompleted = cleanUrls.size == 5
-            // CRITICAL: If the profile is already completed, never reset profileCompleted to false on a slot update!
-            val isNowCompleted = if (profile.profileCompleted) {
-                allFiveCompleted
-            } else {
+            val isNowCompleted = profile.profileCompleted || (
                 allFiveCompleted &&
                     profile.displayName.isNotBlank() &&
                     profile.gender.isNotBlank() &&
                     profile.age >= 18 &&
                     profile.rulesAccepted
-            }
+                )
 
             val updatePayload = mutableMapOf<String, Any>(
                 "userId" to uid,
@@ -484,9 +545,8 @@ class BondlyRepository(
                 "totalPhotoCount" to cleanUrls.size,
                 "updatedAt" to Timestamp.now()
             )
-            // Only update profileCompleted if it transitioned to true or if already completed
-            if (isNowCompleted || profile.profileCompleted) {
-                updatePayload["profileCompleted"] = isNowCompleted
+            if (isNowCompleted) {
+                updatePayload["profileCompleted"] = true
             }
             docRef.set(updatePayload, SetOptions.merge()).await()
 
@@ -505,6 +565,8 @@ class BondlyRepository(
                 } catch (_: Exception) {}
             }
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -571,48 +633,97 @@ class BondlyRepository(
     }
 
     /**
-     * Generates and allocates a permanent unique Member ID in uppercase format: "BD" + 6 digits (e.g. BD979241).
-     * Never changes an existing valid Member ID. Uses the atomic Cloud Function first and falls back to
-     * an atomic Firestore Transaction reserving /member_ids/{candidate}.
+     * Generates and allocates ONE permanent unique Member ID in uppercase format: "BD" + digits (e.g. BD979241).
+     * Guarantees:
+     * - Single-flight mutex prevents concurrent transaction races for the same user.
+     * - Existing valid Member IDs are preserved forever without regeneration.
+     * - Auth, network, permission, timeout, and genuine collision errors are cleanly distinguished
+     *   (never silently swallowed as "User ID unavailable").
+     * - Primary path: atomic Cloud Function (`allocateMemberId`).
+     * - Fallback path: atomic Firestore transaction reserving `/member_ids/{candidate}` +
+     *   `/public_user_index/{candidate}` + `/users/{uid}` in one commit using SecureRandom with
+     *   bounded retries and backoff.
      */
-    suspend fun allocateUniqueMemberId(uid: String): String {
+    suspend fun allocateUniqueMemberId(uid: String): String = memberIdMutex.withLock {
+        if (uid.isBlank() || auth.currentUser == null) {
+            throw AuthExpiredException("Authentication session is not ready. Please sign in again.")
+        }
         if (!NetworkConnectivityManager.isConnected()) {
-            throw NoInternetException("No internet connection. Please connect to the internet and try again.")
+            throw NoInternetException()
         }
 
-        // 1. Preserve any existing Member ID on server
+        // 1. Authoritative server read: preserve any existing valid Member ID immediately
         try {
             val userSnap = firestore.collection("users").document(uid).get(Source.SERVER).await()
-            val parsed = UserProfileParser.fromSnapshot(userSnap)
-            if (parsed != null && parsed.effectiveMemberId.isNotBlank()) {
-                return parsed.effectiveMemberId.trim().uppercase(Locale.ROOT)
+            if (userSnap.exists()) {
+                val parsed = UserProfileParser.fromSnapshot(userSnap)
+                val existingId = normalizeMemberId(parsed?.effectiveMemberId)
+                if (existingId.isNotBlank()) {
+                    return@withLock existingId
+                }
             }
-        } catch (_: Exception) {}
+        } catch (e: FirebaseFirestoreException) {
+            when (e.code) {
+                FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                    throw DatabasePermissionException(
+                        "Cannot verify your account due to Firestore security permissions. Please ensure updated Firebase rules are deployed or sign in again."
+                    )
+                FirebaseFirestoreException.Code.UNAUTHENTICATED -> throw AuthExpiredException()
+                FirebaseFirestoreException.Code.UNAVAILABLE -> throw ServerUnavailableException()
+                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> throw ServerTimeoutException()
+                else -> throw e
+            }
+        } catch (e: CancellationException) {
+            throw e
+        }
 
-        // 2. Primary path: atomic server-side allocation via Cloud Function
+        // 2. Primary path: atomic server-side CSPRNG allocation via Cloud Function
         if (uid == currentUid) {
             try {
                 val res = functions.getHttpsCallable("allocateMemberId").call().await()
                 val data = res.getData() as? Map<*, *>
-                val allocated = (data?.get("memberId") as? String)?.trim()?.uppercase(Locale.ROOT)
-                if (!allocated.isNullOrBlank()) {
-                    return allocated
+                val allocated = normalizeMemberId(data?.get("memberId") as? String)
+                if (allocated.isNotBlank()) {
+                    Log.d("BondlyRepo", "Member ID allocated via Cloud Function: $allocated")
+                    return@withLock allocated
                 }
+            } catch (e: FirebaseFunctionsException) {
+                when (e.code) {
+                    FirebaseFunctionsException.Code.UNAUTHENTICATED -> throw AuthExpiredException()
+                    else -> {
+                        Log.w(
+                            "BondlyRepo",
+                            "allocateMemberId callable (${e.code}) unavailable; falling back to atomic Firestore transaction: ${e.message}"
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w("BondlyRepo", "allocateMemberId callable fallback to Firestore transaction: ${e.message}")
             }
         }
 
-        // 3. Fallback path: atomic Firestore transaction claiming /member_ids/{candidate}
-        repeat(15) {
-            val candidate = "BD${Random.nextInt(100000, 999999)}"
-            val claimed = try {
-                firestore.runTransaction { tx ->
+        // 3. Fallback path: atomic Firestore transaction claiming /member_ids/{candidate} + /users/{uid}
+        val maxCandidateAttempts = 10
+        val maxTransientRetries = 3
+        val transientBackoffsMs = longArrayOf(300L, 700L, 1400L)
+        var transientErrorCount = 0
+        var candidateAttempt = 0
+
+        while (candidateAttempt < maxCandidateAttempts) {
+            if (!NetworkConnectivityManager.isConnected()) {
+                throw NoInternetException()
+            }
+            val candidate = generateMemberIdCandidate(candidateAttempt)
+            try {
+                val claimed = firestore.runTransaction { tx ->
                     val userRef = firestore.collection("users").document(uid)
                     val userDoc = tx.get(userRef)
-                    val existingId = (userDoc.getString("memberId") ?: userDoc.getString("publicUserId"))
-                        ?.trim()?.uppercase(Locale.ROOT)
-                    if (!existingId.isNullOrBlank()) {
+                    val existingId = normalizeMemberId(
+                        userDoc.getString("memberId") ?: userDoc.getString("publicUserId")
+                    )
+                    if (existingId.isNotBlank()) {
                         return@runTransaction existingId
                     }
 
@@ -623,28 +734,79 @@ class BondlyRepository(
                     }
 
                     val nowTs = Timestamp.now()
-                    tx.set(memberRef, mapOf("memberId" to candidate, "userId" to uid, "createdAt" to nowTs))
+                    tx.set(
+                        memberRef,
+                        mapOf(
+                            "memberId" to candidate,
+                            "userId" to uid,
+                            "createdAt" to nowTs
+                        )
+                    )
                     tx.set(
                         indexRef,
-                        mapOf("memberId" to candidate, "publicUserId" to candidate, "userId" to uid),
+                        mapOf(
+                            "memberId" to candidate,
+                            "publicUserId" to candidate,
+                            "userId" to uid
+                        ),
                         SetOptions.merge()
                     )
                     tx.set(
                         userRef,
-                        mapOf("userId" to uid, "memberId" to candidate, "publicUserId" to candidate, "updatedAt" to nowTs),
+                        mapOf(
+                            "userId" to uid,
+                            "memberId" to candidate,
+                            "publicUserId" to candidate,
+                            "updatedAt" to nowTs
+                        ),
                         SetOptions.merge()
                     )
                     candidate
                 }.await()
-            } catch (_: Exception) {
-                null
-            }
-            if (!claimed.isNullOrBlank()) {
-                return claimed
+
+                if (!claimed.isNullOrBlank()) {
+                    Log.d("BondlyRepo", "Member ID atomically reserved via Firestore transaction: $claimed")
+                    return@withLock claimed
+                }
+
+                // Genuine collision on this candidate — try a fresh random candidate
+                candidateAttempt++
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FirebaseFirestoreException) {
+                Log.e("BondlyRepo", "Member ID transaction error (${e.code}) on attempt $candidateAttempt: ${e.message}")
+                when (e.code) {
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED -> {
+                        throw DatabasePermissionException(
+                            "Member ID registration was rejected by database security rules. Please deploy the latest Firestore rules and try again."
+                        )
+                    }
+                    FirebaseFirestoreException.Code.UNAUTHENTICATED -> {
+                        throw AuthExpiredException()
+                    }
+                    FirebaseFirestoreException.Code.ABORTED,
+                    FirebaseFirestoreException.Code.UNAVAILABLE,
+                    FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> {
+                        if (transientErrorCount < maxTransientRetries) {
+                            val backoff = transientBackoffsMs[transientErrorCount]
+                            transientErrorCount++
+                            delay(backoff)
+                            continue
+                        }
+                        if (e.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED) {
+                            throw ServerTimeoutException("Member ID registration timed out. Please check your connection and try again.")
+                        } else {
+                            throw ServerUnavailableException("Unable to reach Bondly servers for Member ID registration. Please try again.")
+                        }
+                    }
+                    else -> {
+                        throw MemberIdAllocationException("Could not save Member ID (${e.code.name}). Please try again.")
+                    }
+                }
             }
         }
 
-        throw IllegalStateException("Unable to allocate a unique Member ID right now. Please try again.")
+        throw MemberIdAllocationException("Unable to allocate a unique Member ID after multiple attempts. Please try again.")
     }
 
     suspend fun allocateUniquePublicId(uid: String): String {

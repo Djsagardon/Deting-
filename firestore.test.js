@@ -436,33 +436,38 @@ test("15. Unmatched User C cannot read or write messages in another match", asyn
   );
 });
 
-test("16. Matched users can chat, mark delivered/seen, deleteForMe, and sender-only deleteForEveryone", async () => {
+test("16. Direct client message creation is blocked (server sendChatMessage enforced); matched users can mark seen, deleteForMe, and sender-only deleteForEveryone", async () => {
   const matchId = await seedMatch("userA", "userB");
   const userADb = testEnv.authenticatedContext("userA").firestore();
   const userBDb = testEnv.authenticatedContext("userB").firestore();
 
-  // User A sends message
-  await assertSucceeds(
-    userADb.collection("matches").doc(matchId).collection("messages").doc("msg1").set({
+  // Direct client creation is blocked so daily message quota cannot be bypassed
+  await assertFails(
+    userADb.collection("matches").doc(matchId).collection("messages").doc("msgDirect").set({
+      id: "msgDirect",
+      matchId,
+      senderId: "userA",
+      text: "Bypass attempt",
+      status: "sent",
+      deletedFor: [],
+    })
+  );
+
+  // Seed message created by trusted server Cloud Function (Admin SDK)
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context.firestore().collection("matches").doc(matchId).collection("messages").doc("msg1").set({
       id: "msg1",
       matchId,
       senderId: "userA",
       text: "Hey Bob!",
       status: "sent",
       deletedFor: [],
-    })
-  );
+    });
+  });
 
-  // User B cannot spoof senderId == userA
-  await assertFails(
-    userBDb.collection("matches").doc(matchId).collection("messages").doc("msgSpoof").set({
-      id: "msgSpoof",
-      matchId,
-      senderId: "userA",
-      text: "Fake Alice",
-      status: "sent",
-    })
-  );
+  // Both participants can read
+  await assertSucceeds(userADb.collection("matches").doc(matchId).collection("messages").doc("msg1").get());
+  await assertSucceeds(userBDb.collection("matches").doc(matchId).collection("messages").doc("msg1").get());
 
   // Recipient User B marks seen
   await assertSucceeds(
@@ -714,4 +719,276 @@ test("20. Admin broadcasts enforce admin-only writes and targeted-audience read 
   await assertFails(userBDb.collection("broadcasts").doc("bSelected").get());
   await assertFails(userADb.collection("broadcasts").doc("bDraft").get());
   await assertSucceeds(adminDb.collection("broadcasts").doc("bDraft").get());
+});
+
+// =============================================================================
+// 8. Member ID Atomic Uniqueness, Private Data Isolation & Server Quotas
+// =============================================================================
+
+test("21. Atomic Member ID allocation succeeds once; blocks arbitrary self-assignment, hoarding, and collisions", async () => {
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+
+  // User A CANNOT write an arbitrary unreserved memberId directly onto /users/userA
+  await assertFails(
+    userADb.collection("users").doc("userA").set({
+      userId: "userA",
+      memberId: "BD654321",
+      publicUserId: "BD654321",
+      displayName: "Alice",
+    })
+  );
+
+  // User A CANNOT reserve /member_ids/BD123456 without atomically binding /users/userA
+  await assertFails(
+    userADb.collection("member_ids").doc("BD123456").set({
+      memberId: "BD123456",
+      userId: "userA",
+    })
+  );
+
+  // User A CAN atomically reserve /member_ids/BD123456 + /public_user_index/BD123456 + /users/userA in one batch
+  const batchA = userADb.batch();
+  batchA.set(userADb.collection("member_ids").doc("BD123456"), {
+    memberId: "BD123456",
+    userId: "userA",
+  });
+  batchA.set(userADb.collection("public_user_index").doc("BD123456"), {
+    memberId: "BD123456",
+    publicUserId: "BD123456",
+    userId: "userA",
+  });
+  batchA.set(
+    userADb.collection("users").doc("userA"),
+    {
+      userId: "userA",
+      memberId: "BD123456",
+      publicUserId: "BD123456",
+    },
+    { merge: true }
+  );
+  await assertSucceeds(batchA.commit());
+
+  // User A CANNOT hoard a second Member ID after already owning BD123456
+  const hoardBatch = userADb.batch();
+  hoardBatch.set(userADb.collection("member_ids").doc("BD999888"), {
+    memberId: "BD999888",
+    userId: "userA",
+  });
+  hoardBatch.set(
+    userADb.collection("users").doc("userA"),
+    {
+      userId: "userA",
+      memberId: "BD999888",
+      publicUserId: "BD999888",
+    },
+    { merge: true }
+  );
+  await assertFails(hoardBatch.commit());
+
+  // User A CANNOT mutate or clear their assigned memberId
+  await assertFails(
+    userADb.collection("users").doc("userA").update({ memberId: "BD777777" })
+  );
+
+  // User B CANNOT claim User A's already-reserved BD123456
+  const collideBatch = userBDb.batch();
+  collideBatch.set(userBDb.collection("member_ids").doc("BD123456"), {
+    memberId: "BD123456",
+    userId: "userB",
+  });
+  collideBatch.set(
+    userBDb.collection("users").doc("userB"),
+    {
+      userId: "userB",
+      memberId: "BD123456",
+      publicUserId: "BD123456",
+    },
+    { merge: true }
+  );
+  await assertFails(collideBatch.commit());
+
+  // User A CAN complete a full onboarding profile (all 20+ fields) right after Member ID allocation
+  await assertSucceeds(
+    userADb.collection("users").doc("userA").set(
+      {
+        userId: "userA",
+        memberId: "BD123456",
+        publicUserId: "BD123456",
+        displayName: "Alice Updated",
+        dob: "1998-06-15",
+        age: 27,
+        bio: "Hello Bondly — verified full profile write",
+        gender: "Woman",
+        interests: ["Music", "Travel", "Coffee"],
+        city: "Kolkata",
+        state: "West Bengal",
+        maskedMobileNumber: "******4321",
+        isMobileVerified: false,
+        mobileConfirmationStatus: "in_app_confirmed",
+        profilePhotoUrls: [
+          "https://i.ibb.co/1/p1.jpg",
+          "https://i.ibb.co/2/p2.jpg",
+          "https://i.ibb.co/3/p3.jpg",
+          "https://i.ibb.co/4/p4.jpg",
+          "https://i.ibb.co/5/p5.jpg",
+        ],
+        totalPhotoCount: 5,
+        datingPreference: "Long-term",
+        rulesAccepted: true,
+        profileCompleted: true,
+        verificationStatus: "unverified",
+        accountStatus: "active",
+        allowCallsFrom: "matches",
+        showOnlineStatus: true,
+        isOnline: true,
+        isPremium: false,
+        userLevel: 1,
+        activeDaysCount: 1,
+        lastActiveDate: "2026-12-05",
+        role: "user",
+      },
+      { merge: true }
+    )
+  );
+});
+
+test("22. Legacy user with publicUserId can safely sync memberId without losing account access", async () => {
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context.firestore().collection("users").doc("legacySync").set({
+      userId: "legacySync",
+      displayName: "Legacy Member",
+      publicUserId: "BD223344",
+      role: "user",
+      accountStatus: "active",
+    });
+  });
+
+  const legacyDb = testEnv.authenticatedContext("legacySync").firestore();
+  await assertSucceeds(
+    legacyDb.collection("users").doc("legacySync").set(
+      {
+        memberId: "BD223344",
+        publicUserId: "BD223344",
+      },
+      { merge: true }
+    )
+  );
+});
+
+test("23. Private /users/{otherUid} reads are blocked; /public_profiles rejects private fields", async () => {
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context.firestore().collection("users").doc("userB").set({
+      userId: "userB",
+      displayName: "Bob",
+      maskedMobileNumber: "9876543210",
+      dob: "01/01/1998",
+      role: "user",
+      accountStatus: "active",
+    });
+  });
+
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+  const adminDb = testEnv.authenticatedContext("adminUser", { role: "admin" }).firestore();
+
+  await assertFails(userADb.collection("users").doc("userB").get());
+  await assertSucceeds(userBDb.collection("users").doc("userB").get());
+  await assertSucceeds(adminDb.collection("users").doc("userB").get());
+
+  // Public profiles must reject private fields
+  await assertFails(
+    userBDb.collection("public_profiles").doc("userB").set({
+      userId: "userB",
+      displayName: "Bob",
+      maskedMobileNumber: "9876543210",
+    })
+  );
+  await assertSucceeds(
+    userBDb.collection("public_profiles").doc("userB").set({
+      userId: "userB",
+      displayName: "Bob",
+      gender: "Man",
+      age: 26,
+      profileCompleted: true,
+    })
+  );
+  await assertSucceeds(userADb.collection("public_profiles").doc("userB").get());
+});
+
+test("24. Server-managed daily_usage and discover_history are read-only for owner and write-denied for clients", async () => {
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context.firestore().collection("users").doc("userA").collection("daily_usage").doc("2026-05-01").set({
+      dateKey: "2026-05-01",
+      messagesSentCount: 12,
+      callsConnectedCount: 1,
+    });
+    await context.firestore().collection("users").doc("userA").collection("discover_history").doc("userB").set({
+      targetUid: "userB",
+      shownCount: 1,
+    });
+  });
+
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+
+  await assertSucceeds(userADb.collection("users").doc("userA").collection("daily_usage").doc("2026-05-01").get());
+  await assertFails(userBDb.collection("users").doc("userA").collection("daily_usage").doc("2026-05-01").get());
+  await assertFails(
+    userADb.collection("users").doc("userA").collection("daily_usage").doc("2026-05-01").set({ messagesSentCount: 0 })
+  );
+
+  await assertSucceeds(userADb.collection("users").doc("userA").collection("discover_history").doc("userB").get());
+  await assertFails(
+    userADb.collection("users").doc("userA").collection("discover_history").doc("userB").delete()
+  );
+});
+
+test("25. match_rejected notification requires an existing rejected match_request; call create denies pre-consumed quota", async () => {
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+
+  // Without a rejected match_request, userB cannot send match_rejected notification to userA
+  await assertFails(
+    userBDb.collection("users").doc("userA").collection("notifications").doc("rej1").set({
+      id: "rej1",
+      userId: "userA",
+      title: "Match Request Declined",
+      message: "Your match request was declined by the user.",
+      type: "match_rejected",
+    })
+  );
+
+  // Seed rejected request from userA -> userB
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context.firestore().collection("match_requests").doc("userA_userB").set({
+      id: "userA_userB",
+      senderId: "userA",
+      receiverId: "userB",
+      status: "rejected",
+    });
+  });
+
+  await assertSucceeds(
+    userBDb.collection("users").doc("userA").collection("notifications").doc("rej1").set({
+      id: "rej1",
+      userId: "userA",
+      title: "Match Request Declined",
+      message: "Your match request was declined by the user.",
+      type: "match_rejected",
+    })
+  );
+
+  // Call creation denies setting quotaConsumed or callConnected = true on client
+  await seedMatch("userA", "userB");
+  await assertFails(
+    userADb.collection("calls").doc("callTamper").set({
+      callId: "callTamper",
+      callerUid: "userA",
+      receiverUid: "userB",
+      callType: "voice",
+      status: "ringing",
+      quotaConsumed: true,
+    })
+  );
 });

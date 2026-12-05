@@ -126,43 +126,25 @@ service cloud.firestore {
     // =========================================================================
 
     function isValidUserProfile(data, userId) {
-      return (!('userId' in data) || data.userId == userId) &&
+      return data.keys().size() <= 45 &&
+        (!('userId' in data) || data.userId == userId) &&
         optionalString(data, 'memberId', 40) &&
         optionalString(data, 'publicUserId', 40) &&
         optionalString(data, 'displayName', 80) &&
-        optionalString(data, 'dob', 32) &&
         optionalIntRange(data, 'age', 0, 120) &&
         optionalString(data, 'bio', 1000) &&
         optionalString(data, 'gender', 40) &&
         optionalStringList(data, 'interests', 30) &&
-        optionalString(data, 'city', 80) &&
-        optionalString(data, 'state', 80) &&
-        optionalString(data, 'maskedMobileNumber', 20) &&
-        optionalBool(data, 'isMobileVerified') &&
-        (!('mobileConfirmationStatus' in data) || data.mobileConfirmationStatus == null ||
-          data.mobileConfirmationStatus in ['unconfirmed', 'in_app_confirmed', 'verified']) &&
         optionalStringList(data, 'profilePhotoUrls', 5) &&
         optionalIntRange(data, 'totalPhotoCount', 0, 5) &&
-        optionalString(data, 'datingPreference', 40) &&
-        optionalBool(data, 'rulesAccepted') &&
-        optionalBool(data, 'profileCompleted') &&
-        (!('verificationStatus' in data) || data.verificationStatus == null ||
-          data.verificationStatus in ['unverified', 'pending', 'verified', 'rejected']) &&
+        optionalStringList(data, 'fcmTokens', 20) &&
+        (!('role' in data) || data.role == null || data.role in ['user', 'admin']) &&
         (!('accountStatus' in data) || data.accountStatus == null ||
           data.accountStatus in ['active', 'suspended', 'banned']) &&
+        (!('verificationStatus' in data) || data.verificationStatus == null ||
+          data.verificationStatus in ['unverified', 'pending', 'verified', 'rejected']) &&
         (!('allowCallsFrom' in data) || data.allowCallsFrom == null ||
-          data.allowCallsFrom in ['matches', 'everyone', 'nobody']) &&
-        optionalBool(data, 'showOnlineStatus') &&
-        optionalBool(data, 'isOnline') &&
-        optionalBool(data, 'isPremium') &&
-        optionalIntRange(data, 'userLevel', 1, 100) &&
-        optionalIntRange(data, 'activeDaysCount', 0, 100000) &&
-        optionalString(data, 'lastActiveDate', 32) &&
-        (!('role' in data) || data.role == null || data.role in ['user', 'admin']) &&
-        optionalStringList(data, 'fcmTokens', 20) &&
-        optionalTimestamp(data, 'createdAt') &&
-        optionalTimestamp(data, 'updatedAt') &&
-        optionalTimestamp(data, 'lastActiveAt');
+          data.allowCallsFrom in ['matches', 'everyone', 'nobody']);
     }
 
     function hasNoPrivateFields(data) {
@@ -432,37 +414,79 @@ service cloud.firestore {
     // =========================================================================
 
     match /users/{userId} {
-      function userIdPreserved() {
-        return ('userId' in existing() && incoming().userId == existing().userId) ||
-          (!('userId' in existing()) && (!('userId' in incoming()) || incoming().userId == userId));
+      function userIdPreserved(inc, ex) {
+        return ('userId' in ex && inc.userId == ex.userId) ||
+          (!('userId' in ex) && (!('userId' in inc) || inc.userId == userId));
       }
 
-      function privilegedFieldsProtected() {
-        return (!('role' in incoming()) ||
-            ('role' in existing() && incoming().role == existing().role) ||
-            (!('role' in existing()) && incoming().role == 'user')) &&
-          (!('accountStatus' in incoming()) ||
-            ('accountStatus' in existing() && incoming().accountStatus == existing().accountStatus) ||
-            (!('accountStatus' in existing()) && incoming().accountStatus == 'active')) &&
-          (!('isPremium' in incoming()) ||
-            ('isPremium' in existing() && incoming().isPremium == existing().isPremium) ||
-            (!('isPremium' in existing()) && incoming().isPremium == false)) &&
-          (!('verificationStatus' in incoming()) ||
-            ('verificationStatus' in existing() && incoming().verificationStatus == existing().verificationStatus) ||
-            (!('verificationStatus' in existing()) && incoming().verificationStatus == 'unverified'));
+      function privilegedFieldsProtected(inc, ex) {
+        return (!('role' in inc) ||
+            ('role' in ex && inc.role == ex.role) ||
+            (!('role' in ex) && inc.role == 'user')) &&
+          (!('accountStatus' in inc) ||
+            ('accountStatus' in ex && inc.accountStatus == ex.accountStatus) ||
+            (!('accountStatus' in ex) && inc.accountStatus == 'active')) &&
+          (!('isPremium' in inc) ||
+            ('isPremium' in ex && inc.isPremium == ex.isPremium) ||
+            (!('isPremium' in ex) && inc.isPremium == false)) &&
+          (!('verificationStatus' in inc) ||
+            ('verificationStatus' in ex && inc.verificationStatus == ex.verificationStatus) ||
+            (!('verificationStatus' in ex) && inc.verificationStatus == 'unverified'));
       }
 
-      function memberIdImmutableOnceSet() {
+      function memberIdImmutableOnceSet(inc, ex) {
+        let diffKeys = inc.diff(ex).affectedKeys();
         return (
-          !incoming().diff(existing()).affectedKeys().hasAny(['memberId']) ||
-          !('memberId' in existing()) ||
-          existing().memberId == null ||
-          existing().memberId == ''
+          !diffKeys.hasAny(['memberId']) ||
+          !('memberId' in ex) ||
+          ex.memberId == null ||
+          ex.memberId == ''
         ) && (
-          !incoming().diff(existing()).affectedKeys().hasAny(['publicUserId']) ||
-          !('publicUserId' in existing()) ||
-          existing().publicUserId == null ||
-          existing().publicUserId == ''
+          !diffKeys.hasAny(['publicUserId']) ||
+          !('publicUserId' in ex) ||
+          ex.publicUserId == null ||
+          ex.publicUserId == ''
+        );
+      }
+
+      // Prevents users from writing arbitrary or duplicate Member IDs onto /users/{uid}.
+      // Any non-empty Member ID written on create MUST be backed by an atomic /member_ids/{id}
+      // reservation owned by this exact userId in the same transaction/batch.
+      function validMemberIdAssignmentOnCreate(userId, inc) {
+        let hasMemberId = ('memberId' in inc) && inc.memberId != null && inc.memberId != '';
+        let hasPublicId = ('publicUserId' in inc) && inc.publicUserId != null && inc.publicUserId != '';
+        return (!hasMemberId && !hasPublicId) || (
+          hasMemberId &&
+          inc.memberId is string &&
+          inc.memberId.matches('^BD[0-9]{6,8}$') &&
+          (!hasPublicId || inc.publicUserId == inc.memberId) &&
+          existsAfter(/databases/$(database)/documents/member_ids/$(inc.memberId)) &&
+          getAfter(/databases/$(database)/documents/member_ids/$(inc.memberId)).data.userId == userId
+        );
+      }
+
+      // On update: if neither memberId nor publicUserId changed, pass with zero extra reads.
+      // If setting memberId/publicUserId for the first time, allow either:
+      // 1) Non-destructive legacy sync between existing publicUserId <-> memberId, OR
+      // 2) Atomic /member_ids/{id} reservation owned by this exact userId.
+      function validMemberIdAssignmentOnUpdate(userId, inc, ex) {
+        let touched = inc.diff(ex).affectedKeys().hasAny(['memberId', 'publicUserId']);
+        return !touched || (
+          ('publicUserId' in ex && ex.publicUserId is string && ex.publicUserId != '' &&
+            ('memberId' in inc) && inc.memberId == ex.publicUserId &&
+            (!('publicUserId' in inc) || inc.publicUserId == ex.publicUserId)) ||
+          ('memberId' in ex && ex.memberId is string && ex.memberId != '' &&
+            ('publicUserId' in inc) && inc.publicUserId == ex.memberId &&
+            (!('memberId' in inc) || inc.memberId == ex.memberId)) ||
+          (
+            ('memberId' in inc) &&
+            inc.memberId is string &&
+            inc.memberId.matches('^BD[0-9]{6,8}$') &&
+            ('publicUserId' in inc) &&
+            inc.publicUserId == inc.memberId &&
+            existsAfter(/databases/$(database)/documents/member_ids/$(inc.memberId)) &&
+            getAfter(/databases/$(database)/documents/member_ids/$(inc.memberId)).data.userId == userId
+          )
         );
       }
 
@@ -471,32 +495,36 @@ service cloud.firestore {
       // Public discovery & Member ID lookups use /public_profiles and /public_user_index.
       allow read: if isOwner(userId) || isAdmin();
 
-      // Users can only create their own document; cannot self-assign admin, premium, verified, or banned status.
+      // Users can only create their own document; cannot self-assign admin, premium, verified, banned status,
+      // or arbitrary unreserved Member IDs.
       allow create: if isValidId(userId) &&
-        isValidUserProfile(incoming(), userId) &&
         (
           (
             isOwner(userId) &&
             incoming().userId == userId &&
-            (!('role' in incoming()) || incoming().role == 'user' || isAdmin()) &&
-            (!('accountStatus' in incoming()) || incoming().accountStatus == 'active' || isAdmin()) &&
-            (!('isPremium' in incoming()) || incoming().isPremium == false || isAdmin()) &&
-            (!('verificationStatus' in incoming()) || incoming().verificationStatus == 'unverified' || isAdmin())
-          ) || isAdmin()
+            (!('role' in incoming()) || incoming().role == 'user') &&
+            (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
+            (!('isPremium' in incoming()) || incoming().isPremium == false) &&
+            (!('verificationStatus' in incoming()) || incoming().verificationStatus == 'unverified') &&
+            validMemberIdAssignmentOnCreate(userId, incoming()) &&
+            isValidUserProfile(incoming(), userId)
+          ) || (isAdmin() && isValidUserProfile(incoming(), userId))
         );
 
       // Owner can update own profile, online presence (isOnline/lastActiveAt), photos, and fcmTokens.
       // Cannot tamper with role, accountStatus, isPremium, verificationStatus, userId, or an already-assigned Member ID.
       // Suspended/banned users cannot modify their profile document.
-      allow update: if isValidUserProfile(incoming(), userId) && (
+      allow update: if (
         (
           isOwner(userId) &&
           resource != null &&
           (!('accountStatus' in existing()) || existing().accountStatus == 'active') &&
-          userIdPreserved() &&
-          privilegedFieldsProtected() &&
-          memberIdImmutableOnceSet()
-        ) || isAdmin()
+          userIdPreserved(incoming(), existing()) &&
+          privilegedFieldsProtected(incoming(), existing()) &&
+          memberIdImmutableOnceSet(incoming(), existing()) &&
+          validMemberIdAssignmentOnUpdate(userId, incoming(), existing()) &&
+          isValidUserProfile(incoming(), userId)
+        ) || (isAdmin() && isValidUserProfile(incoming(), userId))
       );
 
       // Only the profile owner or a verified admin can delete the user document.
@@ -661,15 +689,36 @@ service cloud.firestore {
     // =========================================================================
 
     match /member_ids/{memberId} {
+      function canClaimMemberId() {
+        let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+        let afterUser = getAfter(userPath).data;
+        let hasExistingUser = exists(userPath);
+        let existingUser = hasExistingUser ? get(userPath).data : {};
+        let existingMemberId = ('memberId' in existingUser && existingUser.memberId is string) ? existingUser.memberId : '';
+        let existingPublicId = ('publicUserId' in existingUser && existingUser.publicUserId is string) ? existingUser.publicUserId : '';
+        let userHasNoConflictingId =
+          (existingMemberId == '' || existingMemberId == memberId) &&
+          (existingPublicId == '' || existingPublicId == memberId);
+        return userHasNoConflictingId &&
+          afterUser.memberId == memberId &&
+          afterUser.publicUserId == memberId;
+      }
+
       allow get: if isAuthenticated();
       allow list: if isAdmin();
 
+      // A user can reserve ONE unique Member ID only if:
+      // 1) The ID matches ^BD[0-9]{6,8}$ and does not already exist.
+      // 2) The user does NOT already hold a different Member ID on /users/{uid}.
+      // 3) The exact same atomic transaction/batch binds /users/{uid}.memberId == memberId
+      //    and /users/{uid}.publicUserId == memberId (prevents ID hoarding & mismatches).
       allow create: if isAuthenticated() &&
         isActiveAccount() &&
         memberId.matches('^BD[0-9]{6,8}$') &&
         incoming().memberId == memberId &&
         incoming().userId == request.auth.uid &&
-        !exists(/databases/$(database)/documents/member_ids/$(memberId));
+        !exists(/databases/$(database)/documents/member_ids/$(memberId)) &&
+        canClaimMemberId();
 
       // Member IDs are permanent and immutable once allocated.
       allow update: if false;

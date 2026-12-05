@@ -49,6 +49,8 @@ import kotlin.random.Random
 
 import com.example.data.repository.ImageUploadConfig
 import com.example.ui.components.ImgbbApiKeyDialog
+import com.example.ui.viewmodel.OnboardingViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -56,6 +58,7 @@ fun OnboardingProfileScreen(
     currentUserId: String,
     repository: BondlyRepository,
     initialProfile: UserProfile? = null,
+    onboardingViewModel: OnboardingViewModel = viewModel(),
     onProfileCreated: (UserProfile) -> Unit
 ) {
     val context = LocalContext.current
@@ -64,65 +67,50 @@ fun OnboardingProfileScreen(
     var showImgbbKeyDialog by remember { mutableStateOf(false) }
     var currentImgbbKey by remember { mutableStateOf(ImageUploadConfig.getApiKey(context)) }
 
-    // Upload manager preserved across configuration / step navigation
-    val uploadManager = remember(currentUserId) {
-        ProfilePhotoUploadManager(
+    // Bind ViewModel state once per UID; subsequent initialProfile updates NEVER reset step, fields, or uploads
+    val uploadManager = remember(currentUserId, onboardingViewModel) {
+        onboardingViewModel.bindUser(
+            userId = currentUserId,
+            initialProfile = initialProfile,
             repository = repository,
-            imageRepo = com.example.data.repository.ImageUploadRepository(context)
-        ).apply {
-            if (!initialProfile?.profilePhotoUrls.isNullOrEmpty()) {
-                initializeFromExisting(initialProfile!!.profilePhotoUrls)
-            }
-        }
+            appContext = context.applicationContext ?: context
+        )
     }
 
-    // If real-time listener delivers initial photo URLs slightly later, populate empty slots without overwriting edits
-    LaunchedEffect(initialProfile?.profilePhotoUrls) {
-        val urls = initialProfile?.profilePhotoUrls.orEmpty()
-        if (urls.isNotEmpty()) {
-            uploadManager.initializeFromExisting(urls)
-        }
+    LaunchedEffect(currentUserId, initialProfile) {
+        onboardingViewModel.bindUser(
+            userId = currentUserId,
+            initialProfile = initialProfile,
+            repository = repository,
+            appContext = context.applicationContext ?: context
+        )
     }
 
+    val uiState by onboardingViewModel.uiState.collectAsState()
     val photoSlots by uploadManager.slots.collectAsState()
     val isSequentialUploading by uploadManager.isSequentialUploading.collectAsState()
 
-    var currentStep by remember(currentUserId) {
-        mutableIntStateOf(com.example.data.model.UserProfileParser.determineInitialOnboardingStep(initialProfile))
-    } // 1: Personal Info & Hobbies, 2: Mobile, 3: Photos (5 Slots), 4: Rules & Finish
+    val currentStep = uiState.currentStep
+    val fullName = uiState.fullName
+    val birthDay = uiState.birthDay
+    val birthMonth = uiState.birthMonth
+    val birthYear = uiState.birthYear
+    val gender = uiState.gender
+    val selectedState = uiState.selectedState
+    val city = uiState.city
+    val bio = uiState.bio
+    val selectedHobbies = uiState.selectedHobbies
+    val datingPreference = uiState.datingPreference
+    val mobileNumber = uiState.mobileNumber
+    val isMobileConfirmed = uiState.isMobileConfirmed
+    val hasAcceptedRules = uiState.hasAcceptedRules
+    val isSaving = uiState.isSaving
+    val savingStatusMessage = uiState.savingStatusMessage
+    val errorMessage = uiState.errorMessage
 
-    val (initialDay, initialMonth, initialYear) = remember(currentUserId) {
-        com.example.data.model.UserProfileParser.extractDobParts(initialProfile)
-    }
-
-    // Step 1: Personal Info & Hobbies
-    var fullName by remember(currentUserId) { mutableStateOf(initialProfile?.displayName ?: "") }
-    var birthDay by remember(currentUserId) { mutableStateOf(initialDay) }
-    var birthMonth by remember(currentUserId) { mutableStateOf(initialMonth) }
-    var birthYear by remember(currentUserId) { mutableStateOf(initialYear) }
-    // REQUIREMENT: No gender option selected by default! Must be manually chosen.
-    var gender by remember(currentUserId) { mutableStateOf(initialProfile?.gender ?: "") }
-    var selectedState by remember(currentUserId) { mutableStateOf(initialProfile?.state?.takeIf { it.isNotBlank() } ?: "") }
-    var city by remember(currentUserId) { mutableStateOf(initialProfile?.city ?: "") }
     var stateDropdownExpanded by remember { mutableStateOf(false) }
-    var bio by remember(currentUserId) { mutableStateOf(initialProfile?.bio ?: "") }
-    var selectedHobbies by remember(currentUserId) {
-        mutableStateOf(initialProfile?.interests?.toSet() ?: emptySet())
-    }
-    var datingPreference by remember(currentUserId) {
-        mutableStateOf(initialProfile?.datingPreference?.takeIf { it.isNotBlank() } ?: "Everyone")
-    }
 
-    // Step 2: In-App Mobile Confirmation State (No hardcoded OTPs!)
-    var mobileNumber by remember(currentUserId) { mutableStateOf(initialProfile?.maskedMobileNumber ?: "") }
-    var isMobileConfirmed by remember(currentUserId) {
-        val existingValidMobile = initialProfile?.maskedMobileNumber?.trim()?.matches(Regex("^[6-9][0-9]{9}$")) == true
-        mutableStateOf(
-            initialProfile?.mobileConfirmationStatus == "in_app_confirmed" ||
-                initialProfile?.isMobileVerified == true ||
-                (existingValidMobile && initialProfile?.profileCompleted == true)
-        )
-    }
+    // Step 2: Ephemeral in-app OTP session state
     var enteredOtpCode by remember { mutableStateOf("") }
     var generatedOtpCode by remember { mutableStateOf<String?>(null) }
     var otpExpiryTimestamp by remember { mutableLongStateOf(0L) }
@@ -154,35 +142,28 @@ fun OnboardingProfileScreen(
         }
     }
 
-    // Step 3: Photos Launchers
-    var targetSingleSlotIndex by remember { mutableIntStateOf(-1) }
-
-    // Multi-photo picker launcher: Selects up to 5 photos in ONE operation!
+    // Multi-photo picker launcher: Selects up to 5 photos in ONE operation and stays on Step 3
     val multiPhotoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(5)
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
-            uploadManager.onMultiplePhotosSelected(context, uris, currentUserId)
+            onboardingViewModel.setErrorMessage(null)
+            onboardingViewModel.onMultiplePhotosSelected(context, uris)
         }
     }
 
-    // Single-photo picker launcher: Target a specific slot
+    // Single-photo picker launcher: Target slot index preserved in OnboardingViewModel
     val singlePhotoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
-        if (uri != null && targetSingleSlotIndex in 0..4) {
-            uploadManager.onSinglePhotoSelected(context, targetSingleSlotIndex, uri, currentUserId)
+        if (uri != null) {
+            onboardingViewModel.setErrorMessage(null)
         }
+        onboardingViewModel.onSinglePhotoSelected(context, uri)
     }
 
-    // Step 4: Rules & Saving
-    var hasAcceptedRules by remember(currentUserId) { mutableStateOf(initialProfile?.rulesAccepted ?: false) }
-    var isSaving by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-
     BackHandler(enabled = currentStep > 1 && !isSaving) {
-        errorMessage = null
-        currentStep--
+        onboardingViewModel.setCurrentStep(currentStep - 1)
     }
 
     Box(modifier = Modifier.fillMaxSize().background(CharcoalDark)) {
@@ -254,10 +235,7 @@ fun OnboardingProfileScreen(
                                     Spacer(modifier = Modifier.height(6.dp))
                                     OutlinedTextField(
                                         value = fullName,
-                                        onValueChange = {
-                                            fullName = it
-                                            errorMessage = null
-                                        },
+                                        onValueChange = { onboardingViewModel.updateFullName(it) },
                                         placeholder = { Text("Enter your full name", color = TextMuted) },
                                         modifier = Modifier.fillMaxWidth().testTag("onboarding_name_input"),
                                         shape = RoundedCornerShape(14.dp),
@@ -278,7 +256,7 @@ fun OnboardingProfileScreen(
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         OutlinedTextField(
                                             value = birthDay,
-                                            onValueChange = { if (it.length <= 2) birthDay = it },
+                                            onValueChange = { onboardingViewModel.updateBirthDay(it) },
                                             placeholder = { Text("DD", color = TextMuted) },
                                             modifier = Modifier.weight(1f),
                                             shape = RoundedCornerShape(14.dp),
@@ -293,7 +271,7 @@ fun OnboardingProfileScreen(
                                         )
                                         OutlinedTextField(
                                             value = birthMonth,
-                                            onValueChange = { if (it.length <= 2) birthMonth = it },
+                                            onValueChange = { onboardingViewModel.updateBirthMonth(it) },
                                             placeholder = { Text("MM", color = TextMuted) },
                                             modifier = Modifier.weight(1f),
                                             shape = RoundedCornerShape(14.dp),
@@ -308,7 +286,7 @@ fun OnboardingProfileScreen(
                                         )
                                         OutlinedTextField(
                                             value = birthYear,
-                                            onValueChange = { if (it.length <= 4) birthYear = it },
+                                            onValueChange = { onboardingViewModel.updateBirthYear(it) },
                                             placeholder = { Text("YYYY", color = TextMuted) },
                                             modifier = Modifier.weight(1.5f),
                                             shape = RoundedCornerShape(14.dp),
@@ -349,8 +327,7 @@ fun OnboardingProfileScreen(
                                                         shape = RoundedCornerShape(14.dp)
                                                     )
                                                     .clickable {
-                                                        gender = option
-                                                        errorMessage = null
+                                                        onboardingViewModel.updateGender(option)
                                                     }
                                                     .padding(vertical = 12.dp)
                                                     .testTag("gender_option_$option"),
@@ -393,10 +370,7 @@ fun OnboardingProfileScreen(
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                                         OutlinedTextField(
                                             value = city,
-                                            onValueChange = {
-                                                city = it
-                                                errorMessage = null
-                                            },
+                                            onValueChange = { onboardingViewModel.updateCity(it) },
                                             placeholder = { Text("City (e.g. Mumbai)", color = TextMuted) },
                                             modifier = Modifier.weight(1f).testTag("onboarding_city_input"),
                                             shape = RoundedCornerShape(14.dp),
@@ -442,7 +416,7 @@ fun OnboardingProfileScreen(
                                                     DropdownMenuItem(
                                                         text = { Text(st, color = TextWhite) },
                                                         onClick = {
-                                                            selectedState = st
+                                                            onboardingViewModel.updateSelectedState(st)
                                                             stateDropdownExpanded = false
                                                         }
                                                     )
@@ -458,10 +432,7 @@ fun OnboardingProfileScreen(
                                     Spacer(modifier = Modifier.height(6.dp))
                                     OutlinedTextField(
                                         value = bio,
-                                        onValueChange = {
-                                            bio = it
-                                            errorMessage = null
-                                        },
+                                        onValueChange = { onboardingViewModel.updateBio(it) },
                                         placeholder = { Text("Write a fun summary about yourself...", color = TextMuted) },
                                         modifier = Modifier.fillMaxWidth().height(90.dp).testTag("onboarding_bio_input"),
                                         shape = RoundedCornerShape(14.dp),
@@ -500,8 +471,7 @@ fun OnboardingProfileScreen(
                                                     .background(if (isSel) BondlyPink.copy(alpha = 0.25f) else CharcoalCard)
                                                     .border(1.dp, if (isSel) BondlyPink else CharcoalBorder, RoundedCornerShape(12.dp))
                                                     .clickable {
-                                                        selectedHobbies = if (isSel) selectedHobbies - hobby else selectedHobbies + hobby
-                                                        errorMessage = null
+                                                        onboardingViewModel.toggleHobby(hobby)
                                                     }
                                                     .padding(horizontal = 12.dp, vertical = 8.dp)
                                             ) {
@@ -540,13 +510,11 @@ fun OnboardingProfileScreen(
                                     value = mobileNumber,
                                     onValueChange = { input ->
                                         if (input.length <= 10 && input.all { it.isDigit() }) {
-                                            mobileNumber = input
-                                            // Reset confirmation if user modifies their number
-                                            if (isMobileConfirmed) {
-                                                isMobileConfirmed = false
+                                            if (isMobileConfirmed && input != mobileNumber) {
                                                 generatedOtpCode = null
                                                 showInAppOtpBanner = false
                                             }
+                                            onboardingViewModel.updateMobileNumber(input)
                                         }
                                     },
                                     placeholder = { Text("Enter 10-digit mobile number", color = TextMuted) },
@@ -676,7 +644,7 @@ fun OnboardingProfileScreen(
                                                         }
 
                                                         if (enteredOtpCode == generatedOtpCode) {
-                                                            isMobileConfirmed = true
+                                                            onboardingViewModel.setMobileConfirmed(true)
                                                             generatedOtpCode = null
                                                             showInAppOtpBanner = false
                                                             otpStatusMessage = null
@@ -822,7 +790,7 @@ fun OnboardingProfileScreen(
                                     Text("Select Up to 5 Photos Together", fontWeight = FontWeight.Bold, color = TextWhite)
                                 }
 
-                                // Background sequential status banner
+                                // Background sequential status banner (non-blocking — user can proceed to Step 4)
                                 if (isSequentialUploading) {
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
@@ -841,7 +809,7 @@ fun OnboardingProfileScreen(
                                             )
                                             Spacer(modifier = Modifier.width(10.dp))
                                             Text(
-                                                text = "Uploading photos and confirming with server...",
+                                                text = "Uploading in background (${uploadManager.countSuccessful()}/5 ready). You can tap Continue once 5 photos are selected.",
                                                 fontSize = 11.sp,
                                                 color = TextLightGrey
                                             )
@@ -880,7 +848,7 @@ fun OnboardingProfileScreen(
                                                     if (slotState is PhotoSlotState.Failed) {
                                                         uploadManager.retrySlot(context, idx, currentUserId)
                                                     } else {
-                                                        targetSingleSlotIndex = idx
+                                                        onboardingViewModel.setTargetSingleSlotIndex(idx)
                                                         singlePhotoPickerLauncher.launch(
                                                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                                         )
@@ -909,7 +877,7 @@ fun OnboardingProfileScreen(
                                                         ) {
                                                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                                                 CircularProgressIndicator(
-                                                                    modifier = Modifier.size(36.dp),
+                                                                    modifier = Modifier.size(32.dp),
                                                                     color = BondlyPink,
                                                                     strokeWidth = 3.dp
                                                                 )
@@ -976,6 +944,25 @@ fun OnboardingProfileScreen(
                                                         Text("PRIMARY", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = TextWhite)
                                                     }
                                                 }
+
+                                                // Remove button to clear or replace any selected slot
+                                                IconButton(
+                                                    onClick = { uploadManager.clearSlot(idx, currentUserId) },
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(4.dp)
+                                                        .size(24.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color.Black.copy(alpha = 0.65f))
+                                                        .testTag("remove_photo_slot_$idx")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Close,
+                                                        contentDescription = "Remove photo ${idx + 1}",
+                                                        tint = TextWhite,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                }
                                             } else {
                                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                                     Icon(Icons.Filled.AddAPhoto, contentDescription = null, tint = TextMuted, modifier = Modifier.size(24.dp))
@@ -988,17 +975,30 @@ fun OnboardingProfileScreen(
                                 }
 
                                 val uploadedCount = uploadManager.countSuccessful()
+                                val readyOrInFlight = uploadManager.countReadyOrInFlight()
+                                val inProgressCount = uploadManager.countInProgress()
+                                val failedCount = uploadManager.countFailed()
                                 Text(
-                                    text = if (uploadedCount == 5) "All 5 photos successfully uploaded and verified with server." else "$uploadedCount / 5 photos uploaded. All 5 are required.",
+                                    text = when {
+                                        uploadedCount == 5 -> "All 5 photos successfully uploaded and ready!"
+                                        failedCount > 0 -> "$uploadedCount / 5 uploaded • $failedCount failed (tap failed slot or Retry above)."
+                                        readyOrInFlight == 5 && inProgressCount > 0 -> "$uploadedCount / 5 uploaded • $inProgressCount uploading in background. Tap Continue anytime!"
+                                        else -> "$readyOrInFlight / 5 photos selected ($uploadedCount uploaded). Select all 5 to continue."
+                                    },
                                     fontSize = 12.sp,
-                                    color = if (uploadedCount == 5) OnlineGreen else TextMuted
+                                    color = when {
+                                        uploadedCount == 5 -> OnlineGreen
+                                        failedCount > 0 -> ErrorRed
+                                        readyOrInFlight == 5 -> BondlyGold
+                                        else -> TextMuted
+                                    }
                                 )
                             }
                         }
 
                         4 -> {
                             // =========================================================================
-                            // STEP 4: COMMUNITY RULES & FINAL ACTIVATION
+                            // STEP 4: COMMUNITY RULES, LIVE BACKGROUND UPLOAD STATUS & FINAL ACTIVATION
                             // =========================================================================
                             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                                 Text("Bondly Community Code", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextWhite)
@@ -1017,44 +1017,109 @@ fun OnboardingProfileScreen(
                                     }
                                 }
 
-                                // Upload status summary
+                                // Live background photo upload status summary with inline Retry (never forces user back)
                                 val uploadedCount = uploadManager.countSuccessful()
+                                val inProgressCount = uploadManager.countInProgress()
+                                val failedSlotsOnStep4 = photoSlots.filterIsInstance<PhotoSlotState.Failed>()
+
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = if (uploadedCount == 5) OnlineGreen.copy(alpha = 0.15f) else CharcoalCard,
-                                    border = androidx.compose.foundation.BorderStroke(1.dp, if (uploadedCount == 5) OnlineGreen else CharcoalBorder),
+                                    color = when {
+                                        uploadedCount == 5 -> OnlineGreen.copy(alpha = 0.15f)
+                                        failedSlotsOnStep4.isNotEmpty() -> ErrorRed.copy(alpha = 0.15f)
+                                        else -> CharcoalCard
+                                    },
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        1.dp,
+                                        when {
+                                            uploadedCount == 5 -> OnlineGreen
+                                            failedSlotsOnStep4.isNotEmpty() -> ErrorRed.copy(alpha = 0.7f)
+                                            else -> BondlyPink.copy(alpha = 0.6f)
+                                        }
+                                    ),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Icon(
-                                            imageVector = if (uploadedCount == 5) Icons.Filled.CheckCircle else Icons.Filled.Info,
-                                            contentDescription = null,
-                                            tint = if (uploadedCount == 5) OnlineGreen else BondlyGold,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(10.dp))
-                                        Text(
-                                            text = if (uploadedCount == 5) "All 5 photos successfully verified on server!" else "Photos uploaded: $uploadedCount of 5 (All 5 required)",
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = TextWhite
-                                        )
+                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            if (inProgressCount > 0 || isSequentialUploading) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(18.dp),
+                                                    color = BondlyPink,
+                                                    strokeWidth = 2.5.dp
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = when {
+                                                        uploadedCount == 5 -> Icons.Filled.CheckCircle
+                                                        failedSlotsOnStep4.isNotEmpty() -> Icons.Filled.ErrorOutline
+                                                        else -> Icons.Filled.Info
+                                                    },
+                                                    contentDescription = null,
+                                                    tint = when {
+                                                        uploadedCount == 5 -> OnlineGreen
+                                                        failedSlotsOnStep4.isNotEmpty() -> ErrorRed
+                                                        else -> BondlyGold
+                                                    },
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = when {
+                                                        uploadedCount == 5 -> "All 5 photos uploaded and ready!"
+                                                        inProgressCount > 0 || isSequentialUploading -> "Uploading photos in background ($uploadedCount / 5 confirmed)..."
+                                                        failedSlotsOnStep4.isNotEmpty() -> "${failedSlotsOnStep4.size} photo upload(s) failed ($uploadedCount / 5 uploaded)"
+                                                        else -> "Photos ready: $uploadedCount of 5 (All 5 required)"
+                                                    },
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = TextWhite
+                                                )
+                                                if (failedSlotsOnStep4.isNotEmpty()) {
+                                                    Text(
+                                                        text = failedSlotsOnStep4.first().errorMessage,
+                                                        fontSize = 11.sp,
+                                                        color = ErrorRed
+                                                    )
+                                                }
+                                            }
+                                            if (failedSlotsOnStep4.isNotEmpty()) {
+                                                TextButton(
+                                                    onClick = {
+                                                        onboardingViewModel.setErrorMessage(null)
+                                                        uploadManager.retryAllFailed(context, currentUserId)
+                                                    },
+                                                    modifier = Modifier.testTag("step4_retry_photos_button")
+                                                ) {
+                                                    Text("Retry", color = BondlyPink, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                                }
+                                            }
+                                        }
+                                        if (inProgressCount > 0 || isSequentialUploading) {
+                                            LinearProgressIndicator(
+                                                progress = { (uploadedCount / 5f).coerceIn(0.08f, 1f) },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(4.dp)
+                                                    .clip(RoundedCornerShape(2.dp)),
+                                                color = BondlyPink,
+                                                trackColor = CharcoalCardElevated
+                                            )
+                                        }
                                     }
                                 }
 
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { hasAcceptedRules = !hasAcceptedRules }
+                                        .clickable { onboardingViewModel.setHasAcceptedRules(!hasAcceptedRules) }
                                         .padding(vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Checkbox(
                                         checked = hasAcceptedRules,
-                                        onCheckedChange = { hasAcceptedRules = it },
+                                        onCheckedChange = { onboardingViewModel.setHasAcceptedRules(it) },
                                         colors = CheckboxDefaults.colors(
                                             checkedColor = BondlyPink,
                                             uncheckedColor = CharcoalBorder,
@@ -1069,6 +1134,24 @@ fun OnboardingProfileScreen(
                                         fontWeight = FontWeight.SemiBold
                                     )
                                 }
+
+                                if (isSaving && !savingStatusMessage.isNullOrBlank()) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            color = BondlyPink,
+                                            strokeWidth = 2.dp
+                                        )
+                                        Text(
+                                            text = savingStatusMessage,
+                                            fontSize = 12.sp,
+                                            color = TextLightGrey
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1078,7 +1161,7 @@ fun OnboardingProfileScreen(
                 Column {
                     if (errorMessage != null) {
                         Text(
-                            text = errorMessage ?: "",
+                            text = errorMessage,
                             fontSize = 12.sp,
                             color = ErrorRed,
                             modifier = Modifier.padding(bottom = 8.dp)
@@ -1092,22 +1175,26 @@ fun OnboardingProfileScreen(
                         if (currentStep > 1) {
                             SecondaryButton(
                                 text = "Back",
+                                enabled = !isSaving,
                                 onClick = {
-                                    errorMessage = null
-                                    currentStep--
+                                    onboardingViewModel.setCurrentStep(currentStep - 1)
                                 },
                                 modifier = Modifier.weight(1f)
                             )
                         }
 
                         PrimaryButton(
-                            text = if (currentStep == 4) "Finish & Start Bonding" else "Next",
+                            text = when (currentStep) {
+                                3 -> "Continue"
+                                4 -> "Finish & Start Bonding"
+                                else -> "Next"
+                            },
                             isLoading = isSaving,
                             onClick = {
                                 when (currentStep) {
                                     1 -> {
                                         if (fullName.isBlank()) {
-                                            errorMessage = "Please enter your full name."
+                                            onboardingViewModel.setErrorMessage("Please enter your full name.")
                                             return@PrimaryButton
                                         }
 
@@ -1115,113 +1202,138 @@ fun OnboardingProfileScreen(
                                         val y = birthYear.toIntOrNull() ?: 2000
                                         val calculatedAge = currentYear - y
                                         if (calculatedAge < 18) {
-                                            errorMessage = "You must be at least 18 years old to join Bondly."
+                                            onboardingViewModel.setErrorMessage("You must be at least 18 years old to join Bondly.")
                                             return@PrimaryButton
                                         }
 
                                         if (gender.isBlank()) {
-                                            errorMessage = "Please manually select your gender to proceed."
+                                            onboardingViewModel.setErrorMessage("Please manually select your gender to proceed.")
                                             return@PrimaryButton
                                         }
 
                                         if (city.isBlank()) {
-                                            errorMessage = "Please enter your city."
+                                            onboardingViewModel.setErrorMessage("Please enter your city.")
                                             return@PrimaryButton
                                         }
 
                                         if (selectedState.isBlank()) {
-                                            errorMessage = "Please select your state."
+                                            onboardingViewModel.setErrorMessage("Please select your state.")
                                             return@PrimaryButton
                                         }
 
                                         if (bio.trim().length < 5) {
-                                            errorMessage = "Please write a short bio about yourself (at least 5 characters)."
+                                            onboardingViewModel.setErrorMessage("Please write a short bio about yourself (at least 5 characters).")
                                             return@PrimaryButton
                                         }
 
                                         if (selectedHobbies.size < 3) {
-                                            errorMessage = "Please select at least 3 hobbies or interests (currently ${selectedHobbies.size})."
+                                            onboardingViewModel.setErrorMessage("Please select at least 3 hobbies or interests (currently ${selectedHobbies.size}).")
                                             return@PrimaryButton
                                         }
 
-                                        errorMessage = null
-                                        currentStep = 2
+                                        onboardingViewModel.setCurrentStep(2)
                                     }
 
                                     2 -> {
                                         if (!mobileNumber.trim().matches(Regex("^[6-9][0-9]{9}$"))) {
-                                            errorMessage = "Please enter a valid 10-digit mobile number."
+                                            onboardingViewModel.setErrorMessage("Please enter a valid 10-digit mobile number.")
                                             return@PrimaryButton
                                         }
                                         if (!isMobileConfirmed) {
-                                            errorMessage = "Please complete the in-app confirmation code verification above."
+                                            onboardingViewModel.setErrorMessage("Please complete the in-app confirmation code verification above.")
                                             return@PrimaryButton
                                         }
-                                        errorMessage = null
-                                        currentStep = 3
+                                        onboardingViewModel.setCurrentStep(3)
                                     }
 
                                     3 -> {
-                                        if (isSequentialUploading) {
-                                            errorMessage = "Photos are currently uploading. Please wait for them to finish."
+                                        // Non-blocking Continue: navigate immediately to Step 4 as soon as 5 photos
+                                        // are selected/uploading/uploaded while background uploads continue!
+                                        val failedCount = uploadManager.countFailed()
+                                        if (failedCount > 0) {
+                                            onboardingViewModel.setErrorMessage("$failedCount photo(s) failed to upload. Please tap Retry or replace them before continuing.")
                                             return@PrimaryButton
                                         }
-                                        val count = uploadManager.countSuccessful()
-                                        if (count < 5) {
-                                            errorMessage = "All 5 photo slots must be successfully uploaded before proceeding (currently $count / 5)."
+                                        val readyOrInFlight = uploadManager.countReadyOrInFlight()
+                                        if (readyOrInFlight < 5) {
+                                            onboardingViewModel.setErrorMessage("Please select all 5 profile photos to continue ($readyOrInFlight / 5 selected).")
                                             return@PrimaryButton
                                         }
-                                        errorMessage = null
-                                        currentStep = 4
+                                        onboardingViewModel.setCurrentStep(4)
                                     }
 
                                     4 -> {
                                         if (selectedState.isBlank()) {
-                                            errorMessage = "Please select your state."
+                                            onboardingViewModel.setErrorMessage("Please select your state.")
                                             return@PrimaryButton
                                         }
 
                                         if (!mobileNumber.trim().matches(Regex("^[6-9][0-9]{9}$"))) {
-                                            errorMessage = "Please enter a valid 10-digit mobile number."
+                                            onboardingViewModel.setErrorMessage("Please enter a valid 10-digit mobile number.")
                                             return@PrimaryButton
                                         }
 
                                         if (!hasAcceptedRules) {
-                                            errorMessage = "You must accept the Community Rules to continue."
-                                            return@PrimaryButton
-                                        }
-
-                                        if (!uploadManager.allUploaded()) {
-                                            val currentUploaded = uploadManager.countSuccessful()
-                                            errorMessage = "All 5 photo slots must be successfully uploaded (currently $currentUploaded / 5 completed)."
-                                            return@PrimaryButton
-                                        }
-
-                                        val finalPhotoUrls = uploadManager.getSuccessfulUrls()
-                                        if (finalPhotoUrls.size < 5) {
-                                            errorMessage = "Could not find all 5 uploaded photo URLs. Please check Step 3."
+                                            onboardingViewModel.setErrorMessage("You must accept the Community Rules to continue.")
                                             return@PrimaryButton
                                         }
 
                                         if (!com.example.util.NetworkConnectivityManager.isConnected()) {
-                                            errorMessage = "No internet connection. Please connect to the internet and try again."
+                                            onboardingViewModel.setErrorMessage("No internet connection. Please connect to the internet and try again.")
                                             return@PrimaryButton
                                         }
 
-                                        isSaving = true
+                                        if (uploadManager.countFailed() > 0) {
+                                            onboardingViewModel.setErrorMessage("Some photos failed to upload. Tap Retry above before completing your profile.")
+                                            return@PrimaryButton
+                                        }
+
+                                        if (uploadManager.countReadyOrInFlight() < 5) {
+                                            onboardingViewModel.setErrorMessage("All 5 profile photos are required. Please select all 5 photos in Step 3.")
+                                            return@PrimaryButton
+                                        }
+
+                                        onboardingViewModel.setSaving(true, "Finalizing photo uploads...")
                                         coroutineScope.launch {
                                             try {
-                                                val preservedMemberId = initialProfile?.effectiveMemberId?.takeIf { it.isNotBlank() }
-                                                    ?: repository.allocateUniqueMemberId(currentUserId)
+                                                // If background uploads are still running, wait cleanly right here
+                                                if (uploadManager.hasPendingUploads()) {
+                                                    uploadManager.awaitPendingUploads()
+                                                }
+
+                                                if (!uploadManager.allUploaded()) {
+                                                    val failed = uploadManager.countFailed()
+                                                    val uploaded = uploadManager.countSuccessful()
+                                                    onboardingViewModel.setSaving(false)
+                                                    onboardingViewModel.setErrorMessage(
+                                                        if (failed > 0) {
+                                                            "$failed photo upload(s) failed ($uploaded / 5 uploaded). Tap Retry above to finish."
+                                                        } else {
+                                                            "All 5 photos must finish uploading before completing your profile ($uploaded / 5 uploaded)."
+                                                        }
+                                                    )
+                                                    return@launch
+                                                }
+
+                                                val finalPhotoUrls = uploadManager.getSuccessfulUrls()
+                                                if (finalPhotoUrls.size < 5) {
+                                                    onboardingViewModel.setSaving(false)
+                                                    onboardingViewModel.setErrorMessage("Could not verify all 5 uploaded photo URLs. Please check Step 3.")
+                                                    return@launch
+                                                }
+
+                                                onboardingViewModel.setSaving(true, "Generating your permanent Member ID & saving profile...")
                                                 val currentYear = Calendar.getInstance().get(Calendar.YEAR)
                                                 val ageInt = (currentYear - (birthYear.toIntOrNull() ?: 2000)).coerceAtLeast(18)
                                                 val formattedDob = "${birthDay.padStart(2, '0')}/${birthMonth.padStart(2, '0')}/$birthYear"
 
-                                                val baseProfile = initialProfile ?: UserProfile()
+                                                val baseProfile = uiState.baseProfile ?: initialProfile ?: UserProfile()
+                                                val existingId = uiState.preservedMemberId.ifBlank { baseProfile.effectiveMemberId }
+
                                                 val profileToSave = baseProfile.copy(
                                                     userId = currentUserId,
-                                                    memberId = preservedMemberId,
-                                                    publicUserId = preservedMemberId,
+                                                    memberId = existingId,
+                                                    publicUserId = existingId,
                                                     displayName = fullName.trim(),
                                                     dob = baseProfile.dob.ifBlank { formattedDob },
                                                     age = ageInt,
@@ -1240,17 +1352,20 @@ fun OnboardingProfileScreen(
                                                     profileCompleted = true,
                                                     userLevel = maxOf(baseProfile.userLevel, 1)
                                                 )
-                                                val saveResult = repository.saveProfile(profileToSave)
-                                                isSaving = false
-                                                if (saveResult.isSuccess) {
-                                                    onProfileCreated(profileToSave)
-                                                } else {
-                                                    val err = saveResult.exceptionOrNull()
-                                                    errorMessage = com.example.util.BondlyErrorClassifier.getUserFriendlyMessage(err)
+                                                val saveResult = repository.completeOnboardingProfile(profileToSave)
+                                                onboardingViewModel.setSaving(false)
+                                                saveResult.onSuccess { confirmedProfile ->
+                                                    onProfileCreated(confirmedProfile)
+                                                }.onFailure { err ->
+                                                    onboardingViewModel.setErrorMessage(
+                                                        com.example.util.BondlyErrorClassifier.getUserFriendlyMessage(err)
+                                                    )
                                                 }
                                             } catch (e: Exception) {
-                                                isSaving = false
-                                                errorMessage = com.example.util.BondlyErrorClassifier.getUserFriendlyMessage(e)
+                                                onboardingViewModel.setSaving(false)
+                                                onboardingViewModel.setErrorMessage(
+                                                    com.example.util.BondlyErrorClassifier.getUserFriendlyMessage(e)
+                                                )
                                             }
                                         }
                                     }

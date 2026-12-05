@@ -18,6 +18,7 @@ const { onDocumentCreated, onDocumentWritten } = require("firebase-functions/v2/
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { logger } = require("firebase-functions");
 const admin = require("firebase-admin");
+const crypto = require("crypto");
 
 if (!admin.apps.length) {
   admin.initializeApp();
@@ -459,6 +460,16 @@ async function syncPublicProjection(uid, rawUserData) {
 // 1. MEMBER ID SYSTEM (Permanent, Uppercase BD + Digits, Transactional)
 // =============================================================================
 
+function generateMemberIdCandidate(attempt = 0) {
+  const digits =
+    attempt < 10
+      ? crypto.randomInt(100000, 1000000)
+      : attempt < 18
+        ? crypto.randomInt(1000000, 10000000)
+        : crypto.randomInt(10000000, 100000000);
+  return `BD${digits}`;
+}
+
 exports.allocateMemberId = onCall(async (request) => {
   const uid = assertAuthenticated(request);
   const userRef = db.collection("users").doc(uid);
@@ -466,10 +477,11 @@ exports.allocateMemberId = onCall(async (request) => {
   // Fast path: preserve existing valid Member ID forever without regeneration
   const existingSnap = await userRef.get();
   if (existingSnap.exists) {
-    const existingId = resolveEffectiveMemberId(existingSnap.data() || {});
+    const existingData = existingSnap.data() || {};
+    const existingId = resolveEffectiveMemberId(existingData);
     if (existingId.length > 0) {
       const normalized = /^bd[0-9]{4,10}$/i.test(existingId) ? existingId.toUpperCase() : existingId;
-      // Ensure reservation & index exist non-destructively
+      // Ensure reservation & user fields stay synced non-destructively
       if (MEMBER_ID_REGEX.test(normalized)) {
         const resRef = db.collection("member_ids").doc(normalized);
         const resSnap = await resRef.get();
@@ -480,18 +492,25 @@ exports.allocateMemberId = onCall(async (request) => {
             createdAt: admin.firestore.FieldValue.serverTimestamp(),
           });
         }
+        if (existingData.memberId !== normalized || existingData.publicUserId !== normalized) {
+          await userRef.set(
+            {
+              userId: uid,
+              memberId: normalized,
+              publicUserId: normalized,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
       }
       return { memberId: normalized, alreadyExisted: true };
     }
   }
 
-  // Transactional allocation: try random 6-digit candidates, expand to 7 digits if dense
+  // Transactional allocation: cryptographically secure random 6-digit candidates, expanding to 7-8 digits on dense collisions
   for (let attempt = 0; attempt < 25; attempt++) {
-    const digits =
-      attempt < 15
-        ? Math.floor(100000 + Math.random() * 900000)
-        : Math.floor(1000000 + Math.random() * 9000000);
-    const candidate = `BD${digits}`;
+    const candidate = generateMemberIdCandidate(attempt);
 
     const allocated = await db.runTransaction(async (tx) => {
       const uSnap = await tx.get(userRef);
@@ -2133,6 +2152,7 @@ exports._helpers = {
   normalizeGenderCategory,
   getTargetGenderValues,
   resolveEffectiveMemberId,
+  generateMemberIdCandidate,
   sanitizePublicProfile,
   normalizeMemberIdCandidates,
   selectDiscoverBatch,
