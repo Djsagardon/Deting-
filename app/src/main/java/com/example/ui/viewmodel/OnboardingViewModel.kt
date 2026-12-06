@@ -2,17 +2,20 @@ package com.example.ui.viewmodel
 
 import android.content.Context
 import android.net.Uri
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.model.UserProfile
 import com.example.data.model.UserProfileParser
 import com.example.data.repository.BondlyRepository
 import com.example.data.repository.ImageUploadRepository
+import com.example.data.upload.PhotoSlotState
 import com.example.data.upload.ProfilePhotoUploadManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 data class OnboardingUiState(
     val userId: String = "",
@@ -39,22 +42,128 @@ data class OnboardingUiState(
 )
 
 /**
- * Activity-scoped ViewModel that preserves all Onboarding wizard inputs, active step,
- * target photo picker slot index, and background photo upload queue across:
- * - Photo Picker round-trips
+ * Activity-scoped ViewModel backed by SavedStateHandle that preserves all Onboarding wizard inputs,
+ * active step, target photo picker slot index, and background photo upload queue across:
+ * - Photo Picker round-trips (including OS process recreation under memory pressure)
  * - Configuration changes / recompositions
  * - Live Firestore authState transitions (NotCreated -> Incomplete)
  *
  * Uses persistToProfileImmediately = false on ProfilePhotoUploadManager so selecting photos
  * on Step 3 NEVER writes premature partial user documents before Step 4 completes.
  */
-class OnboardingViewModel : ViewModel() {
+class OnboardingViewModel(
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle()
+) : ViewModel() {
+
+    companion object {
+        private const val KEY_USER_ID = "onboarding_user_id"
+        private const val KEY_STEP = "onboarding_current_step"
+        private const val KEY_FULL_NAME = "onboarding_full_name"
+        private const val KEY_BIRTH_DAY = "onboarding_birth_day"
+        private const val KEY_BIRTH_MONTH = "onboarding_birth_month"
+        private const val KEY_BIRTH_YEAR = "onboarding_birth_year"
+        private const val KEY_GENDER = "onboarding_gender"
+        private const val KEY_STATE = "onboarding_state"
+        private const val KEY_CITY = "onboarding_city"
+        private const val KEY_BIO = "onboarding_bio"
+        private const val KEY_HOBBIES = "onboarding_hobbies"
+        private const val KEY_DATING_PREF = "onboarding_dating_pref"
+        private const val KEY_MOBILE = "onboarding_mobile"
+        private const val KEY_MOBILE_CONFIRMED = "onboarding_mobile_confirmed"
+        private const val KEY_RULES_ACCEPTED = "onboarding_rules_accepted"
+        private const val KEY_TARGET_SLOT = "onboarding_target_single_slot"
+        private const val KEY_PRESERVED_MEMBER_ID = "onboarding_preserved_member_id"
+        private const val KEY_PHOTO_SLOTS = "onboarding_photo_slots"
+    }
 
     private val _uiState = MutableStateFlow(OnboardingUiState())
     val uiState: StateFlow<OnboardingUiState> = _uiState.asStateFlow()
 
     private var boundUserId: String? = null
     private var _uploadManager: ProfilePhotoUploadManager? = null
+    private var slotObserverJob: kotlinx.coroutines.Job? = null
+
+    private fun saveUiStateToHandle(state: OnboardingUiState) {
+        if (state.userId.isBlank()) return
+        savedStateHandle[KEY_USER_ID] = state.userId
+        savedStateHandle[KEY_STEP] = state.currentStep
+        savedStateHandle[KEY_FULL_NAME] = state.fullName
+        savedStateHandle[KEY_BIRTH_DAY] = state.birthDay
+        savedStateHandle[KEY_BIRTH_MONTH] = state.birthMonth
+        savedStateHandle[KEY_BIRTH_YEAR] = state.birthYear
+        savedStateHandle[KEY_GENDER] = state.gender
+        savedStateHandle[KEY_STATE] = state.selectedState
+        savedStateHandle[KEY_CITY] = state.city
+        savedStateHandle[KEY_BIO] = state.bio
+        savedStateHandle[KEY_HOBBIES] = ArrayList(state.selectedHobbies)
+        savedStateHandle[KEY_DATING_PREF] = state.datingPreference
+        savedStateHandle[KEY_MOBILE] = state.mobileNumber
+        savedStateHandle[KEY_MOBILE_CONFIRMED] = state.isMobileConfirmed
+        savedStateHandle[KEY_RULES_ACCEPTED] = state.hasAcceptedRules
+        savedStateHandle[KEY_TARGET_SLOT] = state.targetSingleSlotIndex
+        savedStateHandle[KEY_PRESERVED_MEMBER_ID] = state.preservedMemberId
+    }
+
+    private fun clearSavedHandle() {
+        listOf(
+            KEY_USER_ID, KEY_STEP, KEY_FULL_NAME, KEY_BIRTH_DAY, KEY_BIRTH_MONTH, KEY_BIRTH_YEAR,
+            KEY_GENDER, KEY_STATE, KEY_CITY, KEY_BIO, KEY_HOBBIES, KEY_DATING_PREF,
+            KEY_MOBILE, KEY_MOBILE_CONFIRMED, KEY_RULES_ACCEPTED, KEY_TARGET_SLOT,
+            KEY_PRESERVED_MEMBER_ID, KEY_PHOTO_SLOTS
+        ).forEach { savedStateHandle.remove<Any>(it) }
+    }
+
+    private fun observeSlotsForSavedState(manager: ProfilePhotoUploadManager) {
+        slotObserverJob?.cancel()
+        slotObserverJob = viewModelScope.launch {
+            manager.slots.collect { slots ->
+                val serialized = ArrayList<String>(ProfilePhotoUploadManager.MAX_SLOTS)
+                for (i in 0 until ProfilePhotoUploadManager.MAX_SLOTS) {
+                    val entry = when (val s = slots.getOrElse(i) { PhotoSlotState.Empty }) {
+                        is PhotoSlotState.Success -> "R|${s.remoteUrl}"
+                        is PhotoSlotState.Uploading -> "L|${s.uri}"
+                        is PhotoSlotState.Selected -> "L|${s.uri}"
+                        is PhotoSlotState.Failed -> if (!s.cachedRemoteUrl.isNullOrBlank()) {
+                            "R|${s.cachedRemoteUrl}"
+                        } else {
+                            "L|${s.uri}"
+                        }
+                        is PhotoSlotState.Empty -> ""
+                    }
+                    serialized.add(entry)
+                }
+                savedStateHandle[KEY_PHOTO_SLOTS] = serialized
+            }
+        }
+    }
+
+    private fun restoreSlotsFromSavedState(
+        manager: ProfilePhotoUploadManager,
+        appContext: Context,
+        userId: String
+    ) {
+        val saved = savedStateHandle.get<ArrayList<String>>(KEY_PHOTO_SLOTS) ?: return
+        val remoteUrls = MutableList(ProfilePhotoUploadManager.MAX_SLOTS) { "" }
+        val localRestores = mutableListOf<Pair<Int, Uri>>()
+        for (i in 0 until minOf(saved.size, ProfilePhotoUploadManager.MAX_SLOTS)) {
+            val raw = saved[i]
+            when {
+                raw.startsWith("R|") -> remoteUrls[i] = raw.removePrefix("R|")
+                raw.startsWith("L|") -> {
+                    val uriStr = raw.removePrefix("L|")
+                    if (uriStr.isNotBlank()) {
+                        localRestores.add(i to Uri.parse(uriStr))
+                    }
+                }
+            }
+        }
+        if (remoteUrls.any { it.isNotBlank() }) {
+            manager.initializeFromExisting(remoteUrls)
+        }
+        localRestores.forEach { (idx, uri) ->
+            manager.onSinglePhotoSelected(appContext, idx, uri, userId)
+        }
+    }
 
     fun getOrCreateUploadManager(
         userId: String,
@@ -73,12 +182,15 @@ class OnboardingViewModel : ViewModel() {
             externalScope = viewModelScope
         )
         _uploadManager = manager
+        observeSlotsForSavedState(manager)
         return manager
     }
 
     /**
      * Binds onboarding state for a specific authenticated UID.
-     * - On first bind for a UID: initializes form fields and initial step from server profile.
+     * - If SavedStateHandle already holds state for this exact UID (e.g. after OS process death
+     *   during Photo Picker), restores step, form fields, target slot index, and staged photos!
+     * - On first bind for a new UID: initializes form fields and initial step from server profile.
      * - On subsequent updates for the SAME UID: NEVER resets currentStep or overwrites user edits
      *   or interrupts background photo uploads; only merges missing server-assigned Member ID or empty remote photo slots.
      */
@@ -100,11 +212,50 @@ class OnboardingViewModel : ViewModel() {
                 persistToProfileImmediately = false,
                 externalScope = viewModelScope
             )
+            _uploadManager?.reset()
+            _uploadManager = manager
+
+            val savedUid = savedStateHandle.get<String>(KEY_USER_ID)
+            if (savedUid == userId) {
+                // Process-death recovery for the exact same authenticated user!
+                if (!initialProfile?.profilePhotoUrls.isNullOrEmpty()) {
+                    manager.initializeFromExisting(initialProfile!!.profilePhotoUrls)
+                }
+                restoreSlotsFromSavedState(manager, appContext, userId)
+                observeSlotsForSavedState(manager)
+
+                val restoredState = OnboardingUiState(
+                    userId = userId,
+                    currentStep = (savedStateHandle.get<Int>(KEY_STEP) ?: 1).coerceIn(1, 4),
+                    fullName = savedStateHandle.get<String>(KEY_FULL_NAME) ?: initialProfile?.displayName.orEmpty(),
+                    birthDay = savedStateHandle.get<String>(KEY_BIRTH_DAY) ?: "01",
+                    birthMonth = savedStateHandle.get<String>(KEY_BIRTH_MONTH) ?: "01",
+                    birthYear = savedStateHandle.get<String>(KEY_BIRTH_YEAR) ?: "2000",
+                    gender = savedStateHandle.get<String>(KEY_GENDER) ?: initialProfile?.gender.orEmpty(),
+                    selectedState = savedStateHandle.get<String>(KEY_STATE) ?: initialProfile?.state.orEmpty(),
+                    city = savedStateHandle.get<String>(KEY_CITY) ?: initialProfile?.city.orEmpty(),
+                    bio = savedStateHandle.get<String>(KEY_BIO) ?: initialProfile?.bio.orEmpty(),
+                    selectedHobbies = savedStateHandle.get<ArrayList<String>>(KEY_HOBBIES)?.toSet()
+                        ?: initialProfile?.interests?.toSet().orEmpty(),
+                    datingPreference = savedStateHandle.get<String>(KEY_DATING_PREF)
+                        ?: initialProfile?.datingPreference?.takeIf { it.isNotBlank() } ?: "Everyone",
+                    mobileNumber = savedStateHandle.get<String>(KEY_MOBILE) ?: initialProfile?.maskedMobileNumber.orEmpty(),
+                    isMobileConfirmed = savedStateHandle.get<Boolean>(KEY_MOBILE_CONFIRMED) ?: false,
+                    hasAcceptedRules = savedStateHandle.get<Boolean>(KEY_RULES_ACCEPTED) ?: false,
+                    targetSingleSlotIndex = savedStateHandle.get<Int>(KEY_TARGET_SLOT) ?: -1,
+                    preservedMemberId = (savedStateHandle.get<String>(KEY_PRESERVED_MEMBER_ID) ?: "")
+                        .ifBlank { initialProfile?.effectiveMemberId.orEmpty() },
+                    baseProfile = initialProfile
+                )
+                _uiState.value = restoredState
+                saveUiStateToHandle(restoredState)
+                return manager
+            }
+
             if (!initialProfile?.profilePhotoUrls.isNullOrEmpty()) {
                 manager.initializeFromExisting(initialProfile!!.profilePhotoUrls)
             }
-            _uploadManager?.reset()
-            _uploadManager = manager
+            observeSlotsForSavedState(manager)
 
             val (initialDay, initialMonth, initialYear) = UserProfileParser.extractDobParts(initialProfile)
             val existingValidMobile = initialProfile?.maskedMobileNumber?.trim()
@@ -113,7 +264,7 @@ class OnboardingViewModel : ViewModel() {
                 initialProfile?.isMobileVerified == true ||
                 (existingValidMobile && initialProfile?.profileCompleted == true)
 
-            _uiState.value = OnboardingUiState(
+            val freshState = OnboardingUiState(
                 userId = userId,
                 currentStep = UserProfileParser.determineInitialOnboardingStep(initialProfile),
                 fullName = initialProfile?.displayName ?: "",
@@ -133,6 +284,8 @@ class OnboardingViewModel : ViewModel() {
                 preservedMemberId = initialProfile?.effectiveMemberId.orEmpty(),
                 baseProfile = initialProfile
             )
+            _uiState.value = freshState
+            saveUiStateToHandle(freshState)
             return manager
         }
 
@@ -147,7 +300,7 @@ class OnboardingViewModel : ViewModel() {
                 cur.copy(
                     preservedMemberId = cur.preservedMemberId.ifBlank { initialProfile.effectiveMemberId },
                     baseProfile = cur.baseProfile ?: initialProfile
-                )
+                ).also { saveUiStateToHandle(it) }
             }
         }
         return manager
@@ -164,11 +317,39 @@ class OnboardingViewModel : ViewModel() {
         if (boundUserId != userId) {
             boundUserId = userId
             _uploadManager = uploadManager
+            val savedUid = savedStateHandle.get<String>(KEY_USER_ID)
+            if (savedUid == userId) {
+                val restored = OnboardingUiState(
+                    userId = userId,
+                    currentStep = (savedStateHandle.get<Int>(KEY_STEP) ?: 1).coerceIn(1, 4),
+                    fullName = savedStateHandle.get<String>(KEY_FULL_NAME) ?: initialProfile?.displayName.orEmpty(),
+                    birthDay = savedStateHandle.get<String>(KEY_BIRTH_DAY) ?: "01",
+                    birthMonth = savedStateHandle.get<String>(KEY_BIRTH_MONTH) ?: "01",
+                    birthYear = savedStateHandle.get<String>(KEY_BIRTH_YEAR) ?: "2000",
+                    gender = savedStateHandle.get<String>(KEY_GENDER) ?: initialProfile?.gender.orEmpty(),
+                    selectedState = savedStateHandle.get<String>(KEY_STATE) ?: initialProfile?.state.orEmpty(),
+                    city = savedStateHandle.get<String>(KEY_CITY) ?: initialProfile?.city.orEmpty(),
+                    bio = savedStateHandle.get<String>(KEY_BIO) ?: initialProfile?.bio.orEmpty(),
+                    selectedHobbies = savedStateHandle.get<ArrayList<String>>(KEY_HOBBIES)?.toSet()
+                        ?: initialProfile?.interests?.toSet().orEmpty(),
+                    datingPreference = savedStateHandle.get<String>(KEY_DATING_PREF) ?: "Everyone",
+                    mobileNumber = savedStateHandle.get<String>(KEY_MOBILE) ?: initialProfile?.maskedMobileNumber.orEmpty(),
+                    isMobileConfirmed = savedStateHandle.get<Boolean>(KEY_MOBILE_CONFIRMED) ?: false,
+                    hasAcceptedRules = savedStateHandle.get<Boolean>(KEY_RULES_ACCEPTED) ?: false,
+                    targetSingleSlotIndex = savedStateHandle.get<Int>(KEY_TARGET_SLOT) ?: -1,
+                    preservedMemberId = (savedStateHandle.get<String>(KEY_PRESERVED_MEMBER_ID) ?: "")
+                        .ifBlank { initialProfile?.effectiveMemberId.orEmpty() },
+                    baseProfile = initialProfile
+                )
+                _uiState.value = restored
+                return
+            }
+
             if (!initialProfile?.profilePhotoUrls.isNullOrEmpty()) {
                 uploadManager.initializeFromExisting(initialProfile!!.profilePhotoUrls)
             }
             val (initialDay, initialMonth, initialYear) = UserProfileParser.extractDobParts(initialProfile)
-            _uiState.value = OnboardingUiState(
+            val fresh = OnboardingUiState(
                 userId = userId,
                 currentStep = UserProfileParser.determineInitialOnboardingStep(initialProfile),
                 fullName = initialProfile?.displayName ?: "",
@@ -188,6 +369,8 @@ class OnboardingViewModel : ViewModel() {
                 preservedMemberId = initialProfile?.effectiveMemberId.orEmpty(),
                 baseProfile = initialProfile
             )
+            _uiState.value = fresh
+            saveUiStateToHandle(fresh)
         } else if (initialProfile != null) {
             if (initialProfile.profilePhotoUrls.isNotEmpty()) {
                 uploadManager.initializeFromExisting(initialProfile.profilePhotoUrls)
@@ -196,49 +379,55 @@ class OnboardingViewModel : ViewModel() {
                 cur.copy(
                     preservedMemberId = cur.preservedMemberId.ifBlank { initialProfile.effectiveMemberId },
                     baseProfile = cur.baseProfile ?: initialProfile
-                )
+                ).also { saveUiStateToHandle(it) }
             }
         }
     }
 
+    private inline fun mutateAndPersist(crossinline transform: (OnboardingUiState) -> OnboardingUiState) {
+        _uiState.update { cur ->
+            transform(cur).also { saveUiStateToHandle(it) }
+        }
+    }
+
     fun setCurrentStep(step: Int) {
-        _uiState.update { it.copy(currentStep = step.coerceIn(1, 4), errorMessage = null) }
+        mutateAndPersist { it.copy(currentStep = step.coerceIn(1, 4), errorMessage = null) }
     }
 
     fun updateFullName(value: String) {
-        _uiState.update { it.copy(fullName = value, errorMessage = null) }
+        mutateAndPersist { it.copy(fullName = value, errorMessage = null) }
     }
 
     fun updateBirthDay(value: String) {
-        if (value.length <= 2) _uiState.update { it.copy(birthDay = value, errorMessage = null) }
+        if (value.length <= 2) mutateAndPersist { it.copy(birthDay = value, errorMessage = null) }
     }
 
     fun updateBirthMonth(value: String) {
-        if (value.length <= 2) _uiState.update { it.copy(birthMonth = value, errorMessage = null) }
+        if (value.length <= 2) mutateAndPersist { it.copy(birthMonth = value, errorMessage = null) }
     }
 
     fun updateBirthYear(value: String) {
-        if (value.length <= 4) _uiState.update { it.copy(birthYear = value, errorMessage = null) }
+        if (value.length <= 4) mutateAndPersist { it.copy(birthYear = value, errorMessage = null) }
     }
 
     fun updateGender(value: String) {
-        _uiState.update { it.copy(gender = value, errorMessage = null) }
+        mutateAndPersist { it.copy(gender = value, errorMessage = null) }
     }
 
     fun updateSelectedState(value: String) {
-        _uiState.update { it.copy(selectedState = value, errorMessage = null) }
+        mutateAndPersist { it.copy(selectedState = value, errorMessage = null) }
     }
 
     fun updateCity(value: String) {
-        _uiState.update { it.copy(city = value, errorMessage = null) }
+        mutateAndPersist { it.copy(city = value, errorMessage = null) }
     }
 
     fun updateBio(value: String) {
-        _uiState.update { it.copy(bio = value, errorMessage = null) }
+        mutateAndPersist { it.copy(bio = value, errorMessage = null) }
     }
 
     fun toggleHobby(hobby: String) {
-        _uiState.update { cur ->
+        mutateAndPersist { cur ->
             val next = if (cur.selectedHobbies.contains(hobby)) {
                 cur.selectedHobbies - hobby
             } else {
@@ -250,7 +439,7 @@ class OnboardingViewModel : ViewModel() {
 
     fun updateMobileNumber(value: String) {
         if (value.length <= 10 && value.all { it.isDigit() }) {
-            _uiState.update { cur ->
+            mutateAndPersist { cur ->
                 cur.copy(
                     mobileNumber = value,
                     isMobileConfirmed = if (value != cur.mobileNumber) false else cur.isMobileConfirmed,
@@ -261,20 +450,20 @@ class OnboardingViewModel : ViewModel() {
     }
 
     fun setMobileConfirmed(confirmed: Boolean) {
-        _uiState.update { it.copy(isMobileConfirmed = confirmed, errorMessage = null) }
+        mutateAndPersist { it.copy(isMobileConfirmed = confirmed, errorMessage = null) }
     }
 
     fun setHasAcceptedRules(accepted: Boolean) {
-        _uiState.update { it.copy(hasAcceptedRules = accepted, errorMessage = null) }
+        mutateAndPersist { it.copy(hasAcceptedRules = accepted, errorMessage = null) }
     }
 
     fun setTargetSingleSlotIndex(index: Int) {
-        _uiState.update { it.copy(targetSingleSlotIndex = index) }
+        mutateAndPersist { it.copy(targetSingleSlotIndex = index) }
     }
 
     fun consumeTargetSingleSlotIndex(): Int {
         val idx = _uiState.value.targetSingleSlotIndex
-        _uiState.update { it.copy(targetSingleSlotIndex = -1) }
+        mutateAndPersist { it.copy(targetSingleSlotIndex = -1) }
         return idx
     }
 
@@ -307,13 +496,17 @@ class OnboardingViewModel : ViewModel() {
 
     fun resetForSignOut() {
         boundUserId = null
+        slotObserverJob?.cancel()
+        slotObserverJob = null
         _uploadManager?.reset()
         _uploadManager = null
+        clearSavedHandle()
         _uiState.value = OnboardingUiState()
     }
 
     override fun onCleared() {
         super.onCleared()
+        slotObserverJob?.cancel()
         _uploadManager?.reset()
     }
 }

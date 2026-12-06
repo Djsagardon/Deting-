@@ -508,7 +508,7 @@ service cloud.firestore {
             (!('verificationStatus' in incoming()) || incoming().verificationStatus == 'unverified') &&
             validMemberIdAssignmentOnCreate(userId, incoming()) &&
             isValidUserProfile(incoming(), userId)
-          ) || (isAdmin() && isValidUserProfile(incoming(), userId))
+          ) || (!isOwner(userId) && isAdmin() && isValidUserProfile(incoming(), userId))
         );
 
       // Owner can update own profile, online presence (isOnline/lastActiveAt), photos, and fcmTokens.
@@ -524,7 +524,7 @@ service cloud.firestore {
           memberIdImmutableOnceSet(incoming(), existing()) &&
           validMemberIdAssignmentOnUpdate(userId, incoming(), existing()) &&
           isValidUserProfile(incoming(), userId)
-        ) || (isAdmin() && isValidUserProfile(incoming(), userId))
+        ) || (!isOwner(userId) && isAdmin() && isValidUserProfile(incoming(), userId))
       );
 
       // Only the profile owner or a verified admin can delete the user document.
@@ -691,15 +691,17 @@ service cloud.firestore {
     match /member_ids/{memberId} {
       function canClaimMemberId() {
         let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
-        let afterUser = getAfter(userPath).data;
         let hasExistingUser = exists(userPath);
         let existingUser = hasExistingUser ? get(userPath).data : {};
+        let accountOk = !hasExistingUser || !('accountStatus' in existingUser) || existingUser.accountStatus == 'active';
         let existingMemberId = ('memberId' in existingUser && existingUser.memberId is string) ? existingUser.memberId : '';
         let existingPublicId = ('publicUserId' in existingUser && existingUser.publicUserId is string) ? existingUser.publicUserId : '';
         let userHasNoConflictingId =
           (existingMemberId == '' || existingMemberId == memberId) &&
           (existingPublicId == '' || existingPublicId == memberId);
-        return userHasNoConflictingId &&
+        let afterUser = getAfter(userPath).data;
+        return accountOk &&
+          userHasNoConflictingId &&
           afterUser.memberId == memberId &&
           afterUser.publicUserId == memberId;
       }
@@ -708,16 +710,14 @@ service cloud.firestore {
       allow list: if isAdmin();
 
       // A user can reserve ONE unique Member ID only if:
-      // 1) The ID matches ^BD[0-9]{6,8}$ and does not already exist.
-      // 2) The user does NOT already hold a different Member ID on /users/{uid}.
+      // 1) The ID matches ^BD[0-9]{6,8}$ and does not already exist (create-only).
+      // 2) The user's account is active and does NOT already hold a different Member ID on /users/{uid}.
       // 3) The exact same atomic transaction/batch binds /users/{uid}.memberId == memberId
       //    and /users/{uid}.publicUserId == memberId (prevents ID hoarding & mismatches).
       allow create: if isAuthenticated() &&
-        isActiveAccount() &&
         memberId.matches('^BD[0-9]{6,8}$') &&
         incoming().memberId == memberId &&
         incoming().userId == request.auth.uid &&
-        !exists(/databases/$(database)/documents/member_ids/$(memberId)) &&
         canClaimMemberId();
 
       // Member IDs are permanent and immutable once allocated.
@@ -730,14 +730,26 @@ service cloud.firestore {
     // =========================================================================
 
     match /public_user_index/{publicId} {
+      function ownsPublicIndexId(publicId) {
+        let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+        let afterUser = getAfter(userPath).data;
+        return (
+          ('memberId' in afterUser && afterUser.memberId == publicId) ||
+          ('publicUserId' in afterUser && afterUser.publicUserId == publicId)
+        );
+      }
+
       allow read: if isAuthenticated();
 
       allow create: if isValidId(publicId) &&
         isAuthenticated() &&
         isValidPublicUserIndex(incoming()) &&
         (
-          (request.auth.uid == incoming().userId && isActiveAccount()) ||
-          isAdmin()
+          (
+            request.auth.uid == incoming().userId &&
+            isActiveAccount() &&
+            ownsPublicIndexId(publicId)
+          ) || isAdmin()
         );
 
       allow update: if isAuthenticated() &&

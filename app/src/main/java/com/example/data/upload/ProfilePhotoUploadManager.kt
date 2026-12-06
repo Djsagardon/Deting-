@@ -575,12 +575,19 @@ class ProfilePhotoUploadManager(
 
     /**
      * Counts slots that have an active photo chosen (Selected, Uploading, or Success).
-     * Used so Step 3 Continue can advance immediately without blocking on in-flight uploads.
      */
     fun countReadyOrInFlight(): Int {
         return _slots.value.count {
             it is PhotoSlotState.Selected || it is PhotoSlotState.Uploading || it is PhotoSlotState.Success
         }
+    }
+
+    /**
+     * Counts all non-empty slots (including Failed slots that still hold a local URI for retry),
+     * enabling immediate Step 3 -> Step 4 navigation while background uploads or retries proceed.
+     */
+    fun countSelectedOrActive(): Int {
+        return _slots.value.count { it !is PhotoSlotState.Empty }
     }
 
     fun countInProgress(): Int {

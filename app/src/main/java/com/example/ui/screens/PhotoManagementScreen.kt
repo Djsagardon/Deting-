@@ -30,19 +30,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
-import com.example.data.repository.ImageUploadConfig
-import com.example.data.repository.ImageUploadRepository
-import com.example.data.repository.ServerHealthResult
 import com.example.data.upload.PhotoSlotState
 import com.example.data.upload.ProfilePhotoUploadManager
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.BondlySessionUiViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
-import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -54,8 +49,6 @@ fun PhotoManagementScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
-    val coroutineScope = rememberCoroutineScope()
-    val imageRepo = remember { ImageUploadRepository(context.applicationContext ?: context) }
 
     // Lifecycle-safe upload manager preserved across Photo Picker round-trips & config changes
     val uploadManager = remember(currentUserId, sessionUiViewModel) {
@@ -76,9 +69,6 @@ fun PhotoManagementScreen(
     val photoSlots by uploadManager.slots.collectAsState()
     val isSequentialUploading by uploadManager.isSequentialUploading.collectAsState()
     val activeSlotIndex by uploadManager.activeSlotIndex.collectAsState()
-
-    var showImgbbSettingsDialog by remember { mutableStateOf(false) }
-    var currentApiKey by remember { mutableStateOf(ImageUploadConfig.getApiKey(context)) }
 
     // Multi-photo picker launcher: Selects up to 5 photos in ONE operation without leaving this screen
     val multiPhotoPickerLauncher = rememberLauncherForActivityResult(
@@ -101,8 +91,6 @@ fun PhotoManagementScreen(
     val failedSlots = photoSlots.mapIndexedNotNull { idx, state ->
         if (state is PhotoSlotState.Failed) idx to state else null
     }
-
-    val isApiKeyMissing = !ImageUploadConfig.isApiKeyConfigured(context)
 
     Scaffold(
         topBar = {
@@ -131,30 +119,6 @@ fun PhotoManagementScreen(
                         )
                     }
                 },
-                actions = {
-                    // Photo Server Diagnostics & Settings button
-                    IconButton(
-                        onClick = {
-                            currentApiKey = ImageUploadConfig.getApiKey(context)
-                            showImgbbSettingsDialog = true
-                        },
-                        modifier = Modifier.testTag("server_settings_button")
-                    ) {
-                        BadgedBox(
-                            badge = {
-                                if (isApiKeyMissing || failedSlots.isNotEmpty()) {
-                                    Badge(containerColor = ErrorRed)
-                                }
-                            }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CloudQueue,
-                                contentDescription = "Photo Upload Settings",
-                                tint = if (isApiKeyMissing) WarningOrange else TextWhite
-                            )
-                        }
-                    }
-                },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalDark)
             )
         },
@@ -166,47 +130,7 @@ fun PhotoManagementScreen(
                 .padding(innerPadding)
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
-            // ImgBB API key missing alert banner
-            if (isApiKeyMissing) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = WarningOrange.copy(alpha = 0.15f),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, WarningOrange.copy(alpha = 0.5f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp)
-                        .clickable { showImgbbSettingsDialog = true }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Warning,
-                            contentDescription = null,
-                            tint = WarningOrange,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Photo Server Configuration",
-                                color = TextWhite,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp
-                            )
-                            Text(
-                                text = "Photo uploading requires server setup. Tap to configure.",
-                                color = TextLightGrey,
-                                fontSize = 11.sp
-                            )
-                        }
-                        TextButton(onClick = { showImgbbSettingsDialog = true }) {
-                            Text("Configure", color = WarningOrange, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            } else if (failedSlots.isNotEmpty()) {
+            if (failedSlots.isNotEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = ErrorRed.copy(alpha = 0.15f),
@@ -266,8 +190,7 @@ fun PhotoManagementScreen(
                     .fillMaxWidth()
                     .testTag("select_all_photos_button"),
                 shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = BondlyPink),
-                enabled = !isSequentialUploading
+                colors = ButtonDefaults.buttonColors(containerColor = BondlyPink)
             ) {
                 Icon(
                     imageVector = Icons.Default.PhotoLibrary,
@@ -277,7 +200,7 @@ fun PhotoManagementScreen(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (isSequentialUploading) "Uploading Photos Sequentially..." else "Select Up to 5 Photos Together",
+                    text = if (isSequentialUploading) "Add / Replace Photos (Uploading...)" else "Select Up to 5 Photos Together",
                     fontWeight = FontWeight.Bold,
                     color = TextWhite,
                     fontSize = 14.sp
@@ -341,26 +264,6 @@ fun PhotoManagementScreen(
                 }
             }
         }
-    }
-
-    // ImgBB Upload Diagnostics & Settings Dialog
-    if (showImgbbSettingsDialog) {
-        ImgbbSettingsDialog(
-            currentKey = currentApiKey,
-            imageRepo = imageRepo,
-            onDismiss = { showImgbbSettingsDialog = false },
-            onSaveKey = { newKey ->
-                ImageUploadConfig.setApiKey(context, newKey)
-                currentApiKey = ImageUploadConfig.getApiKey(context)
-                Toast.makeText(context, "Upload key saved successfully!", Toast.LENGTH_SHORT).show()
-                showImgbbSettingsDialog = false
-            },
-            onResetToDefault = {
-                ImageUploadConfig.resetApiKey(context)
-                currentApiKey = ImageUploadConfig.getApiKey(context)
-                Toast.makeText(context, "Reset to default upload configuration.", Toast.LENGTH_SHORT).show()
-            }
-        )
     }
 }
 
@@ -589,212 +492,6 @@ private fun PhotoSlotCard(
                     color = TextMuted,
                     fontSize = 10.sp
                 )
-            }
-        }
-    }
-}
-
-/**
- * ImgBB Direct API Key Configuration & Connection Diagnostics Dialog
- * Allows developers and users to inspect connectivity, test key status, and update the ImgBB API Key.
- */
-@Composable
-private fun ImgbbSettingsDialog(
-    currentKey: String,
-    imageRepo: ImageUploadRepository,
-    onDismiss: () -> Unit,
-    onSaveKey: (String) -> Unit,
-    onResetToDefault: () -> Unit
-) {
-    val context = LocalContext.current
-    val coroutineScope = rememberCoroutineScope()
-
-    var inputKey by remember { mutableStateOf(currentKey) }
-    var isTestingHealth by remember { mutableStateOf(false) }
-    var healthResult by remember { mutableStateOf<ServerHealthResult?>(null) }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = CharcoalCardElevated,
-            border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier
-                    .padding(20.dp)
-                    .fillMaxWidth()
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.CloudSync,
-                            contentDescription = null,
-                            tint = BondlyPink,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Photo Upload Settings",
-                            color = TextWhite,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 17.sp
-                        )
-                    }
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = TextMuted)
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Text(
-                    text = "Bondly securely uploads and optimizes profile photos for your account.",
-                    color = TextLightGrey,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp
-                )
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Text(
-                    text = "Upload Server Key:",
-                    color = TextWhite,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 12.sp
-                )
-
-                Spacer(modifier = Modifier.height(6.dp))
-
-                OutlinedTextField(
-                    value = inputKey,
-                    onValueChange = { inputKey = it },
-                    placeholder = { Text("Enter your upload server key", color = TextMuted, fontSize = 12.sp) },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = CharcoalDark,
-                        unfocusedContainerColor = CharcoalDark,
-                        focusedBorderColor = BondlyPink,
-                        unfocusedBorderColor = CharcoalBorder,
-                        focusedTextColor = TextWhite,
-                        unfocusedTextColor = TextWhite
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("imgbb_key_input")
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // Test Connection button
-                Button(
-                    onClick = {
-                        isTestingHealth = true
-                        healthResult = null
-                        ImageUploadConfig.setApiKey(context, inputKey)
-                        coroutineScope.launch {
-                            val result = imageRepo.testHealth(context)
-                            healthResult = result
-                            isTestingHealth = false
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("test_connection_button"),
-                    colors = ButtonDefaults.buttonColors(containerColor = CharcoalCard),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder),
-                    shape = RoundedCornerShape(12.dp),
-                    enabled = !isTestingHealth && inputKey.isNotBlank()
-                ) {
-                    if (isTestingHealth) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            color = BondlyPink,
-                            strokeWidth = 2.dp
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Testing connection...", color = TextWhite, fontSize = 12.sp)
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.NetworkCheck,
-                            contentDescription = null,
-                            tint = BondlyPink,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Test Connection", color = TextWhite, fontSize = 12.sp)
-                    }
-                }
-
-                // Health test results display
-                if (healthResult != null) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    val res = healthResult!!
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (res.isHealthy) OnlineGreen.copy(alpha = 0.15f) else ErrorRed.copy(alpha = 0.15f),
-                        border = androidx.compose.foundation.BorderStroke(
-                            1.dp,
-                            if (res.isHealthy) OnlineGreen.copy(alpha = 0.5f) else ErrorRed.copy(alpha = 0.5f)
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(10.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = if (res.isHealthy) Icons.Default.CheckCircle else Icons.Default.Error,
-                                    contentDescription = null,
-                                    tint = if (res.isHealthy) OnlineGreen else ErrorRed,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (res.isHealthy) "Key Valid & Connected" else "Connection Failed",
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (res.isHealthy) OnlineGreen else ErrorRed,
-                                    fontSize = 12.sp
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = res.message,
-                                color = TextWhite,
-                                fontSize = 11.sp,
-                                lineHeight = 15.sp
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    TextButton(
-                        onClick = onResetToDefault,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Reset Default", color = TextMuted, fontSize = 12.sp)
-                    }
-
-                    Button(
-                        onClick = { onSaveKey(inputKey) },
-                        colors = ButtonDefaults.buttonColors(containerColor = BondlyPink),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .weight(1.3f)
-                            .testTag("save_imgbb_key_button")
-                    ) {
-                        Text("Save & Apply", fontWeight = FontWeight.Bold, color = TextWhite, fontSize = 13.sp)
-                    }
-                }
             }
         }
     }

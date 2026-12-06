@@ -2,13 +2,17 @@ package com.example
 
 import android.content.Context
 import android.net.Uri
+import androidx.lifecycle.SavedStateHandle
 import com.example.data.model.DailyUsageQuota
 import com.example.data.model.ProfileResolutionResult
 import com.example.data.model.UserProfile
 import com.example.data.model.UserProfileParser
 import com.example.data.repository.BondlyRepository
+import com.example.data.repository.ImageUploadRepository
 import com.example.data.upload.PhotoSlotState
 import com.example.data.upload.ProfilePhotoUploadManager
+import com.example.ui.Screen
+import com.example.ui.viewmodel.BondlySessionUiViewModel
 import com.example.ui.viewmodel.OnboardingViewModel
 import com.example.util.AsiaKolkataTime
 import com.example.util.AuthExpiredException
@@ -302,5 +306,103 @@ class RegistrationAndPhotoFlowUnitTest {
             profileCompleted = true
         )
         assertTrue(UserProfileParser.evaluateProfile(existingUser) is ProfileResolutionResult.Completed)
+    }
+
+    @Test
+    fun `selecting 5 photos one by one preserves earlier slots and never triggers duplicate uploads`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val uploadCalls = AtomicInteger(0)
+
+        val manager = ProfilePhotoUploadManager(
+            persistToProfileImmediately = false,
+            externalScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            connectivityChecker = { true },
+            customUploader = { _, _, _, slot ->
+                uploadCalls.incrementAndGet()
+                Result.success("https://cdn.example.com/single_$slot.jpg")
+            }
+        )
+
+        for (slot in 0 until 5) {
+            manager.onSinglePhotoSelected(testContext(), slot, Uri.parse("content://media/picker/one_$slot.jpg"), "uid_one")
+        }
+        // Re-selecting slot 2 with the exact same URI must be deduplicated
+        manager.onSinglePhotoSelected(testContext(), 2, Uri.parse("content://media/picker/one_2.jpg"), "uid_one")
+
+        advanceUntilIdle()
+        assertTrue(manager.awaitPendingUploads())
+        assertEquals(5, manager.countSuccessful())
+        assertEquals(5, uploadCalls.get())
+        assertEquals(5, manager.countSelectedOrActive())
+    }
+
+    @Test
+    fun `SavedStateHandle restores OnboardingViewModel step, form fields, and target slot across process recreation`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val sharedHandle = SavedStateHandle()
+        val manager1 = ProfilePhotoUploadManager(
+            persistToProfileImmediately = false,
+            externalScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            connectivityChecker = { true }
+        )
+
+        val vmBeforeKill = OnboardingViewModel(sharedHandle)
+        vmBeforeKill.bindUserForTest("uid_restore", null, manager1)
+        vmBeforeKill.updateFullName("Ananya Roy")
+        vmBeforeKill.updateGender("Woman")
+        vmBeforeKill.updateCity("Kolkata")
+        vmBeforeKill.updateSelectedState("West Bengal")
+        vmBeforeKill.setCurrentStep(3)
+        vmBeforeKill.setTargetSingleSlotIndex(2)
+
+        // Simulate OS killing the app process while the system Photo Picker is open,
+        // then recreating OnboardingViewModel with the same SavedStateHandle
+        val manager2 = ProfilePhotoUploadManager(
+            persistToProfileImmediately = false,
+            externalScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            connectivityChecker = { true }
+        )
+        val vmAfterRecreate = OnboardingViewModel(sharedHandle)
+        vmAfterRecreate.bindUserForTest("uid_restore", null, manager2)
+
+        val restored = vmAfterRecreate.uiState.value
+        assertEquals(3, restored.currentStep)
+        assertEquals("Ananya Roy", restored.fullName)
+        assertEquals("Woman", restored.gender)
+        assertEquals("Kolkata", restored.city)
+        assertEquals("West Bengal", restored.selectedState)
+        assertEquals(2, vmAfterRecreate.consumeTargetSingleSlotIndex())
+    }
+
+    @Test
+    fun `BondlySessionUiViewModel preserves PhotoManagementScreen and target slot across picker recreation`() {
+        val sharedHandle = SavedStateHandle()
+        val vm1 = BondlySessionUiViewModel(sharedHandle)
+        vm1.bindSession("uid_session")
+        vm1.navigateTo(Screen.PhotoManagement)
+        vm1.targetSinglePhotoSlotIndex = 4
+
+        val vm2 = BondlySessionUiViewModel(sharedHandle)
+        vm2.bindSession("uid_session")
+        assertEquals(Screen.PhotoManagement, vm2.currentScreen.value)
+        assertEquals(4, vm2.targetSinglePhotoSlotIndex)
+    }
+
+    @Test
+    fun `ImageUploadRepository parses valid ImgBB URLs and never exposes internal server key wording`() {
+        val okJson = """{"success":true,"status":200,"data":{"url":"https://i.ibb.co/abc/profile.jpg"}}"""
+        val parsed = ImageUploadRepository.parseImgbbResponse(okJson, 0)
+        assertTrue(parsed.isSuccess)
+        assertEquals("https://i.ibb.co/abc/profile.jpg", parsed.getOrNull())
+
+        val badJson = """{"success":false,"error":{"message":"Invalid image"}}"""
+        val failed = ImageUploadRepository.parseImgbbResponse(badJson, 0)
+        assertTrue(failed.isFailure)
+        val errText = failed.exceptionOrNull()?.message.orEmpty()
+        assertFalse(errText.contains("server key", ignoreCase = true))
+        assertFalse(errText.contains("Upload Server", ignoreCase = true))
     }
 }

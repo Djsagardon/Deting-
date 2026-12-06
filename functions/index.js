@@ -535,16 +535,19 @@ exports.allocateMemberId = onCall(async (request) => {
         userId: uid,
         createdAt: nowTs,
       });
-      tx.set(
-        userRef,
-        {
-          userId: uid,
-          memberId: candidate,
-          publicUserId: candidate,
-          updatedAt: nowTs,
-        },
-        { merge: true }
-      );
+      const userPayload = {
+        userId: uid,
+        memberId: candidate,
+        publicUserId: candidate,
+        updatedAt: nowTs,
+      };
+      if (!uSnap.exists) {
+        userPayload.role = "user";
+        userPayload.accountStatus = "active";
+        userPayload.profileCompleted = false;
+        userPayload.createdAt = nowTs;
+      }
+      tx.set(userRef, userPayload, { merge: true });
       tx.set(
         indexRef,
         {

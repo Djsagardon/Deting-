@@ -47,8 +47,6 @@ import kotlinx.coroutines.launch
 import java.util.Calendar
 import kotlin.random.Random
 
-import com.example.data.repository.ImageUploadConfig
-import com.example.ui.components.ImgbbApiKeyDialog
 import com.example.ui.viewmodel.OnboardingViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
 
@@ -63,9 +61,6 @@ fun OnboardingProfileScreen(
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-
-    var showImgbbKeyDialog by remember { mutableStateOf(false) }
-    var currentImgbbKey by remember { mutableStateOf(ImageUploadConfig.getApiKey(context)) }
 
     // Bind ViewModel state once per UID; subsequent initialProfile updates NEVER reset step, fields, or uploads
     val uploadManager = remember(currentUserId, onboardingViewModel) {
@@ -691,44 +686,7 @@ fun OnboardingProfileScreen(
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("5 Profile Photos (Mandatory)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextWhite)
-                                        Text("Select all 5 together or one by one. High-resolution direct upload.", fontSize = 12.sp, color = TextMuted)
-                                    }
-                                }
-
-                                val isKeyConfigured = ImageUploadConfig.isApiKeyConfigured(context)
-                                if (!isKeyConfigured) {
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = WarningOrange.copy(alpha = 0.15f),
-                                        border = androidx.compose.foundation.BorderStroke(1.dp, WarningOrange.copy(alpha = 0.6f)),
-                                        modifier = Modifier.fillMaxWidth().clickable { showImgbbKeyDialog = true }
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(14.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(Icons.Default.Key, contentDescription = null, tint = WarningOrange, modifier = Modifier.size(24.dp))
-                                            Spacer(modifier = Modifier.width(12.dp))
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text("Photo Upload Server Configuration", color = TextWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                                Text("Direct photo upload requires server configuration. Tap here to configure.", color = TextLightGrey, fontSize = 11.sp)
-                                            }
-                                            TextButton(onClick = { showImgbbKeyDialog = true }) {
-                                                Text("Configure", color = WarningOrange, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().clickable { showImgbbKeyDialog = true }.padding(vertical = 2.dp),
-                                        horizontalArrangement = Arrangement.End,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = OnlineGreen, modifier = Modifier.size(14.dp))
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Upload Server Key Configured (${currentImgbbKey.take(4)}****)", color = OnlineGreen, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Update", color = BondlyPink, fontSize = 11.sp)
+                                        Text("Select all 5 together or one by one. Uploads continue smoothly in the background.", fontSize = 12.sp, color = TextMuted)
                                     }
                                 }
 
@@ -751,24 +709,13 @@ fun OnboardingProfileScreen(
                                                 Text(msg, color = ErrorRed, fontSize = 11.sp, lineHeight = 15.sp)
                                             }
                                             Spacer(modifier = Modifier.height(8.dp))
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                Button(
-                                                    onClick = { uploadManager.retryAllFailed(context, currentUserId) },
-                                                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed),
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                                                ) {
-                                                    Text("Retry Failed Slots", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                                }
-                                                if (!isKeyConfigured) {
-                                                    OutlinedButton(
-                                                        onClick = { showImgbbKeyDialog = true },
-                                                        shape = RoundedCornerShape(8.dp),
-                                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                                                    ) {
-                                                        Text("Server Settings", fontSize = 11.sp, color = TextWhite)
-                                                    }
-                                                }
+                                            Button(
+                                                onClick = { uploadManager.retryAllFailed(context, currentUserId) },
+                                                colors = ButtonDefaults.buttonColors(containerColor = ErrorRed),
+                                                shape = RoundedCornerShape(8.dp),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                            ) {
+                                                Text("Retry Failed Slots", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                             }
                                         }
                                     }
@@ -1248,16 +1195,14 @@ fun OnboardingProfileScreen(
 
                                     3 -> {
                                         // Non-blocking Continue: navigate immediately to Step 4 as soon as 5 photos
-                                        // are selected/uploading/uploaded while background uploads continue!
-                                        val failedCount = uploadManager.countFailed()
-                                        if (failedCount > 0) {
-                                            onboardingViewModel.setErrorMessage("$failedCount photo(s) failed to upload. Please tap Retry or replace them before continuing.")
+                                        // are selected while uploads (and any needed retries) run in the background.
+                                        val selectedOrActive = uploadManager.countSelectedOrActive()
+                                        if (selectedOrActive < 5) {
+                                            onboardingViewModel.setErrorMessage("Please select all 5 profile photos to continue ($selectedOrActive / 5 selected).")
                                             return@PrimaryButton
                                         }
-                                        val readyOrInFlight = uploadManager.countReadyOrInFlight()
-                                        if (readyOrInFlight < 5) {
-                                            onboardingViewModel.setErrorMessage("Please select all 5 profile photos to continue ($readyOrInFlight / 5 selected).")
-                                            return@PrimaryButton
+                                        if (uploadManager.countFailed() > 0) {
+                                            uploadManager.retryAllFailed(context, currentUserId)
                                         }
                                         onboardingViewModel.setCurrentStep(4)
                                     }
@@ -1471,26 +1416,6 @@ fun OnboardingProfileScreen(
                     }
                 }
             }
-        }
-
-        if (showImgbbKeyDialog) {
-            ImgbbApiKeyDialog(
-                currentKey = currentImgbbKey,
-                onDismiss = { showImgbbKeyDialog = false },
-                onSaveKey = { newKey ->
-                    ImageUploadConfig.setApiKey(context, newKey)
-                    currentImgbbKey = newKey
-                    showImgbbKeyDialog = false
-                    Toast.makeText(context, "Upload key saved successfully", Toast.LENGTH_SHORT).show()
-                    uploadManager.retryAllFailed(context, currentUserId)
-                },
-                onResetToDefault = {
-                    ImageUploadConfig.resetApiKey(context)
-                    currentImgbbKey = ImageUploadConfig.getApiKey(context)
-                    showImgbbKeyDialog = false
-                    Toast.makeText(context, "Reset to default upload configuration", Toast.LENGTH_SHORT).show()
-                }
-            )
         }
     }
 }

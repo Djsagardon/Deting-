@@ -159,12 +159,11 @@ class ImageUploadRepository(private val context: Context? = null) {
                 isReachable = true,
                 statusCode = 0,
                 isHealthy = false,
-                message = "Photo upload server key is not configured. Please enter a server key."
+                message = "Photo upload service is not currently available."
             )
         }
 
         try {
-            // Test connectivity to ImgBB by probing endpoint with key
             val testRequest = Request.Builder()
                 .url("${ImageUploadConfig.IMGBB_UPLOAD_ENDPOINT}?key=$apiKey")
                 .head()
@@ -172,7 +171,7 @@ class ImageUploadRepository(private val context: Context? = null) {
 
             val response = try {
                 httpClient.newCall(testRequest).execute()
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 null
             }
 
@@ -181,20 +180,20 @@ class ImageUploadRepository(private val context: Context? = null) {
                     isReachable = true,
                     statusCode = response.code,
                     isHealthy = true,
-                    message = "Connected to photo upload server successfully. Key configured (${apiKey.take(4)}****)."
+                    message = "Photo upload service is reachable."
                 )
             } else {
                 ServerHealthResult(
                     isReachable = true,
                     statusCode = response?.code ?: 0,
-                    isHealthy = true,
-                    message = "Photo upload server is reachable. Key is set (${apiKey.take(4)}****)."
+                    isHealthy = false,
+                    message = "Photo upload service returned an unexpected status."
                 )
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             ServerHealthResult(
                 isReachable = false,
-                message = "Unable to connect to upload server: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                message = "Unable to connect to the photo upload service."
             )
         }
     }
@@ -220,12 +219,13 @@ class ImageUploadRepository(private val context: Context? = null) {
             )
         }
 
-        // 2. Validate ImgBB API key
+        // 2. Validate internal ImgBB configuration (never expose key details to user)
         val apiKey = ImageUploadConfig.getApiKey(appContext)
         if (apiKey.isBlank()) {
-            val msg = "Photo upload server key is missing. Please configure your server key to enable photo uploads."
-            Log.e(TAG, msg)
-            return@withContext Result.failure(Exception(msg))
+            Log.e(TAG, "Photo upload aborted: internal upload configuration missing.")
+            return@withContext Result.failure(
+                Exception("Photo upload service is temporarily unavailable. Please try again later.")
+            )
         }
 
         // 3. Compress image to optimized, orientation-corrected JPEG bytes under 1.5MB
@@ -255,34 +255,26 @@ class ImageUploadRepository(private val context: Context? = null) {
                 .post(multipartBody)
                 .build()
 
-            Log.d(TAG, "Uploading photo slot ${slotIndex + 1} (${compressedBytes.size} bytes) directly to ImgBB...")
+            Log.d(TAG, "Uploading photo slot ${slotIndex + 1} (${compressedBytes.size} bytes)...")
 
             // 5. Execute network call
             val response = httpClient.newCall(request).execute()
             val responseCode = response.code
             val responseBody = response.body?.string() ?: ""
 
-            Log.d(TAG, "ImgBB API responded with HTTP $responseCode")
+            Log.d(TAG, "Photo upload server responded with HTTP $responseCode")
 
             if (!response.isSuccessful) {
-                val errorMsg = try {
-                    val root = JSONObject(responseBody)
-                    val errObj = root.optJSONObject("error")
-                    errObj?.optString("message", "") ?: root.optString("error", "")
-                } catch (_: Exception) {
-                    ""
-                }
-
                 val diagnosticMsg = when (responseCode) {
-                    400 -> if (errorMsg.isNotBlank()) "Upload failed: $errorMsg" else "Upload failed (HTTP 400): Image format invalid or empty."
-                    401, 403 -> "Authentication Error: Invalid or expired upload key. Please check your upload server key."
-                    413 -> "File Too Large: The selected image exceeds maximum upload size."
-                    429 -> "Rate Limited: Too many uploads. Please wait a minute and retry."
-                    500, 502, 503, 504 -> "Server Error ($responseCode): Photo upload server is temporarily unavailable. Please retry."
-                    else -> if (errorMsg.isNotBlank()) "Upload failed: $errorMsg" else "Photo upload failed with HTTP $responseCode."
+                    400 -> "Could not process this photo. Please choose a different image and try again."
+                    401, 403 -> "Photo upload service is temporarily unavailable. Please try again later."
+                    413 -> "The selected image is too large. Please choose a smaller photo."
+                    429 -> "Too many uploads right now. Please wait a moment and tap Retry."
+                    500, 502, 503, 504 -> "Photo upload service is temporarily unavailable. Please tap Retry."
+                    else -> "Photo upload failed (HTTP $responseCode). Please tap Retry."
                 }
 
-                Log.e(TAG, "Upload failed [HTTP $responseCode]: $diagnosticMsg | Body: $responseBody")
+                Log.e(TAG, "Upload failed [HTTP $responseCode]: $diagnosticMsg")
                 return@withContext Result.failure(Exception(diagnosticMsg))
             }
 

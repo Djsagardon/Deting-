@@ -429,6 +429,9 @@ class BondlyRepository(
             } else {
                 allocateUniqueMemberId(uid)
             }
+            if (assignedMemberId.isBlank()) {
+                throw MemberIdAllocationException("Member ID allocation returned an empty value. Please try again.")
+            }
 
             val calculatedLevel = UserLevelManager.calculateLevel(profile)
             val preservedLevel = maxOf(existing?.userLevel ?: 1, maxOf(profile.userLevel, calculatedLevel))
@@ -471,9 +474,16 @@ class BondlyRepository(
                 createdAt = existing?.createdAt ?: profile.createdAt ?: Timestamp.now(),
                 updatedAt = Timestamp.now()
             )
-            firestore.collection("users").document(uid).set(updated, SetOptions.merge()).await()
 
-            // Persist private fields in isolated owner/admin subcollection
+            // 3. Persist authoritative user profile at /users/{uid}
+            try {
+                firestore.collection("users").document(uid).set(updated, SetOptions.merge()).await()
+            } catch (e: FirebaseFirestoreException) {
+                Log.e("BondlyRepo", "Profile save failed on /users/$uid (${e.code}): ${e.message}")
+                throw mapFirestoreWriteException("saving your user profile", e)
+            }
+
+            // 4. Persist private fields in isolated owner/admin subcollection (/users/{uid}/private/account)
             try {
                 firestore.collection("users").document(uid)
                     .collection("private").document("account")
@@ -493,12 +503,50 @@ class BondlyRepository(
                 Log.w("BondlyRepo", "Private account subcollection sync note: ${e.message}")
             }
 
-            syncPublicProjection(updated)
-            Result.success(updated)
+            // 5. Sync sanitized /public_profiles/{uid} & /public_user_index/{memberId}
+            syncPublicProjectionStrict(updated)
+
+            // 6. Authoritative post-write verification read from live server before confirming success
+            val verifiedSnap = try {
+                firestore.collection("users").document(uid).get(Source.SERVER).await()
+            } catch (e: FirebaseFirestoreException) {
+                throw mapFirestoreWriteException("verifying your saved profile on the server", e)
+            }
+            val verifiedProfile = if (verifiedSnap.exists()) UserProfileParser.fromSnapshot(verifiedSnap) else null
+            if (verifiedProfile == null ||
+                verifiedProfile.userId != uid ||
+                verifiedProfile.effectiveMemberId != assignedMemberId
+            ) {
+                throw ServerUnavailableException(
+                    "Your profile could not be verified on the server yet. Your account is safe—please tap Retry."
+                )
+            }
+            if (updated.profileCompleted && verifiedProfile.profilePhotoUrls.size < 5) {
+                throw ServerUnavailableException(
+                    "Your profile photos did not finish saving on the server. Please tap Retry."
+                )
+            }
+
+            Result.success(verifiedProfile)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    private fun mapFirestoreWriteException(operation: String, e: FirebaseFirestoreException): Exception {
+        return when (e.code) {
+            FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                DatabasePermissionException("Database security rules blocked $operation. Please ensure the latest Firestore rules are deployed.")
+            FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+                AuthExpiredException()
+            FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
+                ServerTimeoutException("Timed out while $operation. Please check your connection and try again.")
+            FirebaseFirestoreException.Code.UNAVAILABLE,
+            FirebaseFirestoreException.Code.ABORTED ->
+                ServerUnavailableException("Server temporarily unavailable while $operation. Please try again.")
+            else -> e
         }
     }
 
@@ -751,16 +799,19 @@ class BondlyRepository(
                         ),
                         SetOptions.merge()
                     )
-                    tx.set(
-                        userRef,
-                        mapOf(
-                            "userId" to uid,
-                            "memberId" to candidate,
-                            "publicUserId" to candidate,
-                            "updatedAt" to nowTs
-                        ),
-                        SetOptions.merge()
+                    val userPayload = mutableMapOf<String, Any>(
+                        "userId" to uid,
+                        "memberId" to candidate,
+                        "publicUserId" to candidate,
+                        "updatedAt" to nowTs
                     )
+                    if (!userDoc.exists()) {
+                        userPayload["role"] = "user"
+                        userPayload["accountStatus"] = "active"
+                        userPayload["profileCompleted"] = false
+                        userPayload["createdAt"] = nowTs
+                    }
+                    tx.set(userRef, userPayload, SetOptions.merge())
                     candidate
                 }.await()
 
@@ -1069,6 +1120,79 @@ class BondlyRepository(
     }
 
     /**
+     * Strict public projection synchronization used during registration/profile completion so
+     * /public_profiles/{uid} and /public_user_index/{memberId} failures are surfaced cleanly
+     * instead of silently leaving a newly registered user unsearchable.
+     */
+    private suspend fun syncPublicProjectionStrict(profile: UserProfile) {
+        if (profile.userId.isBlank()) return
+        val effectiveId = profile.effectiveMemberId.trim().uppercase(Locale.ROOT)
+        val publicPayload = buildPublicProfilePayload(profile, effectiveId)
+        try {
+            firestore.collection("public_profiles")
+                .document(profile.userId)
+                .set(publicPayload, SetOptions.merge()).await()
+        } catch (e: FirebaseFirestoreException) {
+            Log.e("BondlyRepo", "Public profile sync failed (${e.code}): ${e.message}")
+            throw mapFirestoreWriteException("publishing your public profile", e)
+        }
+
+        if (effectiveId.isNotBlank()) {
+            val indexDoc = PublicUserIndex(
+                memberId = effectiveId,
+                publicUserId = effectiveId,
+                userId = profile.userId,
+                displayName = profile.displayName,
+                city = profile.city,
+                state = profile.state,
+                bio = profile.bio,
+                interests = profile.interests,
+                gender = profile.gender,
+                age = profile.age,
+                photoUrl = profile.profilePhotoUrls.firstOrNull() ?: "",
+                isOnline = profile.isOnline,
+                lastActiveAt = profile.lastActiveAt
+            )
+            try {
+                firestore.collection("public_user_index")
+                    .document(effectiveId)
+                    .set(indexDoc, SetOptions.merge()).await()
+            } catch (e: FirebaseFirestoreException) {
+                Log.e("BondlyRepo", "Member ID search index sync failed (${e.code}): ${e.message}")
+                throw mapFirestoreWriteException("updating the Member ID search directory", e)
+            }
+        }
+    }
+
+    private fun buildPublicProfilePayload(profile: UserProfile, effectiveId: String): Map<String, Any> {
+        val publicPayload = mutableMapOf<String, Any>(
+            "userId" to profile.userId,
+            "memberId" to effectiveId,
+            "publicUserId" to effectiveId,
+            "displayName" to profile.displayName,
+            "age" to profile.age,
+            "bio" to profile.bio,
+            "gender" to profile.gender,
+            "interests" to profile.interests,
+            "city" to profile.city,
+            "state" to profile.state,
+            "profilePhotoUrls" to profile.profilePhotoUrls.filter { it.isNotBlank() },
+            "totalPhotoCount" to profile.profilePhotoUrls.count { it.isNotBlank() },
+            "profileCompleted" to profile.profileCompleted,
+            "verificationStatus" to profile.verificationStatus,
+            "accountStatus" to profile.accountStatus,
+            "allowCallsFrom" to profile.allowCallsFrom,
+            "showOnlineStatus" to profile.showOnlineStatus,
+            "isOnline" to profile.isOnline,
+            "userLevel" to profile.userLevel,
+            "updatedAt" to Timestamp.now()
+        )
+        profile.createdAt?.let { publicPayload["createdAt"] = it }
+        profile.lastActiveAt?.let { publicPayload["lastActiveAt"] = it }
+        return publicPayload
+    }
+
+    /**
      * Synchronizes strictly sanitized public profile fields (NEVER phone numbers, DOB, or FCM tokens)
      * into /public_profiles/{uid} and /public_user_index/{memberId}.
      */
@@ -1076,31 +1200,7 @@ class BondlyRepository(
         if (profile.userId.isBlank()) return
         val effectiveId = profile.effectiveMemberId.trim().uppercase(Locale.ROOT)
         try {
-            val publicPayload = mutableMapOf<String, Any>(
-                "userId" to profile.userId,
-                "memberId" to effectiveId,
-                "publicUserId" to effectiveId,
-                "displayName" to profile.displayName,
-                "age" to profile.age,
-                "bio" to profile.bio,
-                "gender" to profile.gender,
-                "interests" to profile.interests,
-                "city" to profile.city,
-                "state" to profile.state,
-                "profilePhotoUrls" to profile.profilePhotoUrls.filter { it.isNotBlank() },
-                "totalPhotoCount" to profile.profilePhotoUrls.count { it.isNotBlank() },
-                "profileCompleted" to profile.profileCompleted,
-                "verificationStatus" to profile.verificationStatus,
-                "accountStatus" to profile.accountStatus,
-                "allowCallsFrom" to profile.allowCallsFrom,
-                "showOnlineStatus" to profile.showOnlineStatus,
-                "isOnline" to profile.isOnline,
-                "userLevel" to profile.userLevel,
-                "updatedAt" to Timestamp.now()
-            )
-            profile.createdAt?.let { publicPayload["createdAt"] = it }
-            profile.lastActiveAt?.let { publicPayload["lastActiveAt"] = it }
-
+            val publicPayload = buildPublicProfilePayload(profile, effectiveId)
             firestore.collection("public_profiles")
                 .document(profile.userId)
                 .set(publicPayload, SetOptions.merge()).await()

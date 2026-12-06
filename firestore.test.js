@@ -992,3 +992,163 @@ test("25. match_rejected notification requires an existing rejected match_reques
     })
   );
 });
+
+test("26. Concurrent registrations racing for the same Member ID produce strictly 1 winner and block public_user_index squatting", async () => {
+  const userADb = testEnv.authenticatedContext("raceUserA").firestore();
+  const userBDb = testEnv.authenticatedContext("raceUserB").firestore();
+
+  // User A cannot squat /public_user_index/BD777888 without owning it on /users/raceUserA
+  await assertFails(
+    userADb.collection("public_user_index").doc("BD777888").set({
+      memberId: "BD777888",
+      publicUserId: "BD777888",
+      userId: "raceUserA",
+      displayName: "Squatter",
+    })
+  );
+
+  const attemptClaim = async (db, uid) => {
+    const batch = db.batch();
+    batch.set(db.collection("member_ids").doc("BD777888"), {
+      memberId: "BD777888",
+      userId: uid,
+    });
+    batch.set(db.collection("public_user_index").doc("BD777888"), {
+      memberId: "BD777888",
+      publicUserId: "BD777888",
+      userId: uid,
+    });
+    batch.set(
+      db.collection("users").doc(uid),
+      {
+        userId: uid,
+        memberId: "BD777888",
+        publicUserId: "BD777888",
+        role: "user",
+        accountStatus: "active",
+        profileCompleted: false,
+      },
+      { merge: true }
+    );
+    await batch.commit();
+  };
+
+  const results = await Promise.allSettled([
+    attemptClaim(userADb, "raceUserA"),
+    attemptClaim(userBDb, "raceUserB"),
+  ]);
+
+  const fulfilledCount = results.filter((r) => r.status === "fulfilled").length;
+  const rejectedCount = results.filter((r) => r.status === "rejected").length;
+  assert.strictEqual(fulfilledCount, 1, "Exactly one concurrent user must win the Member ID");
+  assert.strictEqual(rejectedCount, 1, "Second concurrent user must be rejected without duplicate ID");
+});
+
+test("27. Interrupted registration recovers cleanly without regenerating Member ID and is visible to Admin Dashboard", async () => {
+  const userDb = testEnv.authenticatedContext("recoverUser").firestore();
+  const adminDb = testEnv.authenticatedContext("adminUser", { role: "admin" }).firestore();
+
+  // Step A: Initial atomic Member ID allocation succeeds, then registration is interrupted before full profile save
+  const allocBatch = userDb.batch();
+  allocBatch.set(userDb.collection("member_ids").doc("BD884422"), {
+    memberId: "BD884422",
+    userId: "recoverUser",
+  });
+  allocBatch.set(userDb.collection("public_user_index").doc("BD884422"), {
+    memberId: "BD884422",
+    publicUserId: "BD884422",
+    userId: "recoverUser",
+  });
+  allocBatch.set(
+    userDb.collection("users").doc("recoverUser"),
+    {
+      userId: "recoverUser",
+      memberId: "BD884422",
+      publicUserId: "BD884422",
+      role: "user",
+      accountStatus: "active",
+      profileCompleted: false,
+      createdAt: new Date(),
+    },
+    { merge: true }
+  );
+  await assertSucceeds(allocBatch.commit());
+
+  // Step B: User retries full profile completion preserving the exact same Member ID (no regeneration)
+  await assertSucceeds(
+    userDb.collection("users").doc("recoverUser").set(
+      {
+        userId: "recoverUser",
+        memberId: "BD884422",
+        publicUserId: "BD884422",
+        displayName: "Meera Kapoor",
+        age: 25,
+        gender: "Woman",
+        city: "Mumbai",
+        state: "Maharashtra",
+        bio: "Music, books, and travel",
+        interests: ["Music", "Books", "Travel"],
+        profilePhotoUrls: [
+          "https://i.ibb.co/1/m1.jpg",
+          "https://i.ibb.co/2/m2.jpg",
+          "https://i.ibb.co/3/m3.jpg",
+          "https://i.ibb.co/4/m4.jpg",
+          "https://i.ibb.co/5/m5.jpg",
+        ],
+        totalPhotoCount: 5,
+        rulesAccepted: true,
+        profileCompleted: true,
+        role: "user",
+        accountStatus: "active",
+      },
+      { merge: true }
+    )
+  );
+
+  // Step C: Public profile & Member ID search index sync cleanly
+  await assertSucceeds(
+    userDb.collection("public_profiles").doc("recoverUser").set(
+      {
+        userId: "recoverUser",
+        memberId: "BD884422",
+        publicUserId: "BD884422",
+        displayName: "Meera Kapoor",
+        age: 25,
+        gender: "Woman",
+        profilePhotoUrls: [
+          "https://i.ibb.co/1/m1.jpg",
+          "https://i.ibb.co/2/m2.jpg",
+          "https://i.ibb.co/3/m3.jpg",
+          "https://i.ibb.co/4/m4.jpg",
+          "https://i.ibb.co/5/m5.jpg",
+        ],
+        totalPhotoCount: 5,
+        profileCompleted: true,
+      },
+      { merge: true }
+    )
+  );
+  await assertSucceeds(
+    userDb.collection("public_user_index").doc("BD884422").set(
+      {
+        userId: "recoverUser",
+        memberId: "BD884422",
+        publicUserId: "BD884422",
+        displayName: "Meera Kapoor",
+        photoUrl: "https://i.ibb.co/1/m1.jpg",
+      },
+      { merge: true }
+    )
+  );
+
+  // Step D: Verified Admin Dashboard query retrieves the newly registered user with valid Member ID
+  const adminListSnap = await assertSucceeds(
+    adminDb.collection("users").orderBy("createdAt", "desc").limit(20).get()
+  );
+  const foundDoc = adminListSnap.docs.find((d) => d.id === "recoverUser");
+  assert.ok(foundDoc, "Admin Dashboard must retrieve newly registered user");
+  assert.strictEqual(foundDoc.data().memberId, "BD884422");
+  assert.strictEqual(foundDoc.data().profileCompleted, true);
+  assert.strictEqual(foundDoc.data().profilePhotoUrls.length, 5);
+});
+
