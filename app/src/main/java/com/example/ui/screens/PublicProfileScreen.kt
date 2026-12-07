@@ -42,14 +42,24 @@ fun PublicProfileScreen(
     onNavigateToChat: ((String) -> Unit)? = null
 ) {
     val coroutineScope = rememberCoroutineScope()
-    val targetProfile by repository.observeProfile(targetUserId).collectAsState(initial = null)
+    val targetProfileFlow = remember(targetUserId) { repository.observeProfile(targetUserId) }
+    val targetProfile by targetProfileFlow.collectAsState(initial = null)
     var isCurrentAdmin by remember(currentUserId) { mutableStateOf(false) }
     LaunchedEffect(currentUserId) {
         isCurrentAdmin = repository.checkIsAdmin(currentUserId)
     }
-    val incomingRequest by repository.observeMatchRequest(senderUid = targetUserId, receiverUid = currentUserId).collectAsState(initial = null)
-    val outgoingRequest by repository.observeMatchRequest(senderUid = currentUserId, receiverUid = targetUserId).collectAsState(initial = null)
-    val existingMatch by repository.observeMatchBetween(currentUserId, targetUserId).collectAsState(initial = null)
+    val incomingRequestFlow = remember(targetUserId, currentUserId) {
+        repository.observeMatchRequest(senderUid = targetUserId, receiverUid = currentUserId)
+    }
+    val outgoingRequestFlow = remember(currentUserId, targetUserId) {
+        repository.observeMatchRequest(senderUid = currentUserId, receiverUid = targetUserId)
+    }
+    val existingMatchFlow = remember(currentUserId, targetUserId) {
+        repository.observeMatchBetween(currentUserId, targetUserId)
+    }
+    val incomingRequest by incomingRequestFlow.collectAsState(initial = null)
+    val outgoingRequest by outgoingRequestFlow.collectAsState(initial = null)
+    val existingMatch by existingMatchFlow.collectAsState(initial = null)
     var likeSent by remember { mutableStateOf(false) }
     var isProcessingAction by remember { mutableStateOf(false) }
 

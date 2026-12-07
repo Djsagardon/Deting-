@@ -436,34 +436,50 @@ test("15. Unmatched User C cannot read or write messages in another match", asyn
   );
 });
 
-test("16. Direct client message creation is blocked (server sendChatMessage enforced); matched users can mark seen, deleteForMe, and sender-only deleteForEveryone", async () => {
+test("16. Matched participants can send valid messages (no impersonation/blocked/spoofed status); recipient can mark seen, deleteForMe, and sender-only deleteForEveryone", async () => {
   const matchId = await seedMatch("userA", "userB");
   const userADb = testEnv.authenticatedContext("userA").firestore();
   const userBDb = testEnv.authenticatedContext("userB").firestore();
 
-  // Direct client creation is blocked so daily message quota cannot be bypassed
+  // Impersonation (userA sending as userB) MUST fail
   await assertFails(
-    userADb.collection("matches").doc(matchId).collection("messages").doc("msgDirect").set({
-      id: "msgDirect",
+    userADb.collection("matches").doc(matchId).collection("messages").doc("msgSpoof").set({
+      id: "msgSpoof",
       matchId,
-      senderId: "userA",
-      text: "Bypass attempt",
+      senderId: "userB",
+      text: "Impersonated",
       status: "sent",
+      deletedForEveryone: false,
       deletedFor: [],
     })
   );
 
-  // Seed message created by trusted server Cloud Function (Admin SDK)
-  await testEnv.withSecurityRulesDisabled(async (context) => {
-    await context.firestore().collection("matches").doc(matchId).collection("messages").doc("msg1").set({
+  // Spoofing initial seen status or pre-deleted message MUST fail
+  await assertFails(
+    userADb.collection("matches").doc(matchId).collection("messages").doc("msgBadStatus").set({
+      id: "msgBadStatus",
+      matchId,
+      senderId: "userA",
+      text: "Pre-seen",
+      status: "seen",
+      deletedForEveryone: false,
+      deletedFor: [],
+    })
+  );
+
+  // Valid message from matched participant userA succeeds
+  await assertSucceeds(
+    userADb.collection("matches").doc(matchId).collection("messages").doc("msg1").set({
       id: "msg1",
       matchId,
       senderId: "userA",
       text: "Hey Bob!",
       status: "sent",
+      deletedForEveryone: false,
       deletedFor: [],
-    });
-  });
+      localTimestamp: Date.now(),
+    })
+  );
 
   // Both participants can read
   await assertSucceeds(userADb.collection("matches").doc(matchId).collection("messages").doc("msg1").get());
@@ -1151,4 +1167,264 @@ test("27. Interrupted registration recovers cleanly without regenerating Member 
   assert.strictEqual(foundDoc.data().profileCompleted, true);
   assert.strictEqual(foundDoc.data().profilePhotoUrls.length, 5);
 });
+
+// =============================================================================
+// 11. Full End-to-End Discover, Match Request -> Notification -> Accept/Reject -> Chat
+// =============================================================================
+
+test("29. Full match request -> notification delivery -> accept when acceptor UID > sender UID -> mutual match & bidirectional chat", async () => {
+  // Note: "userA" < "userB" lexicographically!
+  // userA sends request to userB; userB accepts (acceptor UID > sender UID — previously failed 50% of pairs!).
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+  const userCDb = testEnv.authenticatedContext("userC").firestore();
+
+  // 1) userA creates pending match_request to userB
+  await assertSucceeds(
+    userADb.collection("match_requests").doc("userA_userB").set({
+      id: "userA_userB",
+      senderId: "userA",
+      receiverId: "userB",
+      senderName: "Alice",
+      status: "pending",
+    })
+  );
+
+  // 2) userA creates persistent match_request notification for userB with actionStatus = 'pending'
+  await assertSucceeds(
+    userADb.collection("users").doc("userB").collection("notifications").doc("reqNotif1").set({
+      id: "reqNotif1",
+      userId: "userB",
+      title: "New Match Request",
+      message: "Alice sent you a match request.",
+      type: "match_request",
+      targetId: "userA",
+      senderName: "Alice",
+      read: false,
+      delivered: false,
+      deliveryStatus: "saved",
+      actionStatus: "pending",
+    })
+  );
+
+  // 3) Recipient userB reads the persistent notification; unmatched userC CANNOT read it
+  const notifSnap = await assertSucceeds(
+    userBDb.collection("users").doc("userB").collection("notifications").doc("reqNotif1").get()
+  );
+  assert.strictEqual(notifSnap.data().message, "Alice sent you a match request.");
+  assert.strictEqual(notifSnap.data().actionStatus, "pending");
+  await assertFails(
+    userCDb.collection("users").doc("userB").collection("notifications").doc("reqNotif1").get()
+  );
+
+  // 4) Unauthorized userC CANNOT accept userA -> userB request
+  await assertFails(
+    userCDb.collection("match_requests").doc("userA_userB").update({ status: "accepted" })
+  );
+
+  // 5) Recipient userB (UID > sender UID) creates ONE unique sorted match matches/userA_userB and accepts request
+  await assertSucceeds(
+    userBDb.collection("matches").doc("userA_userB").set({
+      id: "userA_userB",
+      user1Id: "userA",
+      user2Id: "userB",
+      user1Name: "Alice",
+      user2Name: "Bob",
+      users: ["userA", "userB"],
+      lastMessage: "",
+      lastMessageSenderId: "",
+      unreadCounts: { userA: 0, userB: 0 },
+    })
+  );
+  await assertSucceeds(
+    userBDb.collection("match_requests").doc("userA_userB").update({ status: "accepted" })
+  );
+  await assertSucceeds(
+    userBDb.collection("users").doc("userB").collection("notifications").doc("reqNotif1").update({
+      read: true,
+      delivered: true,
+      deliveryStatus: "read",
+      actionStatus: "accepted",
+    })
+  );
+
+  // 6) Both users receive match_accepted notification
+  await assertSucceeds(
+    userBDb.collection("users").doc("userA").collection("notifications").doc("accNotifA").set({
+      id: "accNotifA",
+      userId: "userA",
+      title: "Match Accepted!",
+      message: "Bob accepted your match request! Start a conversation now.",
+      type: "match_accepted",
+      targetId: "userA_userB",
+      senderName: "Bob",
+      read: false,
+      delivered: false,
+      deliveryStatus: "saved",
+    })
+  );
+
+  // 7) Both matched users can read match & send/read messages; unmatched userC is strictly DENIED
+  await assertSucceeds(userADb.collection("matches").doc("userA_userB").get());
+  await assertSucceeds(userBDb.collection("matches").doc("userA_userB").get());
+  await assertFails(userCDb.collection("matches").doc("userA_userB").get());
+
+  await assertSucceeds(
+    userADb.collection("matches").doc("userA_userB").collection("messages").doc("m1").set({
+      id: "m1",
+      matchId: "userA_userB",
+      senderId: "userA",
+      text: "Hi Bob!",
+      status: "sent",
+      deletedForEveryone: false,
+      deletedFor: [],
+      localTimestamp: Date.now(),
+    })
+  );
+  await assertSucceeds(
+    userBDb.collection("matches").doc("userA_userB").collection("messages").doc("m2").set({
+      id: "m2",
+      matchId: "userA_userB",
+      senderId: "userB",
+      text: "Hi Alice!",
+      status: "sent",
+      deletedForEveryone: false,
+      deletedFor: [],
+      localTimestamp: Date.now() + 1,
+    })
+  );
+  await assertSucceeds(userADb.collection("matches").doc("userA_userB").collection("messages").doc("m2").get());
+  await assertSucceeds(userBDb.collection("matches").doc("userA_userB").collection("messages").doc("m1").get());
+  await assertFails(userCDb.collection("matches").doc("userA_userB").collection("messages").doc("m1").get());
+  await assertFails(
+    userCDb.collection("matches").doc("userA_userB").collection("messages").doc("mIntrude").set({
+      id: "mIntrude",
+      matchId: "userA_userB",
+      senderId: "userC",
+      text: "Unmatched intruder",
+      status: "sent",
+      deletedForEveryone: false,
+      deletedFor: [],
+    })
+  );
+});
+
+test("30. Rejecting a match request updates status to rejected, saves 48h rejection, notifies sender, and never creates a match", async () => {
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+
+  await assertSucceeds(
+    userADb.collection("match_requests").doc("userA_userB").set({
+      id: "userA_userB",
+      senderId: "userA",
+      receiverId: "userB",
+      senderName: "Alice",
+      status: "pending",
+    })
+  );
+
+  // userB rejects request + creates 48h rejection + notifies userA
+  await assertSucceeds(
+    userBDb.collection("match_requests").doc("userA_userB").update({ status: "rejected" })
+  );
+  await assertSucceeds(
+    userBDb.collection("rejections").doc("userB_userA").set({
+      id: "userB_userA",
+      rejectorUid: "userB",
+      rejectedUid: "userA",
+    })
+  );
+  await assertSucceeds(
+    userBDb.collection("users").doc("userA").collection("notifications").doc("declined1").set({
+      id: "declined1",
+      userId: "userA",
+      title: "Match Request Declined",
+      message: "Your match request was declined by the user.",
+      type: "match_rejected",
+      targetId: "userA_userB",
+      read: false,
+      delivered: false,
+      deliveryStatus: "saved",
+    })
+  );
+
+  // Neither user can now fabricate a match from a rejected request
+  await assertFails(
+    userADb.collection("matches").doc("userA_userB").set({
+      id: "userA_userB",
+      user1Id: "userA",
+      user2Id: "userB",
+      users: ["userA", "userB"],
+    })
+  );
+});
+
+test("31. Daily message quota rule allows monotonic +1 up to 20 and blocks resets, decrements, deletes, and over-quota writes", async () => {
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const usageRef = userADb.collection("users").doc("userA").collection("daily_usage").doc("2026-12-07");
+
+  // First message creates quota at 1
+  await assertSucceeds(
+    usageRef.set({
+      dateKey: "2026-12-07",
+      messagesSent: 1,
+      connectedCallsCount: 0,
+      discoverImpressionsCount: 0,
+    })
+  );
+
+  // Second message increments monotonically to 2
+  await assertSucceeds(usageRef.update({ dateKey: "2026-12-07", messagesSent: 2 }));
+
+  // Cannot reset to 0, decrement to 1, skip to 5, tamper with call/discover quota, or delete
+  await assertFails(usageRef.update({ messagesSent: 0 }));
+  await assertFails(usageRef.update({ messagesSent: 1 }));
+  await assertFails(usageRef.update({ messagesSent: 5 }));
+  await assertFails(usageRef.update({ messagesSent: 3, connectedCallsCount: 1 }));
+  await assertFails(usageRef.update({ messagesSent: 3, discoverImpressionsCount: 5 }));
+  await assertFails(usageRef.delete());
+
+  // Seed at limit 20 -> incrementing to 21 MUST fail
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context.firestore().collection("users").doc("userA").collection("daily_usage").doc("2026-12-08").set({
+      dateKey: "2026-12-08",
+      messagesSent: 20,
+      connectedCallsCount: 0,
+      discoverImpressionsCount: 0,
+    });
+  });
+  await assertFails(
+    userADb.collection("users").doc("userA").collection("daily_usage").doc("2026-12-08").update({
+      dateKey: "2026-12-08",
+      messagesSent: 21,
+    })
+  );
+});
+
+test("32. Blocked matched pair is immediately denied from sending new chat messages", async () => {
+  const matchId = await seedMatch("userA", "userB");
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+
+  await assertSucceeds(
+    userBDb.collection("blocks").doc("userB_userA").set({
+      id: "userB_userA",
+      blockerUid: "userB",
+      blockedUid: "userA",
+    })
+  );
+
+  await assertFails(
+    userADb.collection("matches").doc(matchId).collection("messages").doc("msgBlocked").set({
+      id: "msgBlocked",
+      matchId,
+      senderId: "userA",
+      text: "Should be blocked",
+      status: "sent",
+      deletedForEveryone: false,
+      deletedFor: [],
+    })
+  );
+});
+
 

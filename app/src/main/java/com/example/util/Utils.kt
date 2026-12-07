@@ -152,33 +152,62 @@ object AsiaKolkataTime {
 }
 
 object GenderDiscoveryPolicy {
+    private val FEMALE_VALUES = listOf("Woman", "Female", "Women", "woman", "female", "FEMALE", "WOMAN")
+    private val MALE_VALUES = listOf("Man", "Male", "Men", "man", "male", "MALE", "MAN")
+    private val OTHER_VALUES = listOf("Other", "other", "Non-binary", "non-binary", "Nonbinary", "nonbinary", "OTHER")
+
+    /**
+     * Normalizes raw gender strings into "male", "female", "other", or "" (blank/missing/unknown).
+     * Blank, missing, or unknown values are NEVER mapped to "other".
+     */
     fun normalizeGenderCategory(rawGender: String?): String {
         return when (rawGender?.trim()?.lowercase(java.util.Locale.ROOT)) {
             "male", "man", "men", "m" -> "male"
             "female", "woman", "women", "f" -> "female"
+            "other", "non-binary", "nonbinary", "non binary" -> "other"
             else -> ""
         }
     }
 
     /**
-     * Strict Bondly Discover gender policy:
-     * Male users discover eligible Female profiles; Female users discover eligible Male profiles.
-     * Blank or invalid genders return an empty list and are excluded from Discover.
+     * Bondly Discover gender policy:
+     * - Male users discover eligible Female + Other/Non-binary profiles.
+     * - Female users discover eligible Male + Other/Non-binary profiles.
+     * - Other/Non-binary users discover eligible Male + Female + Other profiles by default,
+     *   or Female+Other / Male+Other if they explicitly set datingPreference to Women / Men.
+     * - Blank, missing, or unknown genders return an empty list and are excluded from Discover.
      */
-    fun allowedTargetGendersFor(viewerGender: String?): List<String> {
+    fun allowedTargetGendersFor(viewerGender: String?, viewerPreference: String? = null): List<String> {
         return when (normalizeGenderCategory(viewerGender)) {
-            "male" -> listOf("Female", "Woman", "female", "woman", "FEMALE", "WOMAN")
-            "female" -> listOf("Male", "Man", "male", "man", "MALE", "MAN")
+            "male" -> FEMALE_VALUES + OTHER_VALUES
+            "female" -> MALE_VALUES + OTHER_VALUES
+            "other" -> when (viewerPreference?.trim()?.lowercase(java.util.Locale.ROOT)) {
+                "women", "woman", "female" -> FEMALE_VALUES + OTHER_VALUES
+                "men", "man", "male" -> MALE_VALUES + OTHER_VALUES
+                else -> MALE_VALUES + FEMALE_VALUES + OTHER_VALUES
+            }
             else -> emptyList()
         }
     }
 
-    fun isEligibleDiscoverGender(viewerGender: String?, candidateGender: String?): Boolean {
+    fun isEligibleDiscoverGender(
+        viewerGender: String?,
+        candidateGender: String?,
+        viewerPreference: String? = null
+    ): Boolean {
         val viewer = normalizeGenderCategory(viewerGender)
         val candidate = normalizeGenderCategory(candidateGender)
         if (viewer.isEmpty() || candidate.isEmpty()) return false
-        return (viewer == "male" && candidate == "female") ||
-            (viewer == "female" && candidate == "male")
+        return when (viewer) {
+            "male" -> candidate == "female" || candidate == "other"
+            "female" -> candidate == "male" || candidate == "other"
+            "other" -> when (viewerPreference?.trim()?.lowercase(java.util.Locale.ROOT)) {
+                "women", "woman", "female" -> candidate == "female" || candidate == "other"
+                "men", "man", "male" -> candidate == "male" || candidate == "other"
+                else -> candidate == "male" || candidate == "female" || candidate == "other"
+            }
+            else -> false
+        }
     }
 }
 

@@ -58,7 +58,8 @@ fun MatchesAndChatScreen(
     onClearInitialPartner: () -> Unit = {}
 ) {
     val coroutineScope = rememberCoroutineScope()
-    val matches by repository.observeMatches().collectAsState(initial = emptyList())
+    val matchesFlow = remember(currentUserId) { repository.observeMatches() }
+    val matches by matchesFlow.collectAsState(initial = emptyList())
     var selectedMatch by remember { mutableStateOf<Match?>(null) }
     var isTrustedAdmin by remember { mutableStateOf(false) }
 
@@ -460,9 +461,13 @@ fun ActiveChatView(
     val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    val messages by repository.observeMessages(match.id).collectAsState(initial = emptyList())
-    val partnerProfile by repository.observePublicProfile(partnerUid).collectAsState(initial = null)
-    val dailyUsage by repository.observeDailyUsage(currentUserId).collectAsState(
+    val messagesFlow = remember(match.id) { repository.observeMessages(match.id) }
+    val partnerProfileFlow = remember(partnerUid) { repository.observePublicProfile(partnerUid) }
+    val dailyUsageFlow = remember(currentUserId) { repository.observeDailyUsage(currentUserId) }
+
+    val messages by messagesFlow.collectAsState(initial = emptyList())
+    val partnerProfile by partnerProfileFlow.collectAsState(initial = null)
+    val dailyUsage by dailyUsageFlow.collectAsState(
         initial = DailyUsageQuota(dateKey = AsiaKolkataTime.todayDateKey(), isUnlimited = isAdmin)
     )
 

@@ -384,7 +384,13 @@ class BondlyRepository(
             )
             firestore.collection("users").document(uid).set(updates, SetOptions.merge()).await()
             try {
-                firestore.collection("public_profiles").document(uid).set(updates, SetOptions.merge()).await()
+                // Only update existing public_profiles docs so presence never creates hollow skeleton profiles
+                firestore.collection("public_profiles").document(uid).update(
+                    mapOf(
+                        "isOnline" to isOnline,
+                        "lastActiveAt" to nowTs
+                    )
+                ).await()
             } catch (_: Exception) {}
             Result.success(Unit)
         } catch (e: Exception) {
@@ -1165,6 +1171,8 @@ class BondlyRepository(
     }
 
     private fun buildPublicProfilePayload(profile: UserProfile, effectiveId: String): Map<String, Any> {
+        val cleanPhotos = profile.profilePhotoUrls.filter { it.isNotBlank() }
+        val nowTs = Timestamp.now()
         val publicPayload = mutableMapOf<String, Any>(
             "userId" to profile.userId,
             "memberId" to effectiveId,
@@ -1176,18 +1184,20 @@ class BondlyRepository(
             "interests" to profile.interests,
             "city" to profile.city,
             "state" to profile.state,
-            "profilePhotoUrls" to profile.profilePhotoUrls.filter { it.isNotBlank() },
-            "totalPhotoCount" to profile.profilePhotoUrls.count { it.isNotBlank() },
+            "profilePhotoUrls" to cleanPhotos,
+            "photoUrl" to (cleanPhotos.firstOrNull() ?: ""),
+            "totalPhotoCount" to cleanPhotos.size,
+            "datingPreference" to profile.datingPreference.ifBlank { "Everyone" },
             "profileCompleted" to profile.profileCompleted,
-            "verificationStatus" to profile.verificationStatus,
-            "accountStatus" to profile.accountStatus,
-            "allowCallsFrom" to profile.allowCallsFrom,
+            "verificationStatus" to profile.verificationStatus.ifBlank { "unverified" },
+            "accountStatus" to profile.accountStatus.ifBlank { "active" },
+            "allowCallsFrom" to profile.allowCallsFrom.ifBlank { "matches" },
             "showOnlineStatus" to profile.showOnlineStatus,
             "isOnline" to profile.isOnline,
-            "userLevel" to profile.userLevel,
-            "updatedAt" to Timestamp.now()
+            "userLevel" to profile.userLevel.coerceAtLeast(1),
+            "createdAt" to (profile.createdAt ?: nowTs),
+            "updatedAt" to nowTs
         )
-        profile.createdAt?.let { publicPayload["createdAt"] = it }
         profile.lastActiveAt?.let { publicPayload["lastActiveAt"] = it }
         return publicPayload
     }
@@ -1454,11 +1464,11 @@ class BondlyRepository(
             Log.w("BondlyRepo", "getDiscoverRecommendations callable fallback: ${e.message}")
         }
 
-        // Strict gender-enforced indexed fallback on /public_profiles (never bypasses male<->female policy)
+        // Gender-enforced paginated fallback on /public_profiles (never downloads entire collection)
         return try {
             val myProfile = getProfile(myUid)
                 ?: return Result.failure(Exception("Profile not found. Please complete your profile."))
-            val targetGenders = GenderDiscoveryPolicy.allowedTargetGendersFor(myProfile.gender)
+            val targetGenders = GenderDiscoveryPolicy.allowedTargetGendersFor(myProfile.gender, myProfile.datingPreference)
             if (targetGenders.isEmpty()) {
                 return Result.success(
                     DiscoverBatchResult(
@@ -1468,7 +1478,7 @@ class BondlyRepository(
                         usedToday = 0,
                         limitReached = false,
                         dateKey = AsiaKolkataTime.todayDateKey(),
-                        message = "Please set a valid gender (Male or Female) in your profile to discover matches."
+                        message = "Please set a valid gender (Male, Female, or Non-binary) in your profile to discover matches."
                     )
                 )
             }
@@ -1500,51 +1510,91 @@ class BondlyRepository(
                 )
             }
 
-            val excluded = getExcludedUserIds(myUid).toMutableSet().apply {
-                add(myUid)
-                addAll(excludeIds)
-            }
-
+            val hardExcluded = getExcludedUserIds(myUid).toMutableSet().apply { add(myUid) }
+            val sessionExcluded = excludeIds.toSet()
             val maxToTake = minOf(batchSize.coerceIn(1, DAILY_DISCOVER_LIMIT), remaining)
-            val querySnap = try {
-                firestore.collection("public_profiles")
-                    .whereEqualTo("accountStatus", "active")
-                    .whereEqualTo("profileCompleted", true)
-                    .whereIn("gender", targetGenders)
-                    .orderBy("createdAt", Query.Direction.DESCENDING)
-                    .limit(40)
-                    .get(Source.SERVER).await()
-            } catch (_: Exception) {
-                firestore.collection("public_profiles")
-                    .whereEqualTo("accountStatus", "active")
-                    .whereEqualTo("profileCompleted", true)
-                    .whereIn("gender", targetGenders)
-                    .limit(40)
-                    .get(Source.SERVER).await()
+
+            val candidatePool = mutableListOf<UserProfile>()
+            val seenIds = mutableSetOf<String>()
+
+            fun collectEligible(docs: List<com.google.firebase.firestore.DocumentSnapshot>) {
+                for (doc in docs) {
+                    if (doc.id == myUid || doc.id in hardExcluded || doc.id in seenIds) continue
+                    val candidate = UserProfileParser.fromSnapshot(doc) ?: continue
+                    val statusOk = candidate.accountStatus.isBlank() ||
+                        candidate.accountStatus.equals("active", ignoreCase = true)
+                    if (
+                        candidate.userId != myUid &&
+                        candidate.userId !in hardExcluded &&
+                        statusOk &&
+                        candidate.profileCompleted &&
+                        candidate.displayName.isNotBlank() &&
+                        candidate.age >= 18 &&
+                        candidate.profilePhotoUrls.isNotEmpty() &&
+                        GenderDiscoveryPolicy.isEligibleDiscoverGender(
+                            myProfile.gender,
+                            candidate.gender,
+                            myProfile.datingPreference
+                        )
+                    ) {
+                        seenIds.add(candidate.userId)
+                        candidatePool.add(candidate)
+                    }
+                }
             }
 
-            val eligible = querySnap.documents.mapNotNull { UserProfileParser.fromSnapshot(it) }
-                .filter { candidate ->
-                    candidate.userId != myUid &&
-                        candidate.userId !in excluded &&
-                        candidate.accountStatus.equals("active", ignoreCase = true) &&
-                        candidate.profileCompleted &&
-                        candidate.profilePhotoUrls.size >= 5 &&
-                        GenderDiscoveryPolicy.isEligibleDiscoverGender(myProfile.gender, candidate.gender)
+            // 1) Try composite-indexed query first (paginated, max 60 docs)
+            var indexedWorked = false
+            try {
+                val indexedSnap = firestore.collection("public_profiles")
+                    .whereEqualTo("accountStatus", "active")
+                    .whereEqualTo("profileCompleted", true)
+                    .whereIn("gender", targetGenders.take(30))
+                    .orderBy("createdAt", Query.Direction.DESCENDING)
+                    .limit(60)
+                    .get(Source.SERVER).await()
+                indexedWorked = true
+                collectEligible(indexedSnap.documents)
+            } catch (e: Exception) {
+                Log.w("BondlyRepo", "Discover primary indexed query fallback: ${e.message}")
+            }
+
+            // 2) Index-resilient paginated fallback using auto-indexed single-field query (max 3 pages x 60 docs)
+            if (!indexedWorked || candidatePool.size < maxToTake) {
+                var cursor: com.google.firebase.firestore.DocumentSnapshot? = null
+                for (page in 0 until 3) {
+                    if (candidatePool.size >= maxToTake * 3) break
+                    var q = firestore.collection("public_profiles")
+                        .whereEqualTo("profileCompleted", true)
+                        .limit(60)
+                    if (cursor != null) {
+                        q = q.startAfter(cursor)
+                    }
+                    val snap = q.get(Source.SERVER).await()
+                    if (snap.isEmpty) break
+                    collectEligible(snap.documents)
+                    cursor = snap.documents.lastOrNull()
+                    if (snap.documents.size < 60) break
                 }
+            }
+
+            // Prefer profiles not excluded by current refresh session; if pool is small, still return remaining un-acted profiles
+            val freshFirst = candidatePool.filter { it.userId !in sessionExcluded }
+            val chosen = (if (freshFirst.isNotEmpty()) freshFirst else candidatePool)
                 .distinctBy { it.userId }
+                .sortedByDescending { it.createdAt?.seconds ?: 0L }
                 .take(maxToTake)
 
             Result.success(
                 DiscoverBatchResult(
-                    profiles = eligible,
-                    remainingDailyImpressions = if (isAdmin) DAILY_DISCOVER_LIMIT else (remaining - eligible.size).coerceAtLeast(0),
+                    profiles = chosen,
+                    remainingDailyImpressions = if (isAdmin) DAILY_DISCOVER_LIMIT else (remaining - chosen.size).coerceAtLeast(0),
                     dailyLimit = DAILY_DISCOVER_LIMIT,
-                    usedToday = usedToday + eligible.size,
-                    limitReached = !isAdmin && (remaining - eligible.size) <= 0,
+                    usedToday = usedToday + chosen.size,
+                    limitReached = !isAdmin && (remaining - chosen.size) <= 0,
                     dateKey = dateKey,
                     isUnlimited = isAdmin,
-                    message = if (eligible.isEmpty()) {
+                    message = if (chosen.isEmpty()) {
                         "No new compatible profiles are available right now. Check back later or refresh."
                     } else ""
                 )
@@ -1556,7 +1606,7 @@ class BondlyRepository(
 
     fun observeDiscoveryUsers(myGender: String, myPreference: String): Flow<List<UserProfile>> = callbackFlow {
         val myUid = currentUid
-        val targetGenders = GenderDiscoveryPolicy.allowedTargetGendersFor(myGender)
+        val targetGenders = GenderDiscoveryPolicy.allowedTargetGendersFor(myGender, myPreference)
         if (myUid.isEmpty() || targetGenders.isEmpty()) {
             trySend(emptyList())
             close()
@@ -1564,10 +1614,8 @@ class BondlyRepository(
         }
 
         val reg = firestore.collection("public_profiles")
-            .whereEqualTo("accountStatus", "active")
             .whereEqualTo("profileCompleted", true)
-            .whereIn("gender", targetGenders)
-            .limit(40)
+            .limit(60)
             .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
                 if (error != null) {
                     Log.e("BondlyRepo", "observeDiscoveryUsers snapshot error: ${error.message}")
@@ -1583,11 +1631,15 @@ class BondlyRepository(
                 val genderFiltered = snapshot?.documents?.mapNotNull { doc ->
                     UserProfileParser.fromSnapshot(doc)
                 }?.filter { candidate ->
+                    val statusOk = candidate.accountStatus.isBlank() ||
+                        candidate.accountStatus.equals("active", ignoreCase = true)
                     candidate.userId != myUid &&
-                        candidate.accountStatus.equals("active", ignoreCase = true) &&
+                        statusOk &&
                         candidate.profileCompleted &&
-                        candidate.profilePhotoUrls.size >= 5 &&
-                        GenderDiscoveryPolicy.isEligibleDiscoverGender(myGender, candidate.gender)
+                        candidate.displayName.isNotBlank() &&
+                        candidate.age >= 18 &&
+                        candidate.profilePhotoUrls.isNotEmpty() &&
+                        GenderDiscoveryPolicy.isEligibleDiscoverGender(myGender, candidate.gender, myPreference)
                 } ?: emptyList()
 
                 launch {
@@ -1631,10 +1683,32 @@ class BondlyRepository(
 
         // Fallback path
         return try {
-            val docId = "${myUid}_$senderUid"
             val nowTs = Timestamp.now()
-            val expiryTs = Timestamp(Date(System.currentTimeMillis() + REJECTION_COOLDOWN_MS))
+            val pendingReqId = "${senderUid}_$myUid"
+            val reqRef = firestore.collection("match_requests").document(pendingReqId)
+            val reqSnap = reqRef.get(Source.SERVER).await()
+            if (!reqSnap.exists()) {
+                return Result.failure(Exception("Match request not found."))
+            }
+            if (reqSnap.getString("receiverId") != myUid) {
+                return Result.failure(Exception("You are not authorized to reject this match request."))
+            }
+            val currentStatus = reqSnap.getString("status") ?: ""
+            if (currentStatus != "pending") {
+                reconcileMatchRequestNotifications(myUid, senderUid, notificationId, currentStatus, nowTs)
+                return if (currentStatus == "rejected") {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(Exception("Match request was already $currentStatus."))
+                }
+            }
 
+            // 1) Mark request as rejected (never creates a match)
+            reqRef.update(mapOf("status" to "rejected", "updatedAt" to nowTs)).await()
+
+            // 2) Record 48-hour Discover cooldown
+            val docId = "${myUid}_$senderUid"
+            val expiryTs = Timestamp(Date(System.currentTimeMillis() + REJECTION_COOLDOWN_MS))
             val rejection = Rejection(
                 id = docId,
                 rejectorUid = myUid,
@@ -1644,44 +1718,64 @@ class BondlyRepository(
             )
             firestore.collection("rejections").document(docId).set(rejection).await()
 
-            val pendingReqId = "${senderUid}_$myUid"
-            val reqRef = firestore.collection("match_requests").document(pendingReqId)
-            val reqSnap = try { reqRef.get(Source.SERVER).await() } catch (_: Exception) { null }
-            if (reqSnap != null && reqSnap.exists()) {
-                reqRef.update(mapOf("status" to "rejected", "updatedAt" to nowTs)).await()
-                // Notify sender with exact required text
-                val myProfile = getProfile(myUid)
-                createNotification(
-                    targetUid = senderUid,
-                    title = "Match Request Declined",
-                    message = MATCH_REJECTED_NOTIFICATION_MESSAGE,
-                    type = "match_rejected",
-                    targetId = pendingReqId,
-                    senderName = myProfile?.displayName ?: "",
-                    senderPhotoUrl = myProfile?.profilePhotoUrls?.firstOrNull() ?: ""
-                )
-            }
+            // 3) Reconcile ALL pending match_request notifications from senderUid
+            reconcileMatchRequestNotifications(myUid, senderUid, notificationId, "rejected", nowTs)
 
-            if (notificationId.isNotBlank()) {
-                try {
-                    firestore.collection("users").document(myUid)
-                        .collection("notifications").document(notificationId)
-                        .update(
-                            mapOf(
-                                "read" to true,
-                                "delivered" to true,
-                                "deliveryStatus" to "read",
-                                "actionStatus" to "rejected",
-                                "readAt" to nowTs
-                            )
-                        ).await()
-                } catch (_: Exception) {}
-            }
+            // 4) Notify sender that request was declined
+            val myProfile = getProfile(myUid)
+            createNotification(
+                targetUid = senderUid,
+                title = "Match Request Declined",
+                message = MATCH_REJECTED_NOTIFICATION_MESSAGE,
+                type = "match_rejected",
+                targetId = pendingReqId,
+                senderName = myProfile?.displayName ?: "",
+                senderPhotoUrl = myProfile?.profilePhotoUrls?.firstOrNull() ?: ""
+            )
 
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    private suspend fun reconcileMatchRequestNotifications(
+        ownerUid: String,
+        senderUid: String,
+        specificNotificationId: String,
+        newActionStatus: String,
+        nowTs: Timestamp
+    ) {
+        val updates = mapOf(
+            "read" to true,
+            "delivered" to true,
+            "deliveryStatus" to "read",
+            "actionStatus" to newActionStatus,
+            "readAt" to nowTs
+        )
+        if (specificNotificationId.isNotBlank()) {
+            try {
+                firestore.collection("users").document(ownerUid)
+                    .collection("notifications").document(specificNotificationId)
+                    .update(updates).await()
+            } catch (_: Exception) {}
+        }
+        try {
+            val pendingSnap = firestore.collection("users").document(ownerUid)
+                .collection("notifications")
+                .whereEqualTo("type", "match_request")
+                .whereEqualTo("targetId", senderUid)
+                .get(Source.SERVER).await()
+            for (doc in pendingSnap.documents) {
+                if (doc.id == specificNotificationId) continue
+                val existingStatus = doc.getString("actionStatus")
+                if (existingStatus != newActionStatus || doc.getBoolean("read") != true) {
+                    try {
+                        doc.reference.update(updates).await()
+                    } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {}
     }
 
     /**
@@ -1768,6 +1862,17 @@ class BondlyRepository(
             val myProfile = getProfile(myUid) ?: return Result.failure(Exception("My profile not found"))
             val targetProfile = getPublicProfile(targetUid) ?: return Result.failure(Exception("Target profile not found"))
 
+            // Enforce block checks in both directions
+            val blockedByMe = try {
+                firestore.collection("blocks").document("${myUid}_$targetUid").get(Source.SERVER).await().exists()
+            } catch (_: Exception) { false }
+            val blockedMe = try {
+                firestore.collection("blocks").document("${targetUid}_$myUid").get(Source.SERVER).await().exists()
+            } catch (_: Exception) { false }
+            if (blockedByMe || blockedMe) {
+                return Result.failure(Exception("Cannot send a match request because this user is blocked."))
+            }
+
             val matchId = if (myUid < targetUid) "${myUid}_$targetUid" else "${targetUid}_$myUid"
             val existingMatchSnap = firestore.collection("matches").document(matchId).get(Source.SERVER).await()
             if (existingMatchSnap.exists()) {
@@ -1787,6 +1892,7 @@ class BondlyRepository(
             val isMutual = (reverseReqSnap.exists() && reverseReqSnap.getString("status") == "pending") ||
                 reverseLikeSnap.exists()
 
+            val nowTs = Timestamp.now()
             if (isMutual) {
                 val u1 = if (myUid < targetUid) myUid else targetUid
                 val u2 = if (myUid < targetUid) targetUid else myUid
@@ -1804,15 +1910,15 @@ class BondlyRepository(
                     users = listOf(u1, u2),
                     lastMessage = "",
                     lastMessageSenderId = "",
-                    lastMessageTimestamp = null,
+                    lastMessageTimestamp = nowTs,
                     unreadCounts = mapOf(u1 to 0, u2 to 0),
-                    createdAt = Timestamp.now()
+                    createdAt = nowTs
                 )
                 firestore.collection("matches").document(matchId).set(match).await()
 
-                if (reverseReqSnap.exists()) {
+                if (reverseReqSnap.exists() && reverseReqSnap.getString("status") == "pending") {
                     firestore.collection("match_requests").document(reverseReqId)
-                        .update(mapOf("status" to "accepted", "updatedAt" to Timestamp.now())).await()
+                        .update(mapOf("status" to "accepted", "updatedAt" to nowTs)).await()
                 }
                 val matchRequest = MatchRequest(
                     id = reqId,
@@ -1824,10 +1930,12 @@ class BondlyRepository(
                     senderCity = myProfile.city,
                     senderBio = myProfile.bio,
                     status = "accepted",
-                    createdAt = Timestamp.now(),
-                    updatedAt = Timestamp.now()
+                    createdAt = nowTs,
+                    updatedAt = nowTs
                 )
                 firestore.collection("match_requests").document(reqId).set(matchRequest).await()
+
+                reconcileMatchRequestNotifications(myUid, targetUid, "", "accepted", nowTs)
 
                 createNotification(
                     targetUid = targetUid,
@@ -1859,8 +1967,8 @@ class BondlyRepository(
                     senderCity = myProfile.city,
                     senderBio = myProfile.bio,
                     status = "pending",
-                    createdAt = Timestamp.now(),
-                    updatedAt = Timestamp.now()
+                    createdAt = nowTs,
+                    updatedAt = nowTs
                 )
                 firestore.collection("match_requests").document(reqId).set(matchRequest).await()
 
@@ -1869,18 +1977,21 @@ class BondlyRepository(
                     fromUserId = myUid,
                     toUserId = targetUid,
                     type = type,
-                    createdAt = Timestamp.now()
+                    createdAt = nowTs
                 )
                 firestore.collection("likes").document(reqId).set(like).await()
 
+                val senderDisplayName = myProfile.displayName.ifBlank { "Someone" }
                 createNotification(
                     targetUid = targetUid,
-                    title = "Someone wants to match with you!",
-                    message = "${myProfile.displayName} sent you a match request!",
+                    title = "New Match Request",
+                    message = "$senderDisplayName sent you a match request.",
                     type = "match_request",
                     targetId = myUid,
-                    senderName = myProfile.displayName,
-                    senderPhotoUrl = myProfile.profilePhotoUrls.firstOrNull() ?: ""
+                    senderName = senderDisplayName,
+                    senderPhotoUrl = myProfile.profilePhotoUrls.firstOrNull() ?: "",
+                    actionStatus = "pending",
+                    throwOnFailure = true
                 )
                 Result.success(false)
             }
@@ -1895,6 +2006,7 @@ class BondlyRepository(
         }
         val myUid = currentUid
         if (myUid.isEmpty()) return Result.failure(Exception("Not logged in"))
+        if (senderUid.isBlank() || senderUid == myUid) return Result.failure(Exception("Invalid sender"))
 
         // Primary path: transactional Cloud Function (creates ONE unique match, notifies BOTH users)
         try {
@@ -1927,18 +2039,49 @@ class BondlyRepository(
             Log.w("BondlyRepo", "respondToMatchRequest(accept) callable fallback: ${e.message}")
         }
 
-        // Fallback path
+        // Fallback path with strict validation
         return try {
-            val myProfile = getProfile(myUid) ?: return Result.failure(Exception("Profile not found"))
-            val senderProfile = getPublicProfile(senderUid) ?: return Result.failure(Exception("Sender profile not found"))
+            val nowTs = Timestamp.now()
+            val blockedByMe = try {
+                firestore.collection("blocks").document("${myUid}_$senderUid").get(Source.SERVER).await().exists()
+            } catch (_: Exception) { false }
+            val blockedMe = try {
+                firestore.collection("blocks").document("${senderUid}_$myUid").get(Source.SERVER).await().exists()
+            } catch (_: Exception) { false }
+            if (blockedByMe || blockedMe) {
+                return Result.failure(Exception("Cannot accept a match request from a blocked user."))
+            }
+
+            val reqId = "${senderUid}_$myUid"
+            val reqRef = firestore.collection("match_requests").document(reqId)
+            val reqSnap = reqRef.get(Source.SERVER).await()
+            if (!reqSnap.exists()) {
+                return Result.failure(Exception("Match request not found."))
+            }
+            if (reqSnap.getString("receiverId") != myUid) {
+                return Result.failure(Exception("You are not authorized to accept this match request."))
+            }
+            val currentStatus = reqSnap.getString("status") ?: ""
 
             val u1 = if (myUid < senderUid) myUid else senderUid
             val u2 = if (myUid < senderUid) senderUid else myUid
+            val matchId = "${u1}_$u2"
+            val existingMatchSnap = firestore.collection("matches").document(matchId).get(Source.SERVER).await()
+
+            if (currentStatus != "pending") {
+                reconcileMatchRequestNotifications(myUid, senderUid, notificationId, currentStatus, nowTs)
+                if (currentStatus == "accepted" && existingMatchSnap.exists()) {
+                    val existingMatch = existingMatchSnap.toObject(Match::class.java)
+                    if (existingMatch != null) return Result.success(existingMatch)
+                }
+                return Result.failure(Exception("Match request was already $currentStatus."))
+            }
+
+            val myProfile = getProfile(myUid) ?: return Result.failure(Exception("Profile not found"))
+            val senderProfile = getPublicProfile(senderUid) ?: return Result.failure(Exception("Sender profile not found"))
             val p1 = if (u1 == myUid) myProfile else senderProfile
             val p2 = if (u2 == myUid) myProfile else senderProfile
-            val matchId = "${u1}_$u2"
 
-            val existingMatchSnap = firestore.collection("matches").document(matchId).get(Source.SERVER).await()
             val match = if (existingMatchSnap.exists()) {
                 existingMatchSnap.toObject(Match::class.java)!!
             } else {
@@ -1953,42 +2096,25 @@ class BondlyRepository(
                     users = listOf(u1, u2),
                     lastMessage = "",
                     lastMessageSenderId = "",
-                    lastMessageTimestamp = null,
+                    lastMessageTimestamp = nowTs,
                     unreadCounts = mapOf(u1 to 0, u2 to 0),
-                    createdAt = Timestamp.now()
+                    createdAt = nowTs
                 )
                 firestore.collection("matches").document(matchId).set(created).await()
                 created
             }
 
-            val nowTs = Timestamp.now()
-            val reqId = "${senderUid}_$myUid"
-            try {
-                firestore.collection("match_requests").document(reqId)
-                    .update(mapOf("status" to "accepted", "updatedAt" to nowTs)).await()
-            } catch (_: Exception) {}
+            reqRef.update(mapOf("status" to "accepted", "updatedAt" to nowTs)).await()
 
             val reverseReqId = "${myUid}_$senderUid"
             try {
-                firestore.collection("match_requests").document(reverseReqId)
-                    .update(mapOf("status" to "accepted", "updatedAt" to nowTs)).await()
+                val revSnap = firestore.collection("match_requests").document(reverseReqId).get(Source.SERVER).await()
+                if (revSnap.exists() && revSnap.getString("status") == "pending") {
+                    revSnap.reference.update(mapOf("status" to "accepted", "updatedAt" to nowTs)).await()
+                }
             } catch (_: Exception) {}
 
-            if (notificationId.isNotBlank()) {
-                try {
-                    firestore.collection("users").document(myUid)
-                        .collection("notifications").document(notificationId)
-                        .update(
-                            mapOf(
-                                "read" to true,
-                                "delivered" to true,
-                                "deliveryStatus" to "read",
-                                "actionStatus" to "accepted",
-                                "readAt" to nowTs
-                            )
-                        ).await()
-                } catch (_: Exception) {}
-            }
+            reconcileMatchRequestNotifications(myUid, senderUid, notificationId, "accepted", nowTs)
 
             // Notify BOTH users
             createNotification(
@@ -2014,6 +2140,40 @@ class BondlyRepository(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    /**
+     * Real-time stream of pending incoming match requests for the current user.
+     * Keeps Notifications screen synchronized even if a notification doc was delayed or acted on elsewhere.
+     */
+    fun observePendingIncomingMatchRequests(uid: String = currentUid): Flow<List<MatchRequest>> = callbackFlow {
+        if (uid.isEmpty()) {
+            trySend(emptyList())
+            close()
+            return@callbackFlow
+        }
+        val reg = firestore.collection("match_requests")
+            .whereEqualTo("receiverId", uid)
+            .whereEqualTo("status", "pending")
+            .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+                if (error != null) {
+                    Log.w("BondlyRepo", "observePendingIncomingMatchRequests error: ${error.message}")
+                    return@addSnapshotListener
+                }
+                if (snapshot != null) {
+                    if (snapshot.metadata.isFromCache && !NetworkConnectivityManager.isConnected()) {
+                        return@addSnapshotListener
+                    }
+                    val list = snapshot.documents.mapNotNull { doc ->
+                        try {
+                            val req = doc.toObject(MatchRequest::class.java)
+                            req?.copy(id = req.id.ifBlank { doc.id })
+                        } catch (_: Exception) { null }
+                    }.sortedByDescending { it.createdAt?.seconds ?: 0L }
+                    trySend(list)
+                }
+            }
+        awaitClose { reg.remove() }
     }
 
     fun observeMatchRequest(senderUid: String, receiverUid: String): Flow<MatchRequest?> = callbackFlow {
@@ -2178,20 +2338,25 @@ class BondlyRepository(
     }
 
     /**
-     * Sends a chat message exclusively through the server-enforced sendChatMessage Cloud Function.
-     * Enforces the 20 messages/day (Asia/Kolkata) limit atomically so reinstalling, logging out,
-     * or clearing app data cannot bypass the quota. Failed sends never consume quota.
+     * Sends a chat message via the server-enforced sendChatMessage Cloud Function when deployed,
+     * falling back to an atomic Firestore transaction strictly protected by firestore.rules
+     * (only verified non-blocked match participants or admins, no sender impersonation, monotonic
+     * 20 messages/day Asia/Kolkata quota). Failed sends never consume quota.
      */
     suspend fun sendMessage(matchId: String, text: String, imageUrl: String = ""): Result<Unit> {
         if (!NetworkConnectivityManager.isConnected()) {
             return Result.failure(NoInternetException("No internet connection. Please connect to the internet and try again."))
         }
+        val myUid = currentUid
+        if (myUid.isEmpty()) return Result.failure(Exception("Not logged in"))
         val cleanText = text.trim()
         val cleanImage = imageUrl.trim()
         if (cleanText.isEmpty() && cleanImage.isEmpty()) {
             return Result.failure(Exception("Cannot send an empty message."))
         }
-        return try {
+
+        // Primary path: transactional Cloud Function
+        try {
             functions.getHttpsCallable("sendChatMessage")
                 .call(
                     mapOf(
@@ -2201,20 +2366,133 @@ class BondlyRepository(
                     )
                 )
                 .await()
-            Result.success(Unit)
+            return Result.success(Unit)
         } catch (e: FirebaseFunctionsException) {
-            val friendly = when (e.code) {
+            when (e.code) {
                 FirebaseFunctionsException.Code.RESOURCE_EXHAUSTED ->
-                    e.message ?: "Daily message limit reached (20 messages/day). Resets at 12:00 AM IST."
+                    return Result.failure(
+                        Exception(e.message ?: "Daily message limit reached (20 messages/day). Resets at 12:00 AM IST.")
+                    )
                 FirebaseFunctionsException.Code.PERMISSION_DENIED ->
-                    e.message ?: "You are not permitted to send messages in this conversation."
-                FirebaseFunctionsException.Code.NOT_FOUND ->
-                    "Conversation not found or messaging backend not deployed yet."
-                else -> e.message ?: "Failed to send message. Your daily quota was not deducted."
+                    return Result.failure(
+                        Exception(e.message ?: "You are not permitted to send messages in this conversation.")
+                    )
+                FirebaseFunctionsException.Code.INVALID_ARGUMENT ->
+                    return Result.failure(Exception(e.message ?: "Invalid message."))
+                else -> Log.w("BondlyRepo", "sendChatMessage callable fallback (${e.code}): ${e.message}")
             }
-            Result.failure(Exception(friendly))
         } catch (e: Exception) {
-            Result.failure(e)
+            Log.w("BondlyRepo", "sendChatMessage callable fallback: ${e.message}")
+        }
+
+        // Secure Firestore transactional fallback (enforced by firestore.rules)
+        return try {
+            val isAdmin = checkIsAdmin(myUid)
+            val dateKey = AsiaKolkataTime.todayDateKey()
+            val matchRef = firestore.collection("matches").document(matchId)
+            val usageRef = firestore.collection("users").document(myUid)
+                .collection("daily_usage").document(dateKey)
+
+            val preMatchSnap = matchRef.get(Source.SERVER).await()
+            if (!preMatchSnap.exists()) {
+                return Result.failure(Exception("Conversation not found."))
+            }
+            val u1 = preMatchSnap.getString("user1Id").orEmpty()
+            val u2 = preMatchSnap.getString("user2Id").orEmpty()
+            val usersList = (preMatchSnap.get("users") as? List<*>)?.filterIsInstance<String>()
+                ?.takeIf { it.isNotEmpty() } ?: listOf(u1, u2).filter { it.isNotBlank() }
+
+            if (!isAdmin && myUid !in usersList) {
+                return Result.failure(Exception("You are not a participant in this conversation."))
+            }
+            val recipientUid = usersList.firstOrNull { it != myUid }.orEmpty()
+            if (!isAdmin && recipientUid.isNotBlank()) {
+                val blocked1 = try {
+                    firestore.collection("blocks").document("${myUid}_$recipientUid").get(Source.SERVER).await().exists()
+                } catch (_: Exception) { false }
+                val blocked2 = try {
+                    firestore.collection("blocks").document("${recipientUid}_$myUid").get(Source.SERVER).await().exists()
+                } catch (_: Exception) { false }
+                if (blocked1 || blocked2) {
+                    return Result.failure(Exception("Messaging is unavailable because this user is blocked."))
+                }
+            }
+
+            firestore.runTransaction { tx ->
+                val freshMatch = tx.get(matchRef)
+                if (!freshMatch.exists()) {
+                    throw Exception("Conversation no longer exists.")
+                }
+                val usageSnap = if (!isAdmin) tx.get(usageRef) else null
+                val currentSent = if (usageSnap != null && usageSnap.exists()) {
+                    (usageSnap.getLong("messagesSent") ?: 0L).toInt()
+                } else 0
+
+                if (!isAdmin && currentSent >= DAILY_MESSAGE_LIMIT) {
+                    throw Exception("Daily message limit reached ($DAILY_MESSAGE_LIMIT/$DAILY_MESSAGE_LIMIT). Resets at 12:00 AM IST.")
+                }
+
+                val nowTs = Timestamp.now()
+                val nowMs = System.currentTimeMillis()
+                val msgRef = matchRef.collection("messages").document()
+                val msgPayload = mapOf(
+                    "id" to msgRef.id,
+                    "matchId" to matchId,
+                    "senderId" to myUid,
+                    "text" to cleanText,
+                    "imageUrl" to cleanImage,
+                    "status" to "sent",
+                    "deletedForEveryone" to false,
+                    "deletedFor" to emptyList<String>(),
+                    "localTimestamp" to nowMs,
+                    "createdAt" to nowTs
+                )
+                tx.set(msgRef, msgPayload)
+
+                val matchUpdates = mutableMapOf<String, Any>(
+                    "lastMessage" to if (cleanText.isNotEmpty()) cleanText else "Photo",
+                    "lastMessageSenderId" to myUid,
+                    "lastMessageTimestamp" to nowTs
+                )
+                if (recipientUid.isNotBlank()) {
+                    matchUpdates["unreadCounts.$recipientUid"] = FieldValue.increment(1)
+                }
+                tx.update(matchRef, matchUpdates)
+
+                if (!isAdmin) {
+                    val newCount = currentSent + 1
+                    if (usageSnap == null || !usageSnap.exists()) {
+                        tx.set(
+                            usageRef,
+                            mapOf(
+                                "dateKey" to dateKey,
+                                "messagesSent" to newCount,
+                                "connectedCallsCount" to 0,
+                                "discoverImpressionsCount" to 0,
+                                "updatedAt" to nowTs
+                            )
+                        )
+                    } else {
+                        tx.update(
+                            usageRef,
+                            mapOf(
+                                "dateKey" to dateKey,
+                                "messagesSent" to newCount,
+                                "updatedAt" to nowTs
+                            )
+                        )
+                    }
+                }
+            }.await()
+
+            Result.success(Unit)
+        } catch (e: Exception) {
+            val msg = e.message ?: "Failed to send message."
+            if (msg.contains("PERMISSION_DENIED", ignoreCase = true)) {
+                Result.failure(Exception("You do not have permission to send messages in this conversation."))
+            } else {
+                Result.failure(Exception(msg))
+            }
         }
     }
 
@@ -2362,28 +2640,41 @@ class BondlyRepository(
         type: String,
         targetId: String,
         senderName: String = "",
-        senderPhotoUrl: String = ""
+        senderPhotoUrl: String = "",
+        actionStatus: String? = null,
+        throwOnFailure: Boolean = false
     ): String {
-        if (!NetworkConnectivityManager.isConnected()) return ""
+        if (!NetworkConnectivityManager.isConnected()) {
+            if (throwOnFailure) throw NoInternetException("No internet connection.")
+            return ""
+        }
         return try {
             val docRef = firestore.collection("users").document(targetUid).collection("notifications").document()
-            val notif = NotificationItem(
-                id = docRef.id,
-                userId = targetUid,
-                title = title,
-                message = message,
-                type = type,
-                targetId = targetId,
-                senderName = senderName,
-                senderPhotoUrl = senderPhotoUrl,
-                read = false,
-                delivered = false,
-                deliveryStatus = "saved",
-                createdAt = Timestamp.now()
+            val resolvedActionStatus = actionStatus?.takeIf { it.isNotBlank() }
+                ?: if (type == "match_request") "pending" else null
+
+            val payload = mutableMapOf<String, Any>(
+                "id" to docRef.id,
+                "userId" to targetUid,
+                "title" to title,
+                "message" to message,
+                "type" to type,
+                "targetId" to targetId,
+                "senderName" to senderName,
+                "senderPhotoUrl" to senderPhotoUrl,
+                "read" to false,
+                "delivered" to false,
+                "deliveryStatus" to "saved",
+                "createdAt" to Timestamp.now()
             )
-            docRef.set(notif).await()
+            if (resolvedActionStatus != null) {
+                payload["actionStatus"] = resolvedActionStatus
+            }
+            docRef.set(payload).await()
             docRef.id
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e("BondlyRepo", "createNotification(type=$type, targetUid=$targetUid) failed: ${e.message}", e)
+            if (throwOnFailure) throw e
             ""
         }
     }

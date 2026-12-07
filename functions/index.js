@@ -57,24 +57,44 @@ function getAsiaKolkataDateKey(date = new Date()) {
 }
 
 /**
- * Normalizes raw gender strings strictly into "male", "female", or null (incomplete/invalid).
+ * Normalizes raw gender strings strictly into "male", "female", "other", or null (blank/missing/unknown).
+ * Blank, missing, or unknown values are NEVER mapped to "other".
  */
 function normalizeGenderCategory(raw) {
   if (typeof raw !== "string") return null;
   const g = raw.trim().toLowerCase();
-  if (g === "male" || g === "man" || g === "men") return "male";
-  if (g === "female" || g === "woman" || g === "women") return "female";
+  if (g === "male" || g === "man" || g === "men" || g === "m") return "male";
+  if (g === "female" || g === "woman" || g === "women" || g === "f") return "female";
+  if (g === "other" || g === "non-binary" || g === "nonbinary" || g === "non binary") return "other";
   return null;
 }
 
+const FEMALE_GENDER_VALUES = ["Woman", "Female", "Women", "woman", "female"];
+const MALE_GENDER_VALUES = ["Man", "Male", "Men", "man", "male"];
+const OTHER_GENDER_VALUES = ["Other", "other", "Non-binary", "non-binary", "Nonbinary", "nonbinary"];
+
 /**
- * Returns the Firestore gender strings eligible for discovery by a caller with `callerGender`.
- * Male -> eligible female profiles; Female -> eligible male profiles; invalid -> [].
+ * Returns the Firestore gender strings eligible for discovery by a caller with `callerGender`
+ * and optional `callerPreference`.
+ * - Male -> eligible Female + Other profiles
+ * - Female -> eligible Male + Other profiles
+ * - Other/Non-binary -> Male + Female + Other (or filtered by explicit Women/Men preference)
+ * - Blank/missing/unknown -> []
  */
-function getTargetGenderValues(callerGender) {
+function getTargetGenderValues(callerGender, callerPreference = "") {
   const cat = normalizeGenderCategory(callerGender);
-  if (cat === "male") return ["Woman", "Female", "Women", "woman", "female"];
-  if (cat === "female") return ["Man", "Male", "Men", "man", "male"];
+  if (cat === "male") return [...FEMALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
+  if (cat === "female") return [...MALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
+  if (cat === "other") {
+    const pref = typeof callerPreference === "string" ? callerPreference.trim().toLowerCase() : "";
+    if (pref === "women" || pref === "woman" || pref === "female") {
+      return [...FEMALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
+    }
+    if (pref === "men" || pref === "man" || pref === "male") {
+      return [...MALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
+    }
+    return [...MALE_GENDER_VALUES, ...FEMALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
+  }
   return [];
 }
 
@@ -790,8 +810,8 @@ exports.getDiscoverRecommendations = onCall(async (request) => {
     throw new HttpsError("permission-denied", "Account is not active.");
   }
 
-  // Strict server-side gender enforcement (Male <-> Female only)
-  const targetGenders = getTargetGenderValues(callerData.gender);
+  // Server-side gender enforcement (Male -> Female+Other, Female -> Male+Other, Other -> consistent policy)
+  const targetGenders = getTargetGenderValues(callerData.gender, callerData.datingPreference);
   if (targetGenders.length === 0) {
     return {
       profiles: [],
@@ -801,7 +821,7 @@ exports.getDiscoverRecommendations = onCall(async (request) => {
       limitReached: false,
       dateKey: getAsiaKolkataDateKey(),
       isUnlimited: callerIsAdmin,
-      message: "Please select Male or Female in your profile to discover compatible members.",
+      message: "Please select Male, Female, or Non-binary in your profile to discover compatible members.",
     };
   }
 
@@ -909,29 +929,51 @@ exports.getDiscoverRecommendations = onCall(async (request) => {
 
   async function scanCollection(collectionName) {
     let cursor = null;
+    let useSimplePagination = false;
     for (let page = 0; page < 3 && eligibleCandidates.length < remainingQuota * 4; page++) {
-      let q = db
-        .collection(collectionName)
-        .where("accountStatus", "==", "active")
-        .where("profileCompleted", "==", true)
-        .where("gender", "in", targetGenders)
-        .orderBy("createdAt", "desc")
-        .limit(60);
-
-      if (cursor) {
-        q = q.startAfter(cursor);
+      let snap;
+      if (!useSimplePagination) {
+        try {
+          let q = db
+            .collection(collectionName)
+            .where("accountStatus", "==", "active")
+            .where("profileCompleted", "==", true)
+            .where("gender", "in", targetGenders)
+            .orderBy("createdAt", "desc")
+            .limit(60);
+          if (cursor) {
+            q = q.startAfter(cursor);
+          }
+          snap = await q.get();
+        } catch (indexErr) {
+          logger.warn(`Discover indexed query fallback on ${collectionName}:`, indexErr?.message || indexErr);
+          useSimplePagination = true;
+          cursor = null;
+        }
       }
 
-      const snap = await q.get();
-      if (snap.empty) break;
+      if (useSimplePagination) {
+        let q = db
+          .collection(collectionName)
+          .where("profileCompleted", "==", true)
+          .limit(60);
+        if (cursor) {
+          q = q.startAfter(cursor);
+        }
+        snap = await q.get();
+      }
+
+      if (!snap || snap.empty) break;
 
       for (const doc of snap.docs) {
         const uid = doc.id;
         if (excluded.has(uid) || seenCandidateIds.has(uid)) continue;
-        const pub = sanitizePublicProfile(uid, doc.data() || {});
+        const raw = doc.data() || {};
+        if (raw.accountStatus && String(raw.accountStatus).toLowerCase() !== "active") continue;
+        const pub = sanitizePublicProfile(uid, raw);
         if (
           pub.profileCompleted &&
-          pub.profilePhotoUrls.length >= 5 &&
+          pub.profilePhotoUrls.length >= 1 &&
           pub.displayName.length > 0 &&
           pub.age >= 18 &&
           normalizeGenderCategory(pub.gender) !== null &&
@@ -956,7 +998,7 @@ exports.getDiscoverRecommendations = onCall(async (request) => {
   }
 
   // 4. Smart rotation selection (7-day new-user boost + fair mix + deduplication)
-  const selected = selectDiscoverBatch({
+  let selected = selectDiscoverBatch({
     candidates: eligibleCandidates,
     historyMap,
     alreadyShownTodaySet,
@@ -965,9 +1007,24 @@ exports.getDiscoverRecommendations = onCall(async (request) => {
     nowMs,
   });
 
-  // 5. Record impressions atomically in daily_usage & discover_history
-  if (selected.length > 0) {
-    const newIds = selected.map((p) => p.userId);
+  // If the eligible pool is small and all eligible un-acted users were already seen earlier today,
+  // allow returning those remaining eligible un-acted candidates without double-charging quota.
+  if (selected.length === 0 && eligibleCandidates.length > 0) {
+    selected = selectDiscoverBatch({
+      candidates: eligibleCandidates,
+      historyMap,
+      alreadyShownTodaySet: new Set(),
+      sessionExcludeSet: new Set(),
+      limit: remainingQuota,
+      nowMs,
+    });
+  }
+
+  // 5. Record impressions atomically in daily_usage & discover_history (only count newly shown IDs)
+  const newlyShownIds = selected
+    .map((p) => p.userId)
+    .filter((id) => !alreadyShownTodaySet.has(id));
+  if (newlyShownIds.length > 0) {
     const nowTs = admin.firestore.FieldValue.serverTimestamp();
     const batch = db.batch();
 
@@ -975,14 +1032,15 @@ exports.getDiscoverRecommendations = onCall(async (request) => {
       usageRef,
       {
         dateKey,
-        discoverImpressionsCount: admin.firestore.FieldValue.increment(newIds.length),
-        discoverShownIds: admin.firestore.FieldValue.arrayUnion(...newIds),
+        discoverImpressionsCount: admin.firestore.FieldValue.increment(newlyShownIds.length),
+        discoverShownIds: admin.firestore.FieldValue.arrayUnion(...newlyShownIds),
         updatedAt: nowTs,
       },
       { merge: true }
     );
 
     for (const p of selected) {
+      if (!newlyShownIds.includes(p.userId)) continue;
       const hRef = db.collection("users").doc(callerUid).collection("discover_history").doc(p.userId);
       const prev = historyMap.get(p.userId);
       const historyPayload = {
@@ -1000,7 +1058,7 @@ exports.getDiscoverRecommendations = onCall(async (request) => {
     await batch.commit();
   }
 
-  const newUsedToday = usedToday + selected.length;
+  const newUsedToday = usedToday + newlyShownIds.length;
   const remainingAfter = callerIsAdmin
     ? DAILY_DISCOVER_IMPRESSION_LIMIT
     : Math.max(0, DAILY_DISCOVER_IMPRESSION_LIMIT - newUsedToday);
@@ -1192,7 +1250,7 @@ exports.sendMatchRequest = onCall(async (request) => {
       id: notifRef.id,
       userId: targetUid,
       title: "New Match Request",
-      message: `${myName} sent you a match request!`,
+      message: `${myName} sent you a match request.`,
       type: "match_request",
       targetId: myUid,
       senderName: myName,
@@ -1380,6 +1438,39 @@ exports.respondToMatchRequest = onCall(async (request) => {
 
     return { status: "rejected", expiresAtMillis: nowMs + REJECTION_COOLDOWN_MS };
   });
+
+  // Reconcile any remaining pending match_request notifications from senderUid (e.g. if acted on from profile screen)
+  try {
+    const pendingNotifsSnap = await db
+      .collection("users")
+      .doc(myUid)
+      .collection("notifications")
+      .where("type", "==", "match_request")
+      .where("targetId", "==", senderUid)
+      .get();
+    if (!pendingNotifsSnap.empty) {
+      const cleanupBatch = db.batch();
+      const targetStatus = action === "accept" ? "accepted" : "rejected";
+      const nowTs = admin.firestore.FieldValue.serverTimestamp();
+      let dirty = false;
+      pendingNotifsSnap.forEach((doc) => {
+        const d = doc.data() || {};
+        if (d.actionStatus !== targetStatus || d.read !== true) {
+          cleanupBatch.set(
+            doc.ref,
+            { read: true, deliveryStatus: "read", actionStatus: targetStatus, readAt: nowTs },
+            { merge: true }
+          );
+          dirty = true;
+        }
+      });
+      if (dirty) {
+        await cleanupBatch.commit();
+      }
+    }
+  } catch (cleanupErr) {
+    logger.warn("respondToMatchRequest notification reconciliation warning:", cleanupErr?.message || cleanupErr);
+  }
 
   return response;
 });

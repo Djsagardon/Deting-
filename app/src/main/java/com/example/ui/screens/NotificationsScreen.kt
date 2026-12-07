@@ -25,6 +25,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
+import androidx.compose.ui.platform.testTag
+import com.example.data.model.MatchRequest
 import com.example.data.model.NotificationItem
 import com.example.data.repository.BondlyRepository
 import com.example.ui.components.EmptyState
@@ -46,10 +48,48 @@ fun NotificationsScreen(
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    val notifications by repository.observeNotifications().collectAsState(initial = emptyList())
+    val notificationsFlow = remember(currentUserId) { repository.observeNotifications() }
+    val pendingRequestsFlow = remember(currentUserId) { repository.observePendingIncomingMatchRequests(currentUserId) }
+    val notifications by notificationsFlow.collectAsState(initial = emptyList())
+    val pendingRequests by pendingRequestsFlow.collectAsState(initial = emptyList())
     var selectedAnnouncement by remember { mutableStateOf<NotificationItem?>(null) }
-    var processingNotifId by remember { mutableStateOf<String?>(null) }
+    var processingKey by remember { mutableStateOf<String?>(null) }
     var localActionStates by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+
+    val pendingSenderIds = remember(pendingRequests) {
+        pendingRequests.map { it.senderId }.toSet()
+    }
+
+    val pendingNotificationItems = remember(pendingRequests, notifications) {
+        pendingRequests.map { req ->
+            val matchingNotif = notifications.firstOrNull {
+                it.type == "match_request" && it.targetId == req.senderId
+            }
+            val displayName = req.senderName.ifBlank { matchingNotif?.senderName.orEmpty() }.ifBlank { "Someone" }
+            NotificationItem(
+                id = matchingNotif?.id.orEmpty(),
+                userId = currentUserId,
+                title = "New Match Request",
+                message = "$displayName sent you a match request.",
+                type = "match_request",
+                targetId = req.senderId,
+                senderName = displayName,
+                senderPhotoUrl = req.senderPhotoUrl.ifBlank { matchingNotif?.senderPhotoUrl.orEmpty() },
+                read = false,
+                delivered = true,
+                deliveryStatus = "delivered",
+                actionStatus = "pending",
+                createdAt = req.createdAt ?: matchingNotif?.createdAt
+            )
+        }
+    }
+
+    val historyNotifications = remember(notifications, pendingSenderIds) {
+        notifications.filterNot { item ->
+            item.type == "match_request" && item.targetId in pendingSenderIds &&
+                (item.actionStatus.isBlank() || item.actionStatus == "pending")
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -71,7 +111,7 @@ fun NotificationsScreen(
         },
         containerColor = CharcoalDark
     ) { innerPadding ->
-        if (notifications.isEmpty()) {
+        if (pendingNotificationItems.isEmpty() && historyNotifications.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -107,72 +147,154 @@ fun NotificationsScreen(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                itemsIndexed(
-                    items = notifications,
-                    key = { index, item ->
-                        if (item.id.isNotEmpty()) item.id
-                        else "notif_${index}_${item.createdAt?.seconds ?: System.currentTimeMillis()}"
+                if (pendingNotificationItems.isNotEmpty()) {
+                    item(key = "header_pending_requests") {
+                        Text(
+                            text = "Pending Match Requests (${pendingNotificationItems.size})",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BondlyPink,
+                            modifier = Modifier.padding(bottom = 2.dp)
+                        )
                     }
-                ) { _, item ->
-                    val effectiveActionStatus = localActionStates[item.id] ?: item.actionStatus
-                    NotificationCard(
-                        item = item,
-                        effectiveActionStatus = effectiveActionStatus,
-                        isProcessing = processingNotifId == item.id,
-                        onClick = {
-                            coroutineScope.launch {
-                                repository.markNotificationAsRead(item.id)
+
+                    itemsIndexed(
+                        items = pendingNotificationItems,
+                        key = { _, item -> "pending_req_${item.targetId}" }
+                    ) { _, item ->
+                        val itemKey = item.id.ifBlank { "req_${item.targetId}" }
+                        val effectiveActionStatus = localActionStates[itemKey] ?: "pending"
+                        NotificationCard(
+                            item = item,
+                            effectiveActionStatus = effectiveActionStatus,
+                            isProcessing = processingKey == itemKey,
+                            onClick = {
+                                if (item.id.isNotBlank()) {
+                                    coroutineScope.launch { repository.markNotificationAsRead(item.id) }
+                                }
+                                if (item.targetId.isNotEmpty()) {
+                                    onNavigateToProfile(item.targetId)
+                                }
+                            },
+                            onAcceptMatch = {
+                                if (processingKey != null) return@NotificationCard
+                                processingKey = itemKey
+                                coroutineScope.launch {
+                                    val result = repository.acceptMatchRequest(item.targetId, item.id)
+                                    result.onSuccess {
+                                        localActionStates = localActionStates + (itemKey to "accepted")
+                                        Toast.makeText(context, "Matched with ${item.senderName}!", Toast.LENGTH_SHORT).show()
+                                        onNavigateToMatches()
+                                    }.onFailure {
+                                        Toast.makeText(context, "Could not accept match: ${it.localizedMessage}", Toast.LENGTH_SHORT).show()
+                                    }
+                                    processingKey = null
+                                }
+                            },
+                            onRejectMatch = {
+                                if (processingKey != null) return@NotificationCard
+                                processingKey = itemKey
+                                coroutineScope.launch {
+                                    val result = repository.rejectMatchRequest(item.targetId, item.id)
+                                    result.onSuccess {
+                                        localActionStates = localActionStates + (itemKey to "rejected")
+                                        Toast.makeText(context, "Match request declined.", Toast.LENGTH_SHORT).show()
+                                    }.onFailure {
+                                        Toast.makeText(context, "Could not decline request: ${it.localizedMessage}", Toast.LENGTH_SHORT).show()
+                                    }
+                                    processingKey = null
+                                }
                             }
-                            when (item.type) {
-                                "match_request" -> {
-                                    if (item.targetId.isNotEmpty()) {
-                                        onNavigateToProfile(item.targetId)
+                        )
+                    }
+                }
+
+                if (historyNotifications.isNotEmpty()) {
+                    if (pendingNotificationItems.isNotEmpty()) {
+                        item(key = "header_recent_activity") {
+                            Text(
+                                text = "Recent Activity",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextMuted,
+                                modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
+                            )
+                        }
+                    }
+
+                    itemsIndexed(
+                        items = historyNotifications,
+                        key = { index, item ->
+                            if (item.id.isNotEmpty()) item.id
+                            else "notif_${index}_${item.createdAt?.seconds ?: System.currentTimeMillis()}"
+                        }
+                    ) { _, item ->
+                        val itemKey = item.id.ifBlank { "hist_${item.targetId}" }
+                        val resolvedStatus = when {
+                            localActionStates[itemKey] != null -> localActionStates[itemKey]!!
+                            item.actionStatus.isNotBlank() -> item.actionStatus
+                            item.type == "match_request" && item.targetId !in pendingSenderIds -> "resolved"
+                            else -> ""
+                        }
+                        NotificationCard(
+                            item = item,
+                            effectiveActionStatus = resolvedStatus,
+                            isProcessing = processingKey == itemKey,
+                            onClick = {
+                                if (item.id.isNotBlank()) {
+                                    coroutineScope.launch { repository.markNotificationAsRead(item.id) }
+                                }
+                                when (item.type) {
+                                    "match_request" -> {
+                                        if (item.targetId.isNotEmpty()) {
+                                            onNavigateToProfile(item.targetId)
+                                        }
+                                    }
+                                    "match", "match_accepted", "chat", "message" -> {
+                                        onNavigateToMatches()
+                                    }
+                                    "admin_announcement" -> {
+                                        selectedAnnouncement = item
+                                    }
+                                    "call", "voice_call", "video_call" -> {
+                                        onNavigateToMatches()
+                                    }
+                                    else -> {
+                                        // standard acknowledge (including match_rejected)
                                     }
                                 }
-                                "match", "match_accepted", "chat", "message" -> {
-                                    onNavigateToMatches()
+                            },
+                            onAcceptMatch = {
+                                if (processingKey != null) return@NotificationCard
+                                processingKey = itemKey
+                                coroutineScope.launch {
+                                    val result = repository.acceptMatchRequest(item.targetId, item.id)
+                                    result.onSuccess {
+                                        localActionStates = localActionStates + (itemKey to "accepted")
+                                        Toast.makeText(context, "Matched with ${item.senderName}!", Toast.LENGTH_SHORT).show()
+                                        onNavigateToMatches()
+                                    }.onFailure {
+                                        Toast.makeText(context, "Could not accept match: ${it.localizedMessage}", Toast.LENGTH_SHORT).show()
+                                    }
+                                    processingKey = null
                                 }
-                                "admin_announcement" -> {
-                                    selectedAnnouncement = item
-                                }
-                                "call", "voice_call", "video_call" -> {
-                                    onNavigateToMatches()
-                                }
-                                else -> {
-                                    // standard acknowledge (including match_rejected)
+                            },
+                            onRejectMatch = {
+                                if (processingKey != null) return@NotificationCard
+                                processingKey = itemKey
+                                coroutineScope.launch {
+                                    val result = repository.rejectMatchRequest(item.targetId, item.id)
+                                    result.onSuccess {
+                                        localActionStates = localActionStates + (itemKey to "rejected")
+                                        Toast.makeText(context, "Match request declined.", Toast.LENGTH_SHORT).show()
+                                    }.onFailure {
+                                        Toast.makeText(context, "Could not decline request: ${it.localizedMessage}", Toast.LENGTH_SHORT).show()
+                                    }
+                                    processingKey = null
                                 }
                             }
-                        },
-                        onAcceptMatch = {
-                            if (processingNotifId != null) return@NotificationCard
-                            processingNotifId = item.id
-                            coroutineScope.launch {
-                                val result = repository.acceptMatchRequest(item.targetId, item.id)
-                                result.onSuccess {
-                                    localActionStates = localActionStates + (item.id to "accepted")
-                                    Toast.makeText(context, "Matched with ${item.senderName}!", Toast.LENGTH_SHORT).show()
-                                    onNavigateToMatches()
-                                }.onFailure {
-                                    Toast.makeText(context, "Could not accept match: ${it.localizedMessage}", Toast.LENGTH_SHORT).show()
-                                }
-                                processingNotifId = null
-                            }
-                        },
-                        onRejectMatch = {
-                            if (processingNotifId != null) return@NotificationCard
-                            processingNotifId = item.id
-                            coroutineScope.launch {
-                                val result = repository.rejectMatchRequest(item.targetId, item.id)
-                                result.onSuccess {
-                                    localActionStates = localActionStates + (item.id to "rejected")
-                                    Toast.makeText(context, "Match request declined.", Toast.LENGTH_SHORT).show()
-                                }.onFailure {
-                                    Toast.makeText(context, "Could not decline request: ${it.localizedMessage}", Toast.LENGTH_SHORT).show()
-                                }
-                                processingNotifId = null
-                            }
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }
@@ -394,6 +516,22 @@ private fun NotificationCard(
                             }
                         }
                     }
+                    "resolved" -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = CharcoalCardElevated,
+                            border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.CheckCircleOutline, contentDescription = null, tint = TextMuted, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Responded", color = TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
                     else -> {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -405,7 +543,9 @@ private fun NotificationCard(
                                 shape = RoundedCornerShape(18.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = TextLightGrey),
                                 border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder),
-                                modifier = Modifier.height(38.dp),
+                                modifier = Modifier
+                                    .height(40.dp)
+                                    .testTag("reject_match_request_button"),
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp)
                             ) {
                                 Text("Reject", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
@@ -418,7 +558,9 @@ private fun NotificationCard(
                                 enabled = !isProcessing,
                                 shape = RoundedCornerShape(18.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = BondlyPink),
-                                modifier = Modifier.height(38.dp),
+                                modifier = Modifier
+                                    .height(40.dp)
+                                    .testTag("accept_match_request_button"),
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp)
                             ) {
                                 if (isProcessing) {

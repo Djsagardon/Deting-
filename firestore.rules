@@ -109,6 +109,12 @@ service cloud.firestore {
         exists(/databases/$(database)/documents/matches/$('admin_' + uidB + '_' + uidA));
     }
 
+    function hasConfirmedMatchAfter(uidA, uidB) {
+      return existsAfter(/databases/$(database)/documents/matches/$(sortedMatchId(uidA, uidB))) ||
+        existsAfter(/databases/$(database)/documents/matches/$('admin_' + uidA + '_' + uidB)) ||
+        existsAfter(/databases/$(database)/documents/matches/$('admin_' + uidB + '_' + uidA));
+    }
+
     function isBlockedPair(uidA, uidB) {
       return exists(/databases/$(database)/documents/blocks/$(uidA + '_' + uidB)) ||
         exists(/databases/$(database)/documents/blocks/$(uidB + '_' + uidA));
@@ -203,7 +209,7 @@ service cloud.firestore {
         (!('deliveryStatus' in data) || data.deliveryStatus == null ||
           data.deliveryStatus in ['saved', 'queued', 'delivered', 'read']) &&
         (!('actionStatus' in data) || data.actionStatus == null ||
-          data.actionStatus in ['pending', 'accepted', 'rejected']) &&
+          data.actionStatus in ['', 'pending', 'accepted', 'rejected']) &&
         optionalTimestamp(data, 'createdAt') &&
         optionalTimestamp(data, 'deliveredAt') &&
         optionalTimestamp(data, 'readAt');
@@ -265,8 +271,8 @@ service cloud.firestore {
       return data.user1Id is string && data.user1Id.size() >= 1 && data.user1Id.size() <= 128 &&
         data.user2Id is string && data.user2Id.size() >= 1 && data.user2Id.size() <= 128 &&
         data.user1Id != data.user2Id &&
-        data.users is list && data.users.size() == 2 &&
-        data.user1Id in data.users && data.user2Id in data.users &&
+        (!('users' in data) || (data.users is list && data.users.size() == 2 &&
+          data.user1Id in data.users && data.user2Id in data.users)) &&
         optionalString(data, 'id', 260) &&
         optionalString(data, 'user1Name', 80) &&
         optionalString(data, 'user2Name', 80) &&
@@ -538,12 +544,36 @@ service cloud.firestore {
       }
 
       // -----------------------------------------------------------------------
-      // Server-Managed Daily Quotas (Messages, Calls, Discover Impressions)
-      // Asia/Kolkata calendar-day reset — clients can READ own quota, NEVER write.
+      // Daily Quotas (Messages, Calls, Discover Impressions)
+      // Asia/Kolkata calendar-day reset — clients can READ own quota, and may
+      // ONLY monotonically increment messagesSent by +1 (up to 20) when Cloud
+      // Functions fallback is active. Cannot decrement, reset, delete, or alter
+      // call/discover quotas.
       // -----------------------------------------------------------------------
       match /daily_usage/{dateKey} {
         allow read: if isOwner(userId) || isAdmin();
-        allow write: if false;
+        allow create: if isOwner(userId) &&
+          isActiveAccount() &&
+          dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+          incoming().keys().hasOnly(['dateKey', 'messagesSent', 'connectedCallsCount', 'discoverImpressionsCount', 'updatedAt']) &&
+          incoming().dateKey == dateKey &&
+          incoming().messagesSent == 1 &&
+          (!('connectedCallsCount' in incoming()) || incoming().connectedCallsCount == 0) &&
+          (!('discoverImpressionsCount' in incoming()) || incoming().discoverImpressionsCount == 0);
+        allow update: if isOwner(userId) &&
+          isActiveAccount() &&
+          resource != null &&
+          dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['messagesSent', 'dateKey', 'updatedAt']) &&
+          (!('dateKey' in incoming()) || incoming().dateKey == dateKey) &&
+          incoming().messagesSent is int &&
+          incoming().messagesSent <= 20 &&
+          incoming().messagesSent == (
+            ('messagesSent' in existing() && existing().messagesSent is int)
+              ? existing().messagesSent + 1
+              : 1
+          );
+        allow delete: if false;
       }
 
       // -----------------------------------------------------------------------
@@ -580,19 +610,19 @@ service cloud.firestore {
                   incoming().type == 'match_request' &&
                   request.auth.uid != userId &&
                   !isBlockedPair(request.auth.uid, userId) &&
-                  exists(/databases/$(database)/documents/match_requests/$(request.auth.uid + '_' + userId))
+                  existsAfter(/databases/$(database)/documents/match_requests/$(request.auth.uid + '_' + userId))
                 ) ||
                 (
                   incoming().type == 'match_rejected' &&
                   request.auth.uid != userId &&
-                  exists(/databases/$(database)/documents/match_requests/$(userId + '_' + request.auth.uid)) &&
-                  get(/databases/$(database)/documents/match_requests/$(userId + '_' + request.auth.uid)).data.status == 'rejected'
+                  existsAfter(/databases/$(database)/documents/match_requests/$(userId + '_' + request.auth.uid)) &&
+                  getAfter(/databases/$(database)/documents/match_requests/$(userId + '_' + request.auth.uid)).data.status == 'rejected'
                 ) ||
                 (
                   incoming().type in ['match_accepted', 'match'] &&
                   (
                     isOwner(userId) ||
-                    (hasConfirmedMatch(request.auth.uid, userId) && !isBlockedPair(request.auth.uid, userId))
+                    (hasConfirmedMatchAfter(request.auth.uid, userId) && !isBlockedPair(request.auth.uid, userId))
                   )
                 ) ||
                 (
@@ -851,7 +881,7 @@ service cloud.firestore {
             (
               (request.auth.uid == existing().receiverId && incoming().status in ['accepted', 'rejected']) ||
               (request.auth.uid == existing().senderId && incoming().status == 'accepted' &&
-               hasConfirmedMatch(existing().senderId, existing().receiverId))
+               hasConfirmedMatchAfter(existing().senderId, existing().receiverId))
             )
           )
         );
@@ -923,19 +953,26 @@ service cloud.firestore {
 
       // Normal users can ONLY create a match when:
       // 1. Deterministic sorted matchId == min(u1, u2) + '_' + max(u1, u2)
-      // 2. Caller is user1Id and target is user2Id (not blocked)
-      // 3. Target user ALREADY expressed mutual interest via match_requests or likes
+      // 2. Caller is either user1Id or user2Id (not blocked)
+      // 3. The other user ALREADY expressed mutual interest via match_requests or likes
       // Verified Admins can create direct admin_${adminUid}_${targetUid} channels.
       allow create: if isValidId(matchId) &&
         isValidMatch(incoming()) &&
+        incoming().users is list &&
+        incoming().users.size() == 2 &&
+        incoming().user1Id in incoming().users &&
+        incoming().user2Id in incoming().users &&
         (
           isAdmin() ||
           (
             isActiveAccount() &&
-            incoming().user1Id == request.auth.uid &&
+            (incoming().user1Id == request.auth.uid || incoming().user2Id == request.auth.uid) &&
             matchId == sortedMatchId(incoming().user1Id, incoming().user2Id) &&
             !isBlockedPair(incoming().user1Id, incoming().user2Id) &&
-            hasMutualInterestFrom(incoming().user2Id, request.auth.uid)
+            hasMutualInterestFrom(
+              incoming().user1Id == request.auth.uid ? incoming().user2Id : incoming().user1Id,
+              request.auth.uid
+            )
           )
         );
 
@@ -954,10 +991,10 @@ service cloud.firestore {
           ]) &&
           incoming().user1Id == existing().user1Id &&
           incoming().user2Id == existing().user2Id &&
-          incoming().users == existing().users &&
+          (!('users' in existing()) || incoming().users == existing().users) &&
           (!('lastMessageSenderId' in incoming()) ||
            incoming().lastMessageSenderId == request.auth.uid ||
-           incoming().lastMessageSenderId == existing().lastMessageSenderId)
+           ('lastMessageSenderId' in existing() && incoming().lastMessageSenderId == existing().lastMessageSenderId))
         )
       );
 
@@ -988,10 +1025,23 @@ service cloud.firestore {
         // Only confirmed match participants or verified admins can read messages.
         allow read: if isAuthenticated() && (isParentMatchParticipant() || isAdmin());
 
-        // Direct client message creation is DISABLED so no client can bypass the
-        // server-enforced 20 messages/day Asia/Kolkata quota.
-        // All messages are created atomically via the trusted sendChatMessage Cloud Function (Admin SDK).
-        allow create: if false;
+        // Only confirmed, non-blocked match participants (or verified admins) can create messages,
+        // and senderId MUST match request.auth.uid (no impersonation).
+        allow create: if isValidId(messageId) &&
+          isAuthenticated() &&
+          isValidChatMessage(incoming(), matchId) &&
+          incoming().senderId == request.auth.uid &&
+          (!('deletedForEveryone' in incoming()) || incoming().deletedForEveryone == false) &&
+          (!('deletedFor' in incoming()) || incoming().deletedFor == null || incoming().deletedFor.size() == 0) &&
+          (!('status' in incoming()) || incoming().status == null || incoming().status in ['sending', 'sent']) &&
+          (
+            isAdmin() ||
+            (
+              isActiveAccount() &&
+              isParentMatchParticipant() &&
+              !isParentMatchBlocked()
+            )
+          );
 
         // Action-based message updates:
         // 1. Delivery/Seen receipts: recipient ONLY (senderId != auth.uid), status -> delivered/seen.

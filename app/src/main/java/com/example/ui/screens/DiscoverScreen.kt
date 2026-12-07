@@ -97,12 +97,12 @@ fun DiscoverScreen(
         }
     }
 
-    LaunchedEffect(currentUserId, currentUserProfile?.gender) {
+    LaunchedEffect(currentUserId, currentUserProfile?.gender, currentUserProfile?.datingPreference) {
         if (currentUserId.isNotBlank() && !currentUserProfile?.gender.isNullOrBlank()) {
             loadRecommendations(isRefresh = false)
         } else if (currentUserId.isNotBlank() && currentUserProfile != null) {
             isLoading = false
-            statusMessage = "Please set your gender (Male or Female) in your profile to discover compatible matches."
+            statusMessage = "Please set your gender (Male, Female, or Non-binary) in your profile to discover compatible matches."
         }
     }
 
@@ -111,7 +111,7 @@ fun DiscoverScreen(
             it.userId != currentUserId &&
                 it.userId !in actedIds &&
                 it.profileCompleted &&
-                it.profilePhotoUrls.size >= 5
+                it.profilePhotoUrls.isNotEmpty()
         }
     }
 

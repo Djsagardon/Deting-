@@ -66,18 +66,42 @@ test("getAsiaKolkataDateKey respects IST (UTC+05:30) midnight boundary", () => {
   assert.strictEqual(_helpers.getAsiaKolkataDateKey(new Date("2026-05-01T18:30:00Z")), "2026-05-02");
 });
 
-test("normalizeGenderCategory and getTargetGenderValues enforce strict opposite-gender matching", () => {
+test("normalizeGenderCategory and getTargetGenderValues enforce consistent Male/Female/Other policy and reject blank/unknown", () => {
   assert.strictEqual(_helpers.normalizeGenderCategory("Man"), "male");
   assert.strictEqual(_helpers.normalizeGenderCategory("male"), "male");
   assert.strictEqual(_helpers.normalizeGenderCategory("Woman"), "female");
   assert.strictEqual(_helpers.normalizeGenderCategory("female"), "female");
-  const femaleTargets = _helpers.getTargetGenderValues("male");
-  assert.ok(femaleTargets.includes("Woman") && femaleTargets.includes("Female") && femaleTargets.includes("female"));
-  assert.ok(!femaleTargets.includes("Man") && !femaleTargets.includes("Male"));
-  const maleTargets = _helpers.getTargetGenderValues("female");
-  assert.ok(maleTargets.includes("Man") && maleTargets.includes("Male") && maleTargets.includes("male"));
-  assert.ok(!maleTargets.includes("Woman") && !maleTargets.includes("Female"));
-  assert.deepStrictEqual(_helpers.getTargetGenderValues("non-binary"), []);
+  assert.strictEqual(_helpers.normalizeGenderCategory("Other"), "other");
+  assert.strictEqual(_helpers.normalizeGenderCategory("Non-binary"), "other");
+  assert.strictEqual(_helpers.normalizeGenderCategory(""), null);
+  assert.strictEqual(_helpers.normalizeGenderCategory("   "), null);
+  assert.strictEqual(_helpers.normalizeGenderCategory("unknown_value"), null);
+
+  // Male discovers eligible Female + Other (never Male)
+  const maleViewerTargets = _helpers.getTargetGenderValues("male");
+  assert.ok(maleViewerTargets.includes("Woman") && maleViewerTargets.includes("Female") && maleViewerTargets.includes("female"));
+  assert.ok(maleViewerTargets.includes("Other") && maleViewerTargets.includes("Non-binary"));
+  assert.ok(!maleViewerTargets.includes("Man") && !maleViewerTargets.includes("Male"));
+
+  // Female discovers eligible Male + Other (never Female)
+  const femaleViewerTargets = _helpers.getTargetGenderValues("female");
+  assert.ok(femaleViewerTargets.includes("Man") && femaleViewerTargets.includes("Male") && femaleViewerTargets.includes("male"));
+  assert.ok(femaleViewerTargets.includes("Other") && femaleViewerTargets.includes("Non-binary"));
+  assert.ok(!femaleViewerTargets.includes("Woman") && !femaleViewerTargets.includes("Female"));
+
+  // Other/Non-binary discovers Male + Female + Other by default, and respects explicit Women/Men preference
+  const otherDefaultTargets = _helpers.getTargetGenderValues("Non-binary", "Everyone");
+  assert.ok(otherDefaultTargets.includes("Woman") && otherDefaultTargets.includes("Man") && otherDefaultTargets.includes("Other"));
+  const otherWomenPref = _helpers.getTargetGenderValues("Other", "Women");
+  assert.ok(otherWomenPref.includes("Woman") && otherWomenPref.includes("Other"));
+  assert.ok(!otherWomenPref.includes("Man"));
+  const otherMenPref = _helpers.getTargetGenderValues("Other", "Men");
+  assert.ok(otherMenPref.includes("Man") && otherMenPref.includes("Other"));
+  assert.ok(!otherMenPref.includes("Woman"));
+
+  // Blank or unknown gender never returns targets
+  assert.deepStrictEqual(_helpers.getTargetGenderValues(""), []);
+  assert.deepStrictEqual(_helpers.getTargetGenderValues("invalid"), []);
 });
 
 test("sanitizePublicProfile strips all private contact/token fields", () => {

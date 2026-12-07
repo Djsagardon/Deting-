@@ -137,5 +137,47 @@ class BondlyUnitTest {
         val isNowCompleted2 = if (notYetCompleted) onlyFourUploaded else (onlyFourUploaded && true)
         assertFalse("Incomplete profile remains incomplete if photos < 5", isNowCompleted2)
     }
+
+    @Test
+    fun testGenderDiscoveryPolicyMaleFemaleOtherAndBlank() {
+        // Normalization: never maps blank/missing/unknown to "other"
+        assertEquals("male", com.example.util.GenderDiscoveryPolicy.normalizeGenderCategory("Man"))
+        assertEquals("male", com.example.util.GenderDiscoveryPolicy.normalizeGenderCategory("Male"))
+        assertEquals("female", com.example.util.GenderDiscoveryPolicy.normalizeGenderCategory("Woman"))
+        assertEquals("female", com.example.util.GenderDiscoveryPolicy.normalizeGenderCategory("Female"))
+        assertEquals("other", com.example.util.GenderDiscoveryPolicy.normalizeGenderCategory("Other"))
+        assertEquals("other", com.example.util.GenderDiscoveryPolicy.normalizeGenderCategory("Non-binary"))
+        assertEquals("", com.example.util.GenderDiscoveryPolicy.normalizeGenderCategory(""))
+        assertEquals("", com.example.util.GenderDiscoveryPolicy.normalizeGenderCategory(null))
+        assertEquals("", com.example.util.GenderDiscoveryPolicy.normalizeGenderCategory("unknown"))
+
+        // Male discovers Female + Other, never Male or blank
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Man", "Woman"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Male", "Non-binary"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Male", "Other"))
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Man", "Man"))
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Man", ""))
+
+        // Female discovers Male + Other, never Female or blank
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Woman", "Man"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Female", "Other"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Female", "Non-binary"))
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Woman", "Woman"))
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Woman", null))
+
+        // Other/Non-binary discovers Male + Female + Other by default, and respects explicit Women/Men preference
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Non-binary", "Woman", "Everyone"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Non-binary", "Man", "Everyone"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Non-binary", "Other", "Everyone"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Other", "Woman", "Women"))
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Other", "Man", "Women"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Other", "Man", "Men"))
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Other", "Woman", "Men"))
+
+        // Blank/unknown viewers never match anything
+        assertTrue(com.example.util.GenderDiscoveryPolicy.allowedTargetGendersFor("").isEmpty())
+        assertTrue(com.example.util.GenderDiscoveryPolicy.allowedTargetGendersFor("xyz").isEmpty())
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("", "Woman"))
+    }
 }
 
