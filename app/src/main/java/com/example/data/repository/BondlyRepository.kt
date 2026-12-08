@@ -2166,9 +2166,11 @@ class BondlyRepository(
                     }
                     val list = snapshot.documents.mapNotNull { doc ->
                         try {
-                            val req = doc.toObject(MatchRequest::class.java)
-                            req?.copy(id = req.id.ifBlank { doc.id })
-                        } catch (_: Exception) { null }
+                            MatchRequestParser.fromSnapshot(doc)
+                        } catch (e: Exception) {
+                            Log.w("BondlyRepo", "Skipping malformed match_request doc=${doc.id}: ${e.message}")
+                            null
+                        }
                     }.sortedByDescending { it.createdAt?.seconds ?: 0L }
                     trySend(list)
                 }
@@ -2179,12 +2181,22 @@ class BondlyRepository(
     fun observeMatchRequest(senderUid: String, receiverUid: String): Flow<MatchRequest?> = callbackFlow {
         val reqId = "${senderUid}_$receiverUid"
         val reg = firestore.collection("match_requests").document(reqId)
-            .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, _ ->
+            .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+                if (error != null) {
+                    Log.w("BondlyRepo", "observeMatchRequest($reqId) error: ${error.message}")
+                    return@addSnapshotListener
+                }
                 if (snapshot != null) {
                     if (snapshot.metadata.isFromCache && !NetworkConnectivityManager.isConnected()) {
                         return@addSnapshotListener
                     }
-                    trySend(snapshot.toObject(MatchRequest::class.java))
+                    val parsed = try {
+                        MatchRequestParser.fromSnapshot(snapshot)
+                    } catch (e: Exception) {
+                        Log.w("BondlyRepo", "Malformed match_request doc=$reqId: ${e.message}")
+                        null
+                    }
+                    trySend(parsed)
                 }
             }
         awaitClose { reg.remove() }
@@ -2599,7 +2611,8 @@ class BondlyRepository(
             .limit(50)
             .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
                 if (error != null) {
-                    // Fallback to fetch without order to avoid index or timestamp crashes
+                    Log.w("BondlyRepo", "observeNotifications ordered listener fallback: ${error.message}")
+                    // Fallback to fetch without order to handle legacy docs missing createdAt
                     firestore.collection("users").document(myUid)
                         .collection("notifications")
                         .limit(50)
@@ -2607,11 +2620,16 @@ class BondlyRepository(
                         .addOnSuccessListener { fallbackSnap ->
                             val safeList = fallbackSnap.documents.mapNotNull { doc ->
                                 try {
-                                    val item = doc.toObject(NotificationItem::class.java)
-                                    item?.copy(id = if (item.id.isNotEmpty()) item.id else doc.id)
-                                } catch (_: Exception) { null }
+                                    NotificationParser.fromSnapshot(doc)
+                                } catch (e: Exception) {
+                                    Log.w("BondlyRepo", "Skipping malformed notification doc=${doc.id}: ${e.message}")
+                                    null
+                                }
                             }.sortedByDescending { it.timestamp?.seconds ?: 0L }
                             trySend(safeList)
+                        }
+                        .addOnFailureListener { fallbackErr ->
+                            Log.e("BondlyRepo", "observeNotifications fallback fetch failed: ${fallbackErr.message}")
                         }
                     return@addSnapshotListener
                 }
@@ -2623,9 +2641,11 @@ class BondlyRepository(
                     }
                     val list = snapshot.documents.mapNotNull { doc ->
                         try {
-                            val item = doc.toObject(NotificationItem::class.java)
-                            item?.copy(id = if (item.id.isNotEmpty()) item.id else doc.id)
-                        } catch (_: Exception) { null }
+                            NotificationParser.fromSnapshot(doc)
+                        } catch (e: Exception) {
+                            Log.w("BondlyRepo", "Skipping malformed notification doc=${doc.id}: ${e.message}")
+                            null
+                        }
                     }
                     trySend(list)
                 }
@@ -2725,23 +2745,36 @@ class BondlyRepository(
             return@callbackFlow
         }
 
+        val dispatchedNotificationIds = mutableSetOf<String>()
+
         val listener = firestore.collection("users").document(myUid)
             .collection("notifications")
             .whereEqualTo("read", false)
-            .limit(20)
+            .limit(50)
             .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
-                if (error != null || snapshot == null) return@addSnapshotListener
+                if (error != null) {
+                    Log.w("BondlyRepo", "observeLiveIncomingNotifications error: ${error.message}")
+                    return@addSnapshotListener
+                }
+                if (snapshot == null) return@addSnapshotListener
                 if (snapshot.metadata.isFromCache && !NetworkConnectivityManager.isConnected()) {
                     return@addSnapshotListener
                 }
                 for (change in snapshot.documentChanges) {
                     if (change.type == DocumentChange.Type.ADDED) {
-                        val notif = change.document.toObject(NotificationItem::class.java)
-                        val safeNotif = notif.copy(
-                            id = if (notif.id.isNotEmpty()) notif.id else change.document.id
-                        )
-                        if (!safeNotif.isDelivered && !safeNotif.read) {
-                            trySend(safeNotif)
+                        val safeNotif = try {
+                            NotificationParser.fromSnapshot(change.document)
+                        } catch (e: Exception) {
+                            Log.w(
+                                "BondlyRepo",
+                                "Skipping malformed incoming notification doc=${change.document.id}: ${e.message}"
+                            )
+                            null
+                        } ?: continue
+
+                        val notifId = safeNotif.id.ifBlank { change.document.id }
+                        if (!safeNotif.isDelivered && !safeNotif.read && dispatchedNotificationIds.add(notifId)) {
+                            trySend(safeNotif.copy(id = notifId))
                         }
                     }
                 }
@@ -2976,12 +3009,23 @@ class BondlyRepository(
         val reg = firestore.collection("calls")
             .whereEqualTo("receiverUid", myUid)
             .whereEqualTo("status", "ringing")
-            .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, _ ->
+            .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+                if (error != null) {
+                    Log.w("BondlyRepo", "observeIncomingCalls error: ${error.message}")
+                    return@addSnapshotListener
+                }
                 if (snapshot != null) {
                     if (snapshot.metadata.isFromCache && !NetworkConnectivityManager.isConnected()) {
                         return@addSnapshotListener
                     }
-                    val call = snapshot.documents.mapNotNull { it.toObject(CallSession::class.java) }.firstOrNull()
+                    val call = snapshot.documents.mapNotNull { doc ->
+                        try {
+                            doc.toObject(CallSession::class.java)
+                        } catch (e: Exception) {
+                            Log.w("BondlyRepo", "Skipping malformed call doc=${doc.id}: ${e.message}")
+                            null
+                        }
+                    }.firstOrNull()
                     trySend(call)
                 }
             }

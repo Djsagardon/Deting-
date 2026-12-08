@@ -254,18 +254,29 @@ private fun AuthenticatedAppContent(
             com.example.service.BondlyNotificationManager.createNotificationChannels(context)
             try {
                 repository.observeLiveIncomingNotifications(currentUserId).collect { notif ->
-                    com.example.service.BondlyNotificationManager.showSystemNotification(
-                        context = context,
-                        title = notif.title,
-                        message = notif.message,
-                        type = notif.type,
-                        targetId = notif.targetId,
-                        senderName = notif.senderName
-                    )
-                    repository.markNotificationAsDelivered(notif.id, currentUserId)
+                    try {
+                        com.example.service.BondlyNotificationManager.showSystemNotification(
+                            context = context,
+                            title = notif.title,
+                            message = notif.message,
+                            type = notif.type,
+                            targetId = notif.targetId,
+                            senderName = notif.senderName,
+                            notificationIdKey = notif.id
+                        )
+                        if (notif.id.isNotBlank()) {
+                            repository.markNotificationAsDelivered(notif.id, currentUserId)
+                        }
+                    } catch (itemErr: Exception) {
+                        android.util.Log.e(
+                            "BondlyApp",
+                            "Failed to process incoming notification id=${notif.id}: ${itemErr.message}",
+                            itemErr
+                        )
+                    }
                 }
             } catch (e: Exception) {
-                android.util.Log.e("BondlyApp", "Live notification listener error: ${e.message}")
+                android.util.Log.e("BondlyApp", "Live notification listener error: ${e.message}", e)
             }
         }
     }

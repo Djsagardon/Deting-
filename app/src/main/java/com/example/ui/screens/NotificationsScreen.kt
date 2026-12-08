@@ -56,14 +56,18 @@ fun NotificationsScreen(
     var processingKey by remember { mutableStateOf<String?>(null) }
     var localActionStates by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
 
-    val pendingSenderIds = remember(pendingRequests) {
-        pendingRequests.map { it.senderId }.toSet()
+    val uniquePendingRequests = remember(pendingRequests) {
+        pendingRequests.distinctBy { it.senderId.ifBlank { it.id } }
     }
 
-    val pendingNotificationItems = remember(pendingRequests, notifications) {
-        pendingRequests.map { req ->
+    val pendingSenderIds = remember(uniquePendingRequests) {
+        uniquePendingRequests.mapNotNull { it.senderId.takeIf { id -> id.isNotBlank() } }.toSet()
+    }
+
+    val pendingNotificationItems = remember(uniquePendingRequests, notifications) {
+        uniquePendingRequests.map { req ->
             val matchingNotif = notifications.firstOrNull {
-                it.type == "match_request" && it.targetId == req.senderId
+                it.type == "match_request" && it.targetId.isNotBlank() && it.targetId == req.senderId
             }
             val displayName = req.senderName.ifBlank { matchingNotif?.senderName.orEmpty() }.ifBlank { "Someone" }
             NotificationItem(
@@ -160,7 +164,7 @@ fun NotificationsScreen(
 
                     itemsIndexed(
                         items = pendingNotificationItems,
-                        key = { _, item -> "pending_req_${item.targetId}" }
+                        key = { index, item -> "pending_req_${index}_${item.targetId.ifBlank { item.id }}" }
                     ) { _, item ->
                         val itemKey = item.id.ifBlank { "req_${item.targetId}" }
                         val effectiveActionStatus = localActionStates[itemKey] ?: "pending"
@@ -225,8 +229,7 @@ fun NotificationsScreen(
                     itemsIndexed(
                         items = historyNotifications,
                         key = { index, item ->
-                            if (item.id.isNotEmpty()) item.id
-                            else "notif_${index}_${item.createdAt?.seconds ?: System.currentTimeMillis()}"
+                            "hist_${index}_${item.id.ifBlank { "noid" }}"
                         }
                     ) { _, item ->
                         val itemKey = item.id.ifBlank { "hist_${item.targetId}" }
@@ -333,7 +336,7 @@ fun NotificationsScreen(
                         }
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = announcement.title,
+                            text = announcement.title.ifBlank { "Official Bondly Announcement" },
                             fontSize = 17.sp,
                             fontWeight = FontWeight.Bold,
                             color = TextWhite,
@@ -341,7 +344,7 @@ fun NotificationsScreen(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = announcement.body,
+                            text = announcement.body.ifBlank { "No additional details provided." },
                             fontSize = 14.sp,
                             color = TextLightGrey,
                             textAlign = TextAlign.Center,
@@ -445,7 +448,7 @@ private fun NotificationCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = item.title,
+                            text = item.title.ifBlank { "Bondly Notification" },
                             fontSize = 15.sp,
                             fontWeight = if (!item.isRead) FontWeight.Bold else FontWeight.SemiBold,
                             color = if (item.type == "admin_announcement") Color(0xFFFFD700) else TextWhite
@@ -464,7 +467,7 @@ private fun NotificationCard(
                     Spacer(modifier = Modifier.height(4.dp))
 
                     Text(
-                        text = item.body,
+                        text = item.body.ifBlank { "Tap to view details." },
                         fontSize = 13.sp,
                         color = TextLightGrey,
                         lineHeight = 18.sp

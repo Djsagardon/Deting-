@@ -1,6 +1,7 @@
 package com.example.data.model
 
 import com.google.firebase.Timestamp
+import com.google.firebase.firestore.Exclude
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
 
@@ -40,19 +41,19 @@ data class UserProfile(
     @ServerTimestamp val updatedAt: Timestamp? = null,
     @ServerTimestamp val lastActiveAt: Timestamp? = null
 ) {
-    val isAdmin: Boolean get() = role == "admin"
-    val isExclusiveAccount: Boolean get() = role == "admin"
-    val effectiveMemberId: String get() = when {
+    @get:Exclude val isAdmin: Boolean get() = role == "admin"
+    @get:Exclude val isExclusiveAccount: Boolean get() = role == "admin"
+    @get:Exclude val effectiveMemberId: String get() = when {
         memberId.isNotBlank() -> memberId
         publicUserId.isNotBlank() -> publicUserId
         else -> ""
     }
-    val isCurrentlyOnline: Boolean get() = isOnline && (lastActiveAt == null || (System.currentTimeMillis() - lastActiveAt.toDate().time) < 90_000L)
+    @get:Exclude val isCurrentlyOnline: Boolean get() = isOnline && (lastActiveAt == null || (System.currentTimeMillis() - lastActiveAt.toDate().time) < 90_000L)
     fun isVisibleOnlineTo(viewerIsAdmin: Boolean = false): Boolean {
         if (!viewerIsAdmin && !showOnlineStatus) return false
         return isCurrentlyOnline
     }
-    val mobileNumber: String get() = maskedMobileNumber
+    @get:Exclude val mobileNumber: String get() = maskedMobileNumber
 }
 
 sealed class UserProfileState {
@@ -103,7 +104,7 @@ data class CallSession(
     @ServerTimestamp val connectedAt: Timestamp? = null,
     @ServerTimestamp val endedAt: Timestamp? = null
 ) {
-    val startedAt: Timestamp? get() = createdAt
+    @get:Exclude val startedAt: Timestamp? get() = createdAt
 }
 
 @IgnoreExtraProperties
@@ -206,7 +207,7 @@ data class Report(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
-    val reportId: String get() = id
+    @get:Exclude val reportId: String get() = id
 }
 
 @IgnoreExtraProperties
@@ -227,10 +228,10 @@ data class NotificationItem(
     @ServerTimestamp val deliveredAt: Timestamp? = null,
     @ServerTimestamp val readAt: Timestamp? = null
 ) {
-    val isRead: Boolean get() = read
-    val isDelivered: Boolean get() = delivered || deliveryStatus == "delivered" || read
-    val timestamp: Timestamp? get() = createdAt
-    val body: String get() = message
+    @get:Exclude val isRead: Boolean get() = read
+    @get:Exclude val isDelivered: Boolean get() = delivered || deliveryStatus == "delivered" || read
+    @get:Exclude val timestamp: Timestamp? get() = createdAt
+    @get:Exclude val body: String get() = message
 }
 
 data class AdminMessageDeliveryReport(
@@ -259,12 +260,12 @@ data class PublicUserIndex(
     val isOnline: Boolean = false,
     val lastActiveAt: Timestamp? = null
 ) {
-    val displayMemberId: String get() = when {
+    @get:Exclude val displayMemberId: String get() = when {
         memberId.isNotBlank() -> memberId
         publicUserId.isNotBlank() -> publicUserId
         else -> ""
     }
-    val isCurrentlyOnline: Boolean get() = isOnline && (lastActiveAt == null || (System.currentTimeMillis() - lastActiveAt.toDate().time) < 120_000L)
+    @get:Exclude val isCurrentlyOnline: Boolean get() = isOnline && (lastActiveAt == null || (System.currentTimeMillis() - lastActiveAt.toDate().time) < 120_000L)
 }
 
 @IgnoreExtraProperties

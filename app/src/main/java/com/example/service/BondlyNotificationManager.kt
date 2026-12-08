@@ -21,14 +21,17 @@ object BondlyNotificationManager {
     const val CHANNEL_MATCHES = "bondly_matches_channel"
     const val CHANNEL_MESSAGES = "bondly_messages_channel"
     const val CHANNEL_ANNOUNCEMENTS = "bondly_announcements_channel"
+    // Matches Cloud Functions resolveChannelId() default channel for background FCM pushes
+    const val CHANNEL_GENERAL = "bondly_general_channel"
 
     /**
-     * Initializes notification channels on Android O+.
+     * Initializes all Android O+ notification channels idempotently.
      */
     fun createNotificationChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                ?: return
+            val notificationManager =
+                context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return
 
             val callChannel = NotificationChannel(
                 CHANNEL_CALLS,
@@ -44,7 +47,7 @@ object BondlyNotificationManager {
                 "Matches & Requests",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "New matches and like requests"
+                description = "New matches and match requests"
                 enableVibration(true)
             }
 
@@ -66,9 +69,37 @@ object BondlyNotificationManager {
                 enableVibration(true)
             }
 
+            val generalChannel = NotificationChannel(
+                CHANNEL_GENERAL,
+                "General & Community Updates",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Official Bondly announcements and account notifications"
+                enableVibration(true)
+            }
+
             notificationManager.createNotificationChannels(
-                listOf(callChannel, matchChannel, messageChannel, announcementChannel)
+                listOf(
+                    callChannel,
+                    matchChannel,
+                    messageChannel,
+                    announcementChannel,
+                    generalChannel
+                )
             )
+        }
+    }
+
+    /**
+     * Resolves the Android notification channel for a Bondly notification type.
+     */
+    fun resolveChannelId(type: String): String {
+        return when (type.trim().lowercase()) {
+            "call", "voice_call", "video_call" -> CHANNEL_CALLS
+            "match_request", "match", "match_accepted", "match_rejected" -> CHANNEL_MATCHES
+            "chat", "message" -> CHANNEL_MESSAGES
+            "admin_announcement" -> CHANNEL_ANNOUNCEMENTS
+            else -> CHANNEL_GENERAL
         }
     }
 
@@ -81,78 +112,88 @@ object BondlyNotificationManager {
         message: String,
         type: String,
         targetId: String = "",
-        senderName: String = ""
+        senderName: String = "",
+        notificationIdKey: String = ""
     ) {
         try {
-            createNotificationChannels(context)
+            val appContext = context.applicationContext ?: context
+            createNotificationChannels(appContext)
 
-            val managerCompat = NotificationManagerCompat.from(context)
+            val managerCompat = NotificationManagerCompat.from(appContext)
             if (!managerCompat.areNotificationsEnabled()) {
                 Log.w(TAG, "Notification permission is not granted by user.")
                 return
             }
 
-            val channelId = when (type) {
-                "call", "voice_call", "video_call" -> CHANNEL_CALLS
-                "match_request", "match", "match_accepted", "match_rejected" -> CHANNEL_MATCHES
-                "chat", "message" -> CHANNEL_MESSAGES
-                else -> CHANNEL_ANNOUNCEMENTS
-            }
+            val safeType = type.trim().ifBlank { "system" }
+            val safeTitle = title.trim().ifBlank { "Bondly" }
+            val safeMessage = message.trim().ifBlank { "You have a new notification." }
+            val safeTargetId = targetId.trim()
+            val safeSenderName = senderName.trim()
+            val channelId = resolveChannelId(safeType)
+            val isCall = safeType in setOf("call", "voice_call", "video_call")
 
-            val intent = Intent(context, MainActivity::class.java).apply {
+            val intent = Intent(appContext, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                putExtra("notification_type", type)
-                putExtra("target_id", targetId)
-                putExtra("sender_name", senderName)
+                putExtra("notification_type", safeType)
+                putExtra("target_id", safeTargetId)
+                putExtra("sender_name", safeSenderName)
             }
 
-            val requestCode = (title.hashCode() + targetId.hashCode() + System.currentTimeMillis().toInt()) and 0x7FFFFFFF
+            val idSeed = notificationIdKey.trim().ifBlank {
+                "${safeType}_${safeTargetId}_${safeTitle}_${System.currentTimeMillis()}"
+            }
+            val notificationId = ((idSeed.hashCode() and 0x7FFFFFFF) % 900_000) + 1_000
+            val requestCode = notificationId
+
             val pendingIntent = PendingIntent.getActivity(
-                context,
+                appContext,
                 requestCode,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val soundUri = RingtoneManager.getDefaultUri(
-                if (type in listOf("call", "voice_call", "video_call")) RingtoneManager.TYPE_RINGTONE
-                else RingtoneManager.TYPE_NOTIFICATION
-            )
+            val soundUri = try {
+                RingtoneManager.getDefaultUri(
+                    if (isCall) RingtoneManager.TYPE_RINGTONE
+                    else RingtoneManager.TYPE_NOTIFICATION
+                )
+            } catch (_: Exception) {
+                null
+            }
 
-            val builder = NotificationCompat.Builder(context, channelId)
-                .setSmallIcon(R.drawable.bondly_logo)
-                .setContentTitle(title)
-                .setContentText(message)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            val builder = NotificationCompat.Builder(appContext, channelId)
+                .setSmallIcon(R.drawable.ic_bondly_notification)
+                .setContentTitle(safeTitle)
+                .setContentText(safeMessage)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(safeMessage))
                 .setAutoCancel(true)
-                .setSound(soundUri)
                 .setContentIntent(pendingIntent)
                 .setPriority(
-                    if (type in listOf("call", "voice_call", "video_call", "match_request", "admin_announcement"))
+                    if (isCall || safeType in setOf("match_request", "admin_announcement")) {
                         NotificationCompat.PRIORITY_HIGH
-                    else NotificationCompat.PRIORITY_DEFAULT
+                    } else {
+                        NotificationCompat.PRIORITY_DEFAULT
+                    }
                 )
 
-            if (type in listOf("call", "voice_call", "video_call")) {
+            if (soundUri != null) {
+                builder.setSound(soundUri)
+            }
+
+            if (isCall) {
                 builder.setCategory(NotificationCompat.CATEGORY_CALL)
                 builder.setOngoing(true)
-            } else if (type == "admin_announcement") {
+            } else if (safeType == "admin_announcement") {
                 builder.setCategory(NotificationCompat.CATEGORY_MESSAGE)
             }
 
-            val notificationId = if (targetId.isNotEmpty()) {
-                (targetId.hashCode() and 0x7FFFFFFF) % 100000 + 1000
-            } else {
-                (System.currentTimeMillis() % 100000).toInt()
-            }
-
             managerCompat.notify(notificationId, builder.build())
-            Log.d(TAG, "System notification posted: '$title' [ID: $notificationId, Channel: $channelId]")
-
+            Log.d(TAG, "System notification posted: '$safeTitle' [ID: $notificationId, Channel: $channelId]")
         } catch (e: SecurityException) {
             Log.w(TAG, "SecurityException posting notification: ${e.message}")
-        } catch (e: Exception) {
-            Log.e(TAG, "Error posting notification: ${e.message}", e)
+        } catch (e: RuntimeException) {
+            Log.e(TAG, "RuntimeException posting notification: ${e.message}", e)
         }
     }
 }

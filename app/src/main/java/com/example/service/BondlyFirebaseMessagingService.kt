@@ -1,37 +1,38 @@
 package com.example.service
 
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.content.Context
-import android.content.Intent
-import android.media.RingtoneManager
-import android.os.Build
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
-import com.example.MainActivity
-import com.example.R
+import android.util.Log
 import com.example.data.repository.BondlyRepository
+import com.example.util.NetworkConnectivityManager
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class BondlyFirebaseMessagingService : FirebaseMessagingService() {
 
     private val repository by lazy { BondlyRepository() }
-    private val serviceScope = CoroutineScope(Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Unhandled error in BondlyFirebaseMessagingService: ${throwable.message}", throwable)
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
     companion object {
-        const val CHANNEL_CALLS = "bondly_calls_channel"
-        const val CHANNEL_MATCHES = "bondly_matches_channel"
-        const val CHANNEL_MESSAGES = "bondly_messages_channel"
-        const val CHANNEL_ANNOUNCEMENTS = "bondly_announcements_channel"
+        private const val TAG = "BondlyFCMService"
+        const val CHANNEL_CALLS = BondlyNotificationManager.CHANNEL_CALLS
+        const val CHANNEL_MATCHES = BondlyNotificationManager.CHANNEL_MATCHES
+        const val CHANNEL_MESSAGES = BondlyNotificationManager.CHANNEL_MESSAGES
+        const val CHANNEL_ANNOUNCEMENTS = BondlyNotificationManager.CHANNEL_ANNOUNCEMENTS
+        const val CHANNEL_GENERAL = BondlyNotificationManager.CHANNEL_GENERAL
     }
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
+        if (token.isBlank()) return
+        NetworkConnectivityManager.initialize(applicationContext)
         serviceScope.launch {
             repository.registerFcmToken(token)
         }
@@ -43,119 +44,32 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
         val data = remoteMessage.data
         val notification = remoteMessage.notification
 
-        val title = data["title"] ?: notification?.title ?: "Bondly"
-        val body = data["body"] ?: data["message"] ?: notification?.body ?: "New notification"
-        val type = data["type"] ?: "system"
-        val targetId = data["targetId"] ?: ""
-        val senderName = data["senderName"] ?: ""
+        val title = data["title"]?.takeIf { it.isNotBlank() }
+            ?: notification?.title?.takeIf { it.isNotBlank() }
+            ?: "Bondly"
+        val body = data["body"]?.takeIf { it.isNotBlank() }
+            ?: data["message"]?.takeIf { it.isNotBlank() }
+            ?: notification?.body?.takeIf { it.isNotBlank() }
+            ?: "You have a new notification."
+        val type = data["type"]?.takeIf { it.isNotBlank() } ?: "system"
+        val targetId = data["targetId"].orEmpty()
+        val senderName = data["senderName"].orEmpty()
+        val notificationIdKey = data["notificationId"]?.takeIf { it.isNotBlank() }
+            ?: remoteMessage.messageId.orEmpty()
 
-        sendPushNotification(title, body, type, targetId, senderName)
+        BondlyNotificationManager.showSystemNotification(
+            context = applicationContext,
+            title = title,
+            message = body,
+            type = type,
+            targetId = targetId,
+            senderName = senderName,
+            notificationIdKey = notificationIdKey
+        )
     }
 
-    private fun sendPushNotification(
-        title: String,
-        body: String,
-        type: String,
-        targetId: String,
-        senderName: String
-    ) {
-        val channelId = when (type) {
-            "call", "voice_call", "video_call" -> CHANNEL_CALLS
-            "match_request", "match", "match_accepted" -> CHANNEL_MATCHES
-            "chat", "message" -> CHANNEL_MESSAGES
-            else -> CHANNEL_ANNOUNCEMENTS
-        }
-
-        createNotificationChannels()
-
-        val intent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra("notification_type", type)
-            putExtra("target_id", targetId)
-            putExtra("sender_name", senderName)
-        }
-
-        val pendingIntent = PendingIntent.getActivity(
-            this,
-            (System.currentTimeMillis() % 10000).toInt(),
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val soundUri = RingtoneManager.getDefaultUri(
-            if (type in listOf("call", "voice_call", "video_call")) RingtoneManager.TYPE_RINGTONE
-            else RingtoneManager.TYPE_NOTIFICATION
-        )
-
-        val builder = NotificationCompat.Builder(this, channelId)
-            .setSmallIcon(R.drawable.bondly_logo)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setAutoCancel(true)
-            .setSound(soundUri)
-            .setContentIntent(pendingIntent)
-            .setPriority(
-                if (type in listOf("call", "voice_call", "video_call", "match_request"))
-                    NotificationCompat.PRIORITY_MAX
-                else NotificationCompat.PRIORITY_HIGH
-            )
-
-        if (type in listOf("call", "voice_call", "video_call")) {
-            builder.setCategory(NotificationCompat.CATEGORY_CALL)
-            builder.setOngoing(true)
-        }
-
-        try {
-            val notificationManager = NotificationManagerCompat.from(this)
-            val notificationId = (System.currentTimeMillis() % 100000).toInt()
-            notificationManager.notify(notificationId, builder.build())
-        } catch (_: SecurityException) {
-            // Handled when notification permission is not granted
-        }
-    }
-
-    private fun createNotificationChannels() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-            val callChannel = NotificationChannel(
-                CHANNEL_CALLS,
-                "Calls & Urgent Alerts",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Incoming voice and video call alerts"
-                enableVibration(true)
-            }
-
-            val matchChannel = NotificationChannel(
-                CHANNEL_MATCHES,
-                "Matches & Requests",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "New matches and like requests"
-                enableVibration(true)
-            }
-
-            val messageChannel = NotificationChannel(
-                CHANNEL_MESSAGES,
-                "Chat Messages",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Incoming chat messages from matches"
-                enableVibration(true)
-            }
-
-            val announcementChannel = NotificationChannel(
-                CHANNEL_ANNOUNCEMENTS,
-                "Announcements & System",
-                NotificationManager.IMPORTANCE_DEFAULT
-            ).apply {
-                description = "Official announcements and safety alerts"
-            }
-
-            notificationManager.createNotificationChannels(
-                listOf(callChannel, matchChannel, messageChannel, announcementChannel)
-            )
-        }
+    override fun onDestroy() {
+        serviceScope.cancel()
+        super.onDestroy()
     }
 }
