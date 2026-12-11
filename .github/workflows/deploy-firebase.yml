@@ -1,0 +1,172 @@
+name: Deploy Bondly Firebase
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_rules:
+        description: 'Deploy Firestore Security Rules (Free Spark Plan)'
+        required: true
+        default: true
+        type: boolean
+      deploy_indexes:
+        description: 'Deploy Firestore Indexes (Free Spark Plan)'
+        required: true
+        default: true
+        type: boolean
+      deploy_functions:
+        description: 'Deploy Cloud Functions Gen 2 (OPTIONAL — Requires Firebase Blaze Plan)'
+        required: true
+        default: false
+        type: boolean
+      dry_run:
+        description: 'Dry run only (validate configs & run emulator tests without deploying)'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bondly-firebase-deploy
+  cancel-in-progress: false
+
+jobs:
+  validate-and-deploy:
+    name: Test Rules & Deploy to dating-buddy-b3581
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up JDK 21 (Required by Firestore Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Validate Firebase Configuration Files
+        run: |
+          python3 -c '
+          import json, sys
+
+          with open(".firebaserc", "r") as f:
+              rc = json.load(f)
+          default_proj = rc.get("projects", {}).get("default", "")
+          assert default_proj == "dating-buddy-b3581", f"Expected dating-buddy-b3581 in .firebaserc, got {default_proj}"
+
+          with open("firebase.json", "r") as f:
+              fb = json.load(f)
+          assert fb.get("firestore", {}).get("rules") == "firestore.rules"
+          assert fb.get("firestore", {}).get("indexes") == "firestore.indexes.json"
+
+          with open("firestore.indexes.json", "r") as f:
+              idx = json.load(f)
+          assert isinstance(idx.get("indexes"), list) and len(idx["indexes"]) >= 14
+
+          print(f"Validated .firebaserc ({default_proj}), firebase.json, and {len(idx[\"indexes\"])} Firestore indexes.")
+          '
+
+      - name: Install Firebase CLI & Rules Unit Testing (Temporary Tooling Dir)
+        run: |
+          mkdir -p "$RUNNER_TEMP/fb-tools"
+          npm --prefix "$RUNNER_TEMP/fb-tools" install --no-audit --no-fund firebase-tools @firebase/rules-unit-testing
+          echo "$RUNNER_TEMP/fb-tools/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "NODE_PATH=$RUNNER_TEMP/fb-tools/node_modules" >> "$GITHUB_ENV"
+
+      - name: Run Firestore Security Rules Emulator Test Suite
+        run: |
+          firebase emulators:exec --only firestore --project demo-no-project \
+            "FIRESTORE_EMULATOR_HOST=127.0.0.1:8085 node --test firestore.test.js"
+
+      - name: Authenticate Service Account for dating-buddy-b3581
+        if: ${{ !inputs.dry_run }}
+        env:
+          FIREBASE_SA_SECRET: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581 }}
+        run: |
+          if [ -z "$FIREBASE_SA_SECRET" ]; then
+            echo "::error::Missing GitHub Secret 'FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581'."
+            echo "Add your dating-buddy-b3581 Google Cloud service account JSON under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          SA_FILE="$RUNNER_TEMP/firebase-service-account.json"
+          FIRST_CHAR=$(printf '%s' "$FIREBASE_SA_SECRET" | tr -d '[:space:]' | head -c 1)
+          if [ "$FIRST_CHAR" = "{" ]; then
+            printf '%s\n' "$FIREBASE_SA_SECRET" > "$SA_FILE"
+          else
+            printf '%s' "$FIREBASE_SA_SECRET" | base64 -d > "$SA_FILE"
+          fi
+          chmod 600 "$SA_FILE"
+
+          python3 -c '
+          import json, os, sys
+          sa_path = os.path.join(os.environ["RUNNER_TEMP"], "firebase-service-account.json")
+          with open(sa_path, "r") as f:
+              sa = json.load(f)
+          proj = sa.get("project_id", "")
+          email = sa.get("client_email", "")
+          if proj != "dating-buddy-b3581":
+              print(f"::error::Service account belongs to project \"{proj}\", expected \"dating-buddy-b3581\". Aborting deploy.")
+              sys.exit(1)
+          if not sa.get("private_key") or not email:
+              print("::error::Service account JSON is missing required fields (client_email / private_key).")
+              sys.exit(1)
+          print(f"Verified service account for project: {proj} (account: {email})")
+          '
+
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$SA_FILE" >> "$GITHUB_ENV"
+
+      - name: Install Cloud Functions Dependencies (Only When Blaze Functions Deploy Selected)
+        if: ${{ !inputs.dry_run && inputs.deploy_functions }}
+        run: |
+          cd functions
+          npm ci || npm install --no-audit --no-fund
+
+      - name: Deploy Selected Firebase Components to dating-buddy-b3581
+        if: ${{ !inputs.dry_run }}
+        run: |
+          TARGETS=()
+          if [ "${{ inputs.deploy_rules }}" = "true" ]; then
+            TARGETS+=("firestore:rules")
+          fi
+          if [ "${{ inputs.deploy_indexes }}" = "true" ]; then
+            TARGETS+=("firestore:indexes")
+          fi
+          if [ "${{ inputs.deploy_functions }}" = "true" ]; then
+            TARGETS+=("functions")
+          fi
+
+          if [ ${#TARGETS[@]} -eq 0 ]; then
+            echo "::warning::No Firebase components selected for deployment."
+            exit 0
+          fi
+
+          ONLY_ARG=$(IFS=,; echo "${TARGETS[*]}")
+          echo "Deploying to dating-buddy-b3581: --only $ONLY_ARG"
+          firebase deploy \
+            --project dating-buddy-b3581 \
+            --only "$ONLY_ARG" \
+            --non-interactive
+
+          {
+            echo "### Firebase Deployment Summary"
+            echo "- **Project:** \`dating-buddy-b3581\`"
+            echo "- **Deployed Targets:** \`$ONLY_ARG\`"
+            echo "- **Rules Emulator Suite:** Passed before deployment"
+            echo "- **Existing Users & Production Data:** Untouched / Preserved"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup Temporary Service Account Credentials
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/firebase-service-account.json"

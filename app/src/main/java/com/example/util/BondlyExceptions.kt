@@ -105,3 +105,86 @@ object BondlyErrorClassifier {
         }
     }
 }
+
+/**
+ * Determines whether a FirebaseFunctionsException represents a genuine server-side business rule
+ * rejection (which should be surfaced directly to the user) versus an undeployed/unreachable
+ * Cloud Function transport error (which must fall back to the verified Firestore path).
+ *
+ * Specifically: an undeployed Cloud Function returns HTTP 404, which the Firebase Functions
+ * Android SDK surfaces as FirebaseFunctionsException(code = Code.NOT_FOUND, message = "NOT_FOUND").
+ */
+object BondlyCallableFallbackPolicy {
+
+    private val RAW_TRANSPORT_MESSAGES = setOf(
+        "NOT_FOUND",
+        "UNIMPLEMENTED",
+        "UNAVAILABLE",
+        "INTERNAL",
+        "UNKNOWN",
+        "DEADLINE_EXCEEDED",
+        "PERMISSION_DENIED",
+        "FAILED_PRECONDITION"
+    )
+
+    fun isUndeployedOrTransportError(code: FirebaseFunctionsException.Code, message: String?): Boolean {
+        val trimmed = message?.trim().orEmpty()
+        if (code == FirebaseFunctionsException.Code.NOT_FOUND ||
+            code == FirebaseFunctionsException.Code.UNIMPLEMENTED ||
+            code == FirebaseFunctionsException.Code.UNAVAILABLE ||
+            code == FirebaseFunctionsException.Code.INTERNAL ||
+            code == FirebaseFunctionsException.Code.UNKNOWN ||
+            code == FirebaseFunctionsException.Code.DEADLINE_EXCEEDED
+        ) {
+            return true
+        }
+        if (trimmed.isEmpty() || trimmed.uppercase() in RAW_TRANSPORT_MESSAGES) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Returns true ONLY when a deployed Cloud Function returned an explicit business validation
+     * error message (e.g., blocked user, already matched, quota reached) that should be returned
+     * immediately without falling back to Firestore.
+     */
+    fun shouldSurfaceBusinessError(code: FirebaseFunctionsException.Code, message: String?): Boolean {
+        if (isUndeployedOrTransportError(code, message)) return false
+        return code == FirebaseFunctionsException.Code.ALREADY_EXISTS ||
+            code == FirebaseFunctionsException.Code.FAILED_PRECONDITION ||
+            code == FirebaseFunctionsException.Code.PERMISSION_DENIED ||
+            code == FirebaseFunctionsException.Code.INVALID_ARGUMENT ||
+            code == FirebaseFunctionsException.Code.RESOURCE_EXHAUSTED
+    }
+}
+
+/**
+ * Pure deterministic helpers for canonical Bondly match/request document IDs and schema-bounded
+ * participant display snapshots.
+ */
+object BondlyMatchKeyHelper {
+
+    fun canonicalMatchId(uidA: String, uidB: String): String {
+        val a = uidA.trim()
+        val b = uidB.trim()
+        return if (a < b) "${a}_$b" else "${b}_$a"
+    }
+
+    fun canonicalRequestId(senderUid: String, receiverUid: String): String {
+        return "${senderUid.trim()}_${receiverUid.trim()}"
+    }
+
+    fun resolveParticipantDisplayName(profileName: String?, fallbackName: String?): String {
+        return profileName?.trim()?.takeIf { it.isNotBlank() }?.take(80)
+            ?: fallbackName?.trim()?.takeIf { it.isNotBlank() }?.take(80)
+            ?: "Bondly Member"
+    }
+
+    fun resolveParticipantPhotoUrl(profilePhotos: List<String>?, fallbackPhoto: String?): String {
+        val primary = profilePhotos?.firstOrNull { it.isNotBlank() }?.trim()
+        val chosen = primary ?: fallbackPhoto?.trim().orEmpty()
+        return chosen.take(1000)
+    }
+}
+

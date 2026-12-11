@@ -1427,4 +1427,243 @@ test("32. Blocked matched pair is immediately denied from sending new chat messa
   );
 });
 
+test("33. Atomic batch match acceptance creates canonical match, updates request status, notifies both users, and unlocks chat (while denying non-recipients)", async () => {
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+  const userCDb = testEnv.authenticatedContext("userC").firestore();
 
+  // 1) User A sends match request + notification to User B
+  await assertSucceeds(
+    userADb.collection("match_requests").doc("userA_userB").set({
+      id: "userA_userB",
+      senderId: "userA",
+      receiverId: "userB",
+      senderName: "Aarav",
+      senderPhotoUrl: "https://i.ibb.co/a.jpg",
+      status: "pending",
+    })
+  );
+  await assertSucceeds(
+    userADb.collection("users").doc("userB").collection("notifications").doc("reqNotif1").set({
+      id: "reqNotif1",
+      userId: "userB",
+      title: "New Match Request",
+      message: "Aarav sent you a match request.",
+      type: "match_request",
+      targetId: "userA",
+      senderName: "Aarav",
+      actionStatus: "pending",
+      read: false,
+      delivered: false,
+      deliveryStatus: "saved",
+    })
+  );
+
+  // 2) Unauthorized users (sender userA or bystander userC) CANNOT accept or create match
+  const badBatchA = userADb.batch();
+  badBatchA.set(userADb.collection("matches").doc("userA_userB"), {
+    id: "userA_userB",
+    user1Id: "userA",
+    user2Id: "userB",
+    users: ["userA", "userB"],
+  });
+  badBatchA.update(userADb.collection("match_requests").doc("userA_userB"), { status: "accepted" });
+  await assertFails(badBatchA.commit());
+
+  await assertFails(
+    userCDb.collection("match_requests").doc("userA_userB").update({ status: "accepted" })
+  );
+
+  // 3) Recipient userB executes exact atomic batch from BondlyRepository.acceptMatchRequest
+  const acceptBatch = userBDb.batch();
+  acceptBatch.set(userBDb.collection("matches").doc("userA_userB"), {
+    id: "userA_userB",
+    user1Id: "userA",
+    user2Id: "userB",
+    user1Name: "Aarav",
+    user2Name: "Priya",
+    user1Photo: "https://i.ibb.co/a.jpg",
+    user2Photo: "https://i.ibb.co/b.jpg",
+    users: ["userA", "userB"],
+    lastMessage: "",
+    lastMessageSenderId: "",
+    unreadCounts: { userA: 0, userB: 0 },
+  });
+  acceptBatch.update(userBDb.collection("match_requests").doc("userA_userB"), {
+    status: "accepted",
+  });
+  await assertSucceeds(acceptBatch.commit());
+
+  // 4) Both users read the canonical match via their Matches list query (non-participant userC gets 0 / denied)
+  const matchesForA = await assertSucceeds(
+    userADb.collection("matches").where("users", "array-contains", "userA").get()
+  );
+  const matchesForB = await assertSucceeds(
+    userBDb.collection("matches").where("users", "array-contains", "userB").get()
+  );
+  assert.strictEqual(matchesForA.size, 1);
+  assert.strictEqual(matchesForB.size, 1);
+  await assertFails(
+    userCDb.collection("matches").where("users", "array-contains", "userA").get()
+  );
+  await assertFails(
+    userCDb.collection("matches").get()
+  );
+
+  // 5) Recipient reconciles notification & notifies BOTH users
+  await assertSucceeds(
+    userBDb.collection("users").doc("userB").collection("notifications").doc("reqNotif1").update({
+      read: true,
+      delivered: true,
+      deliveryStatus: "read",
+      actionStatus: "accepted",
+    })
+  );
+  await assertSucceeds(
+    userBDb.collection("users").doc("userA").collection("notifications").doc("accNotifA").set({
+      id: "accNotifA",
+      userId: "userA",
+      title: "Match Accepted!",
+      message: "Priya accepted your match request! Start a conversation now.",
+      type: "match_accepted",
+      targetId: "userA_userB",
+      read: false,
+      delivered: false,
+      deliveryStatus: "saved",
+    })
+  );
+
+  // 6) Messaging is now unlocked for BOTH matched users (and still denied to userC)
+  await assertSucceeds(
+    userADb.collection("matches").doc("userA_userB").collection("messages").doc("m1").set({
+      id: "m1",
+      matchId: "userA_userB",
+      senderId: "userA",
+      text: "Hi Priya!",
+      status: "sent",
+      deletedForEveryone: false,
+      deletedFor: [],
+    })
+  );
+  await assertFails(
+    userCDb.collection("matches").doc("userA_userB").collection("messages").doc("m2").set({
+      id: "m2",
+      matchId: "userA_userB",
+      senderId: "userC",
+      text: "Intruder",
+      status: "sent",
+      deletedForEveryone: false,
+      deletedFor: [],
+    })
+  );
+});
+
+test("34. Admin-sent match request accepted via atomic batch connects Admin and User cleanly", async () => {
+  const adminDb = testEnv
+    .authenticatedContext("adminUid", {
+      email: "ckdbengalhoney@gmail.com",
+      email_verified: true,
+    })
+    .firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+
+  await assertSucceeds(
+    adminDb.collection("match_requests").doc("adminUid_userB").set({
+      id: "adminUid_userB",
+      senderId: "adminUid",
+      receiverId: "userB",
+      senderName: "Bondly Admin",
+      senderPhotoUrl: "",
+      status: "pending",
+    })
+  );
+
+  const acceptBatch = userBDb.batch();
+  acceptBatch.set(userBDb.collection("matches").doc("adminUid_userB"), {
+    id: "adminUid_userB",
+    user1Id: "adminUid",
+    user2Id: "userB",
+    user1Name: "Bondly Admin",
+    user2Name: "Priya",
+    user1Photo: "",
+    user2Photo: "",
+    users: ["adminUid", "userB"],
+    lastMessage: "",
+    lastMessageSenderId: "",
+    unreadCounts: { adminUid: 0, userB: 0 },
+  });
+  acceptBatch.update(userBDb.collection("match_requests").doc("adminUid_userB"), {
+    status: "accepted",
+  });
+  await assertSucceeds(acceptBatch.commit());
+});
+
+test("35. Stale notification reconciliation ('resolved') and all core Bondly list queries pass while blocking unauthorized reads", async () => {
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+  const userCDb = testEnv.authenticatedContext("userC").firestore();
+
+  // Seed a stale pending notification for userB whose request was already removed
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc("userB").collection("notifications").doc("staleNotif1").set({
+      id: "staleNotif1",
+      userId: "userB",
+      title: "New Match Request",
+      message: "Someone sent you a match request.",
+      type: "match_request",
+      targetId: "userA",
+      actionStatus: "pending",
+      read: false,
+      delivered: false,
+      deliveryStatus: "saved",
+    });
+  });
+
+  // Owner can reconcile stale notification with actionStatus = 'resolved'
+  await assertSucceeds(
+    userBDb.collection("users").doc("userB").collection("notifications").doc("staleNotif1").update({
+      read: true,
+      delivered: true,
+      deliveryStatus: "read",
+      actionStatus: "resolved",
+    })
+  );
+
+  // Non-owner cannot reconcile or read userB's notifications
+  await assertFails(
+    userCDb.collection("users").doc("userB").collection("notifications").doc("staleNotif1").update({
+      actionStatus: "resolved",
+    })
+  );
+
+  // Core Bondly scoped list queries all pass static Firestore rules analysis
+  await assertSucceeds(
+    userBDb.collection("match_requests").where("receiverId", "==", "userB").where("status", "==", "pending").get()
+  );
+  await assertSucceeds(
+    userBDb.collection("match_requests").where("receiverId", "==", "userB").where("senderId", "==", "userA").get()
+  );
+  await assertSucceeds(
+    userBDb.collection("matches").where("users", "array-contains", "userB").get()
+  );
+  await assertSucceeds(
+    userBDb.collection("matches").where("user1Id", "==", "userA").where("user2Id", "==", "userB").get()
+  );
+  await assertSucceeds(
+    userBDb.collection("users").doc("userB").collection("notifications")
+      .where("type", "==", "match_request")
+      .where("targetId", "==", "userA")
+      .get()
+  );
+  await assertSucceeds(
+    userBDb.collection("calls").where("receiverUid", "==", "userB").where("status", "==", "ringing").get()
+  );
+  await assertSucceeds(
+    userBDb.collection("blocks").where("blockerUid", "==", "userB").get()
+  );
+  await assertSucceeds(
+    userBDb.collection("blocks").where("blockedUid", "==", "userB").get()
+  );
+  await assertSucceeds(
+    userBDb.collection("rejections").where("rejectorUid", "==", "userB").get()
+  );
+});

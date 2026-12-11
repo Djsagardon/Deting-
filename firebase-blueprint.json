@@ -70,7 +70,7 @@
         "targetId": { "type": "string" },
         "senderName": { "type": "string" },
         "senderPhotoUrl": { "type": "string" },
-        "actionStatus": { "type": "string", "enum": ["", "pending", "accepted", "rejected"] },
+        "actionStatus": { "type": "string", "enum": ["", "pending", "accepted", "rejected", "resolved"] },
         "read": { "type": "boolean" },
         "delivered": { "type": "boolean" },
         "deliveryStatus": { "type": "string", "enum": ["saved", "queued", "delivered", "read"] },

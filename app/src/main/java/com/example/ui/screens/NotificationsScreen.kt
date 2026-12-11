@@ -60,6 +60,10 @@ fun NotificationsScreen(
         pendingRequests.distinctBy { it.senderId.ifBlank { it.id } }
     }
 
+    val pendingRequestIdsBySender = remember(uniquePendingRequests) {
+        uniquePendingRequests.associate { it.senderId to it.id }
+    }
+
     val pendingSenderIds = remember(uniquePendingRequests) {
         uniquePendingRequests.mapNotNull { it.senderId.takeIf { id -> id.isNotBlank() } }.toSet()
     }
@@ -181,10 +185,15 @@ fun NotificationsScreen(
                                 }
                             },
                             onAcceptMatch = {
-                                if (processingKey != null) return@NotificationCard
+                                if (processingKey != null || item.targetId.isBlank()) return@NotificationCard
                                 processingKey = itemKey
+                                val reqDocId = pendingRequestIdsBySender[item.targetId].orEmpty()
                                 coroutineScope.launch {
-                                    val result = repository.acceptMatchRequest(item.targetId, item.id)
+                                    val result = repository.acceptMatchRequest(
+                                        senderUid = item.targetId,
+                                        notificationId = item.id,
+                                        requestId = reqDocId
+                                    )
                                     result.onSuccess {
                                         localActionStates = localActionStates + (itemKey to "accepted")
                                         Toast.makeText(context, "Matched with ${item.senderName}!", Toast.LENGTH_SHORT).show()
@@ -196,10 +205,15 @@ fun NotificationsScreen(
                                 }
                             },
                             onRejectMatch = {
-                                if (processingKey != null) return@NotificationCard
+                                if (processingKey != null || item.targetId.isBlank()) return@NotificationCard
                                 processingKey = itemKey
+                                val reqDocId = pendingRequestIdsBySender[item.targetId].orEmpty()
                                 coroutineScope.launch {
-                                    val result = repository.rejectMatchRequest(item.targetId, item.id)
+                                    val result = repository.rejectMatchRequest(
+                                        senderUid = item.targetId,
+                                        notificationId = item.id,
+                                        requestId = reqDocId
+                                    )
                                     result.onSuccess {
                                         localActionStates = localActionStates + (itemKey to "rejected")
                                         Toast.makeText(context, "Match request declined.", Toast.LENGTH_SHORT).show()
@@ -268,10 +282,15 @@ fun NotificationsScreen(
                                 }
                             },
                             onAcceptMatch = {
-                                if (processingKey != null) return@NotificationCard
+                                if (processingKey != null || item.targetId.isBlank()) return@NotificationCard
                                 processingKey = itemKey
+                                val reqDocId = pendingRequestIdsBySender[item.targetId].orEmpty()
                                 coroutineScope.launch {
-                                    val result = repository.acceptMatchRequest(item.targetId, item.id)
+                                    val result = repository.acceptMatchRequest(
+                                        senderUid = item.targetId,
+                                        notificationId = item.id,
+                                        requestId = reqDocId
+                                    )
                                     result.onSuccess {
                                         localActionStates = localActionStates + (itemKey to "accepted")
                                         Toast.makeText(context, "Matched with ${item.senderName}!", Toast.LENGTH_SHORT).show()
@@ -283,10 +302,15 @@ fun NotificationsScreen(
                                 }
                             },
                             onRejectMatch = {
-                                if (processingKey != null) return@NotificationCard
+                                if (processingKey != null || item.targetId.isBlank()) return@NotificationCard
                                 processingKey = itemKey
+                                val reqDocId = pendingRequestIdsBySender[item.targetId].orEmpty()
                                 coroutineScope.launch {
-                                    val result = repository.rejectMatchRequest(item.targetId, item.id)
+                                    val result = repository.rejectMatchRequest(
+                                        senderUid = item.targetId,
+                                        notificationId = item.id,
+                                        requestId = reqDocId
+                                    )
                                     result.onSuccess {
                                         localActionStates = localActionStates + (itemKey to "rejected")
                                         Toast.makeText(context, "Match request declined.", Toast.LENGTH_SHORT).show()

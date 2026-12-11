@@ -209,7 +209,7 @@ service cloud.firestore {
         (!('deliveryStatus' in data) || data.deliveryStatus == null ||
           data.deliveryStatus in ['saved', 'queued', 'delivered', 'read']) &&
         (!('actionStatus' in data) || data.actionStatus == null ||
-          data.actionStatus in ['', 'pending', 'accepted', 'rejected']) &&
+          data.actionStatus in ['', 'pending', 'accepted', 'rejected', 'resolved']) &&
         optionalTimestamp(data, 'createdAt') &&
         optionalTimestamp(data, 'deliveredAt') &&
         optionalTimestamp(data, 'readAt');
@@ -945,9 +945,17 @@ service cloud.firestore {
       }
 
       // Strictly private: only match participants or verified admins can read.
-      allow read: if isAuthenticated() && (
+      // Split get vs list so Firestore's query analyzer statically authorizes
+      // whereArrayContains("users", uid) queries without tripping on `users is list`.
+      allow get: if isAuthenticated() && (
         resource == null ||
         isMatchMemberData(existing()) ||
+        isAdmin()
+      );
+      allow list: if isAuthenticated() && (
+        request.auth.uid in resource.data.users ||
+        request.auth.uid == resource.data.user1Id ||
+        request.auth.uid == resource.data.user2Id ||
         isAdmin()
       );
 
