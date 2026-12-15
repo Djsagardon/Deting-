@@ -132,7 +132,7 @@ service cloud.firestore {
     // =========================================================================
 
     function isValidUserProfile(data, userId) {
-      return data.keys().size() <= 45 &&
+      return data.keys().size() <= 46 &&
         (!('userId' in data) || data.userId == userId) &&
         optionalString(data, 'memberId', 40) &&
         optionalString(data, 'publicUserId', 40) &&
@@ -143,6 +143,7 @@ service cloud.firestore {
         optionalStringList(data, 'interests', 30) &&
         optionalStringList(data, 'profilePhotoUrls', 5) &&
         optionalIntRange(data, 'totalPhotoCount', 0, 5) &&
+        optionalBool(data, 'welcomeNotificationSent') &&
         optionalStringList(data, 'fcmTokens', 20) &&
         (!('role' in data) || data.role == null || data.role in ['user', 'admin']) &&
         (!('accountStatus' in data) || data.accountStatus == null ||
@@ -195,6 +196,7 @@ service cloud.firestore {
         data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
         data.message is string && data.message.size() >= 1 && data.message.size() <= 2000 &&
         data.type is string && data.type in [
+          'welcome',
           'match_request', 'match_accepted', 'match_rejected', 'match',
           'chat', 'message',
           'call', 'voice_call', 'video_call',
@@ -206,6 +208,9 @@ service cloud.firestore {
         optionalString(data, 'senderPhotoUrl', 1000) &&
         optionalBool(data, 'read') &&
         optionalBool(data, 'delivered') &&
+        optionalBool(data, 'neverExpires') &&
+        optionalTimestamp(data, 'expiresAt') &&
+        (!(data.type in ['match', 'match_accepted']) || !('expiresAt' in data) || data.expiresAt == null) &&
         (!('deliveryStatus' in data) || data.deliveryStatus == null ||
           data.deliveryStatus in ['saved', 'queued', 'delivered', 'read']) &&
         (!('actionStatus' in data) || data.actionStatus == null ||
@@ -278,6 +283,8 @@ service cloud.firestore {
         optionalString(data, 'user2Name', 80) &&
         optionalString(data, 'user1Photo', 1000) &&
         optionalString(data, 'user2Photo', 1000) &&
+        optionalString(data, 'user1MemberId', 40) &&
+        optionalString(data, 'user2MemberId', 40) &&
         optionalString(data, 'lastMessage', 2000) &&
         optionalString(data, 'lastMessageSenderId', 128) &&
         optionalTimestamp(data, 'lastMessageTimestamp') &&
@@ -437,7 +444,10 @@ service cloud.firestore {
             (!('isPremium' in ex) && inc.isPremium == false)) &&
           (!('verificationStatus' in inc) ||
             ('verificationStatus' in ex && inc.verificationStatus == ex.verificationStatus) ||
-            (!('verificationStatus' in ex) && inc.verificationStatus == 'unverified'));
+            (!('verificationStatus' in ex) && inc.verificationStatus == 'unverified')) &&
+          (!('welcomeNotificationSent' in ex) ||
+            ex.welcomeNotificationSent != true ||
+            (('welcomeNotificationSent' in inc) && inc.welcomeNotificationSent == true));
       }
 
       function memberIdImmutableOnceSet(inc, ex) {
@@ -592,6 +602,8 @@ service cloud.firestore {
         allow read: if isOwner(userId) || isAdmin();
 
         // Notification creation rules:
+        // - 'welcome': owner ONLY, once per account at deterministic ID welcome_{userId},
+        //   and ONLY while /users/{userId}.welcomeNotificationSent != true.
         // - 'admin_announcement' & 'system': verified Admins (or Backend Admin SDK) ONLY.
         // - 'match_request': active non-blocked sender who has created match_requests/{sender}_{target}.
         // - 'match_rejected': recipient who rejected match_requests/{sender}_{rejector}.
@@ -606,6 +618,14 @@ service cloud.firestore {
             (
               isActiveAccount() &&
               (
+                (
+                  incoming().type == 'welcome' &&
+                  isOwner(userId) &&
+                  notificationId == ('welcome_' + userId) &&
+                  (!exists(/databases/$(database)/documents/users/$(userId)) ||
+                   !('welcomeNotificationSent' in get(/databases/$(database)/documents/users/$(userId)).data) ||
+                   get(/databases/$(database)/documents/users/$(userId)).data.welcomeNotificationSent != true)
+                ) ||
                 (
                   incoming().type == 'match_request' &&
                   request.auth.uid != userId &&
@@ -995,7 +1015,8 @@ service cloud.firestore {
           !isBlockedPair(existing().user1Id, existing().user2Id) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'lastMessage', 'lastMessageSenderId', 'lastMessageTimestamp',
-            'user1Name', 'user2Name', 'user1Photo', 'user2Photo', 'unreadCounts'
+            'user1Name', 'user2Name', 'user1Photo', 'user2Photo',
+            'user1MemberId', 'user2MemberId', 'unreadCounts'
           ]) &&
           incoming().user1Id == existing().user1Id &&
           incoming().user2Id == existing().user2Id &&

@@ -36,6 +36,7 @@ data class UserProfile(
     val activeDaysCount: Int = 1,
     val lastActiveDate: String = "",
     val role: String = "user", // "user" or "admin"
+    val welcomeNotificationSent: Boolean = false,
     val fcmTokens: List<String> = emptyList(),
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
@@ -126,6 +127,8 @@ data class Match(
     val user2Name: String = "",
     val user1Photo: String = "",
     val user2Photo: String = "",
+    val user1MemberId: String = "",
+    val user2MemberId: String = "",
     val users: List<String> = emptyList(),
     val lastMessage: String = "",
     val lastMessageSenderId: String = "",
@@ -134,6 +137,38 @@ data class Match(
     @ServerTimestamp val createdAt: Timestamp? = null
 ) {
     fun unreadCountFor(uid: String): Int = (unreadCounts[uid] ?: 0).coerceAtLeast(0)
+
+    fun partnerId(myUid: String): String {
+        return when {
+            user1Id == myUid && user2Id.isNotBlank() -> user2Id
+            user2Id == myUid && user1Id.isNotBlank() -> user1Id
+            else -> users.firstOrNull { it.isNotBlank() && it != myUid }.orEmpty()
+        }
+    }
+
+    fun partnerName(myUid: String): String {
+        return when {
+            user1Id == myUid -> user2Name
+            user2Id == myUid -> user1Name
+            else -> user2Name.ifBlank { user1Name }
+        }
+    }
+
+    fun partnerPhoto(myUid: String): String {
+        return when {
+            user1Id == myUid -> user2Photo
+            user2Id == myUid -> user1Photo
+            else -> user2Photo.ifBlank { user1Photo }
+        }
+    }
+
+    fun partnerMemberId(myUid: String): String {
+        return when {
+            user1Id == myUid -> user2MemberId
+            user2Id == myUid -> user1MemberId
+            else -> user2MemberId.ifBlank { user1MemberId }
+        }
+    }
 
     fun hasRealMessage(): Boolean {
         return lastMessage.isNotBlank() &&
@@ -148,6 +183,12 @@ data class Match(
         val createdMillis = createdAt?.toDate()?.time ?: 0L
         return maxOf(msgMillis, createdMillis)
     }
+}
+
+sealed class MatchesUiState {
+    data object Loading : MatchesUiState()
+    data class Loaded(val matches: List<Match>) : MatchesUiState()
+    data class Error(val message: String) : MatchesUiState()
 }
 
 @IgnoreExtraProperties
@@ -216,7 +257,7 @@ data class NotificationItem(
     val userId: String = "",
     val title: String = "",
     val message: String = "",
-    val type: String = "system", // "match_request", "match_accepted", "match_rejected", "chat", "call", "admin_announcement", "safety"
+    val type: String = "system", // "welcome", "match", "match_request", "match_accepted", "match_rejected", "chat", "call", "admin_announcement", "safety"
     val targetId: String = "",
     val senderName: String = "",
     val senderPhotoUrl: String = "",
@@ -224,6 +265,8 @@ data class NotificationItem(
     val read: Boolean = false,
     val delivered: Boolean = false,
     val deliveryStatus: String = "saved", // "saved", "queued", "delivered", "read"
+    val neverExpires: Boolean = false,
+    val expiresAt: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val deliveredAt: Timestamp? = null,
     @ServerTimestamp val readAt: Timestamp? = null

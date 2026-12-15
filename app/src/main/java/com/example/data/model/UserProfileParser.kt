@@ -1,5 +1,6 @@
 package com.example.data.model
 
+import com.example.util.DobValidator
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentSnapshot
 import java.util.Calendar
@@ -98,6 +99,7 @@ object UserProfileParser {
         val activeDaysCount = coerceInt(raw["activeDaysCount"], 1).coerceAtLeast(1)
         val lastActiveDate = firstNonBlankString(raw, "lastActiveDate") ?: ""
         val role = firstNonBlankString(raw, "role") ?: "user"
+        val welcomeNotificationSent = coerceBoolean(raw["welcomeNotificationSent"], false)
         val fcmTokens = extractStringList(raw["fcmTokens"])
 
         val createdAt = coerceTimestamp(raw["createdAt"])
@@ -134,6 +136,7 @@ object UserProfileParser {
             activeDaysCount = activeDaysCount,
             lastActiveDate = lastActiveDate,
             role = role,
+            welcomeNotificationSent = welcomeNotificationSent,
             fcmTokens = fcmTokens,
             createdAt = createdAt,
             updatedAt = updatedAt,
@@ -196,36 +199,15 @@ object UserProfileParser {
     }
 
     /**
-     * Extracts and formats a stored DOB string or derives a fallback birth year from an existing age.
-     * Returns Triple(day, month, year).
+     * Extracts a stored DOB string into Triple(day, month, year).
+     * Returns Triple("", "", "") whenever DOB is blank or invalid — NEVER fabricates a default date.
      */
     fun extractDobParts(profile: UserProfile?, currentYear: Int = Calendar.getInstance().get(Calendar.YEAR)): Triple<String, String, String> {
         val rawDob = profile?.dob?.trim().orEmpty()
-        if (rawDob.isNotEmpty()) {
-            val slashParts = rawDob.split("/", "-")
-            if (slashParts.size == 3) {
-                return if (slashParts[0].length == 4) {
-                    // YYYY-MM-DD
-                    Triple(
-                        slashParts[2].padStart(2, '0').take(2),
-                        slashParts[1].padStart(2, '0').take(2),
-                        slashParts[0].take(4)
-                    )
-                } else {
-                    // DD/MM/YYYY or DD-MM-YYYY
-                    Triple(
-                        slashParts[0].padStart(2, '0').take(2),
-                        slashParts[1].padStart(2, '0').take(2),
-                        slashParts[2].take(4)
-                    )
-                }
-            }
-        }
-        val existingAge = profile?.age ?: 0
-        if (existingAge >= 18) {
-            return Triple("15", "08", (currentYear - existingAge).toString())
-        }
-        return Triple("15", "08", "2000")
+        if (rawDob.isEmpty()) return Triple("", "", "")
+        val (month, day, year) = DobValidator.parseStoredDobToMdyStrings(rawDob)
+        if (month.isEmpty() || day.isEmpty() || year.isEmpty()) return Triple("", "", "")
+        return Triple(day, month, year)
     }
 
     /**
@@ -334,6 +316,8 @@ object UserProfileParser {
 
     private fun computeAgeFromDob(dob: String, currentYear: Int = Calendar.getInstance().get(Calendar.YEAR)): Int {
         if (dob.isBlank()) return 0
+        val exactAge = DobValidator.calculateExactAgeFromStoredDob(dob)
+        if (exactAge > 0) return exactAge
         val parts = dob.split("/", "-")
         if (parts.size != 3) return 0
         val year = if (parts[0].length == 4) parts[0].toIntOrNull() else parts[2].toIntOrNull()

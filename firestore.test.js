@@ -1667,3 +1667,364 @@ test("35. Stale notification reconciliation ('resolved') and all core Bondly lis
     userBDb.collection("rejections").where("rejectorUid", "==", "userB").get()
   );
 });
+
+test("36. Real-time messaging flow: sender writes message + match metadata + chat notification, recipient reads, marks delivered -> seen, resets unread, intruder denied", async () => {
+  const matchId = await seedMatch("userA", "userB");
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+  const userCDb = testEnv.authenticatedContext("userC").firestore();
+
+  const msgId = "client_msg_uuid_1";
+  const now = Date.now();
+  const preview = "Hello Priya! Testing end-to-end delivery.";
+
+  // 1) Sender (userA) commits atomic write: message + match preview/unread + daily_usage (+1)
+  const sendBatch = userADb.batch();
+  sendBatch.set(
+    userADb.collection("matches").doc(matchId).collection("messages").doc(msgId),
+    {
+      id: msgId,
+      matchId,
+      senderId: "userA",
+      text: preview,
+      imageUrl: "",
+      status: "sent",
+      deletedForEveryone: false,
+      deletedFor: [],
+      localTimestamp: now,
+    }
+  );
+  sendBatch.update(userADb.collection("matches").doc(matchId), {
+    lastMessage: preview,
+    lastMessageSenderId: "userA",
+    unreadCounts: { userA: 0, userB: 1 },
+  });
+  sendBatch.set(
+    userADb.collection("users").doc("userA").collection("daily_usage").doc("2026-12-15"),
+    {
+      dateKey: "2026-12-15",
+      messagesSent: 1,
+      connectedCallsCount: 0,
+      discoverImpressionsCount: 0,
+    }
+  );
+  await assertSucceeds(sendBatch.commit());
+
+  // 2) Sender creates chat notification in recipient's subcollection (Spark fallback)
+  await assertSucceeds(
+    userADb.collection("users").doc("userB").collection("notifications").doc("chat_notif_1").set({
+      id: "chat_notif_1",
+      userId: "userB",
+      title: "New message from Alice",
+      message: preview,
+      type: "chat",
+      targetId: matchId,
+      senderName: "Alice",
+      read: false,
+      delivered: false,
+      deliveryStatus: "saved",
+    })
+  );
+
+  // 3) Recipient queries their matches list (where users array-contains userB) & sees unread count = 1
+  const recipientMatches = await assertSucceeds(
+    userBDb.collection("matches").where("users", "array-contains", "userB").get()
+  );
+  assert.strictEqual(recipientMatches.size, 1);
+  assert.strictEqual(recipientMatches.docs[0].data().lastMessage, preview);
+  assert.strictEqual(recipientMatches.docs[0].data().unreadCounts.userB, 1);
+
+  // 4) Recipient reads messages subcollection without orderBy('localTimestamp')
+  const recipientMsgs = await assertSucceeds(
+    userBDb.collection("matches").doc(matchId).collection("messages").get()
+  );
+  assert.strictEqual(recipientMsgs.size, 1);
+  assert.strictEqual(recipientMsgs.docs[0].data().text, preview);
+  assert.strictEqual(recipientMsgs.docs[0].data().status, "sent");
+
+  // 5) Recipient updates message status: sent -> delivered -> seen, and resets own unread count
+  await assertSucceeds(
+    userBDb.collection("matches").doc(matchId).collection("messages").doc(msgId).update({
+      status: "delivered",
+    })
+  );
+  await assertSucceeds(
+    userBDb.collection("matches").doc(matchId).collection("messages").doc(msgId).update({
+      status: "seen",
+    })
+  );
+  await assertSucceeds(
+    userBDb.collection("matches").doc(matchId).update({
+      "unreadCounts.userB": 0,
+    })
+  );
+
+  // 6) Sender observes updated "seen" receipt
+  const seenSnap = await assertSucceeds(
+    userADb.collection("matches").doc(matchId).collection("messages").doc(msgId).get()
+  );
+  assert.strictEqual(seenSnap.data().status, "seen");
+
+  // 7) Non-participant intruder (userC) is strictly DENIED reading messages, updating status, or writing
+  await assertFails(
+    userCDb.collection("matches").doc(matchId).collection("messages").get()
+  );
+  await assertFails(
+    userCDb.collection("matches").doc(matchId).collection("messages").doc(msgId).update({
+      status: "seen",
+    })
+  );
+  await assertFails(
+    userCDb.collection("matches").doc(matchId).collection("messages").doc("intruder_msg").set({
+      id: "intruder_msg",
+      matchId,
+      senderId: "userC",
+      text: "Unauthorized",
+      status: "sent",
+      deletedForEveryone: false,
+      deletedFor: [],
+    })
+  );
+});
+
+// =============================================================================
+// 13. Updates 1-4 Regression Tests (Matches Symmetry, Welcome Once, 48h Expiry)
+// =============================================================================
+
+async function seedActiveProfile(uid, extra = {}) {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc(uid).set({
+      userId: uid,
+      displayName: uid,
+      accountStatus: "active",
+      role: "user",
+      ...extra,
+    });
+  });
+}
+
+test("37. Mutual matches are immediately queryable by BOTH User A and User B via users/user1Id/user2Id and reject non-participants", async () => {
+  await seedActiveProfile("userA");
+  await seedActiveProfile("userB");
+  await seedActiveProfile("userC");
+
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+  const userCDb = testEnv.authenticatedContext("userC").firestore();
+
+  // User A sends match request to User B
+  await assertSucceeds(
+    userADb.collection("match_requests").doc("userA_userB").set({
+      id: "userA_userB",
+      senderId: "userA",
+      receiverId: "userB",
+      senderName: "Alice",
+      status: "pending",
+    })
+  );
+
+  // User B accepts and atomically creates canonical match with partner Member IDs
+  const acceptBatch = userBDb.batch();
+  acceptBatch.set(userBDb.collection("matches").doc("userA_userB"), {
+    id: "userA_userB",
+    user1Id: "userA",
+    user2Id: "userB",
+    user1Name: "Alice",
+    user2Name: "Bob",
+    user1MemberId: "BD100001",
+    user2MemberId: "BD200002",
+    users: ["userA", "userB"],
+    lastMessage: "",
+    lastMessageSenderId: "",
+    unreadCounts: { userA: 0, userB: 0 },
+  });
+  acceptBatch.update(userBDb.collection("match_requests").doc("userA_userB"), {
+    status: "accepted",
+  });
+  await assertSucceeds(acceptBatch.commit());
+
+  // Seed a legacy match document missing `users` array to verify backward-compatible queries
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("matches").doc("legacy_userA_userB_2").set({
+      id: "legacy_userA_userB_2",
+      user1Id: "userB",
+      user2Id: "userA",
+      user1Name: "Bob",
+      user2Name: "Alice",
+    });
+  });
+
+  // BOTH User A and User B can query via all 3 live match queries
+  const aByUsers = await assertSucceeds(userADb.collection("matches").where("users", "array-contains", "userA").get());
+  const aByU1 = await assertSucceeds(userADb.collection("matches").where("user1Id", "==", "userA").get());
+  const aByU2 = await assertSucceeds(userADb.collection("matches").where("user2Id", "==", "userA").get());
+  assert.strictEqual(aByUsers.size, 1);
+  assert.strictEqual(aByU1.size, 1);
+  assert.strictEqual(aByU2.size, 1);
+
+  const bByUsers = await assertSucceeds(userBDb.collection("matches").where("users", "array-contains", "userB").get());
+  const bByU1 = await assertSucceeds(userBDb.collection("matches").where("user1Id", "==", "userB").get());
+  const bByU2 = await assertSucceeds(userBDb.collection("matches").where("user2Id", "==", "userB").get());
+  assert.strictEqual(bByUsers.size, 1);
+  assert.strictEqual(bByU1.size, 1);
+  assert.strictEqual(bByU2.size, 1);
+
+  // Intruder userC cannot read either match
+  await assertFails(userCDb.collection("matches").doc("userA_userB").get());
+  await assertFails(userCDb.collection("matches").doc("legacy_userA_userB_2").get());
+});
+
+test("38. One-time automatic Welcome notification succeeds exactly once per new account and cannot be duplicated or reset", async () => {
+  await seedActiveProfile("newUser");
+  await seedActiveProfile("otherUser");
+
+  const newUserDb = testEnv.authenticatedContext("newUser").firestore();
+  const otherDb = testEnv.authenticatedContext("otherUser").firestore();
+
+  const futureExpiry = new Date(Date.now() + 48 * 60 * 60 * 1000);
+
+  // Other user CANNOT forge a welcome notification for newUser
+  await assertFails(
+    otherDb.collection("users").doc("newUser").collection("notifications").doc("welcome_newUser").set({
+      id: "welcome_newUser",
+      userId: "newUser",
+      title: "Welcome to Bondly!",
+      message: "Welcome to Bondly! Your journey starts here. Complete your profile and discover new connections.",
+      type: "welcome",
+      targetId: "newUser",
+      neverExpires: false,
+      expiresAt: futureExpiry,
+    })
+  );
+
+  // Non-deterministic welcome notification ID is rejected
+  await assertFails(
+    newUserDb.collection("users").doc("newUser").collection("notifications").doc("random_welcome_id").set({
+      id: "random_welcome_id",
+      userId: "newUser",
+      title: "Welcome to Bondly!",
+      message: "Welcome to Bondly! Your journey starts here. Complete your profile and discover new connections.",
+      type: "welcome",
+      targetId: "newUser",
+      neverExpires: false,
+      expiresAt: futureExpiry,
+    })
+  );
+
+  // Atomic batch creating welcome_newUser + setting welcomeNotificationSent = true succeeds ONCE
+  const batch = newUserDb.batch();
+  batch.set(newUserDb.collection("users").doc("newUser").collection("notifications").doc("welcome_newUser"), {
+    id: "welcome_newUser",
+    userId: "newUser",
+    title: "Welcome to Bondly!",
+    message: "Welcome to Bondly! Your journey starts here. Complete your profile and discover new connections.",
+    type: "welcome",
+    targetId: "newUser",
+    read: false,
+    delivered: false,
+    deliveryStatus: "saved",
+    neverExpires: false,
+    expiresAt: futureExpiry,
+  });
+  batch.set(
+    newUserDb.collection("users").doc("newUser"),
+    { welcomeNotificationSent: true },
+    { merge: true }
+  );
+  await assertSucceeds(batch.commit());
+
+  // Cannot reset welcomeNotificationSent back from true -> false
+  await assertFails(
+    newUserDb.collection("users").doc("newUser").update({ welcomeNotificationSent: false })
+  );
+
+  // Even after welcome notification expires and is deleted by owner, re-creating welcome_newUser is DENIED forever
+  await assertSucceeds(
+    newUserDb.collection("users").doc("newUser").collection("notifications").doc("welcome_newUser").delete()
+  );
+  await assertFails(
+    newUserDb.collection("users").doc("newUser").collection("notifications").doc("welcome_newUser").set({
+      id: "welcome_newUser",
+      userId: "newUser",
+      title: "Welcome to Bondly!",
+      message: "Duplicate attempt",
+      type: "welcome",
+      targetId: "newUser",
+      neverExpires: false,
+      expiresAt: futureExpiry,
+    })
+  );
+});
+
+test("39. Successful match notifications forbid expiresAt while ordinary notifications support 48h expiresAt and safe owner cleanup", async () => {
+  await seedActiveProfile("userA");
+  await seedActiveProfile("userB");
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("matches").doc("userA_userB").set({
+      id: "userA_userB",
+      user1Id: "userA",
+      user2Id: "userB",
+      users: ["userA", "userB"],
+    });
+  });
+
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+  const expiryTs = new Date(Date.now() + 48 * 60 * 60 * 1000);
+
+  // match_accepted notification with expiresAt is DENIED (must never expire)
+  await assertFails(
+    userADb.collection("users").doc("userB").collection("notifications").doc("bad_expiring_match").set({
+      id: "bad_expiring_match",
+      userId: "userB",
+      title: "New Match!",
+      message: "You matched!",
+      type: "match_accepted",
+      targetId: "userA_userB",
+      neverExpires: false,
+      expiresAt: expiryTs,
+    })
+  );
+
+  // match_accepted notification with neverExpires: true and NO expiresAt SUCCEEDS
+  await assertSucceeds(
+    userADb.collection("users").doc("userB").collection("notifications").doc("perm_match_notif").set({
+      id: "perm_match_notif",
+      userId: "userB",
+      title: "New Match!",
+      message: "You matched!",
+      type: "match_accepted",
+      targetId: "userA_userB",
+      neverExpires: true,
+    })
+  );
+
+  // Ordinary chat notification with expiresAt SUCCEEDS, and owner can delete it after expiration while match stays intact
+  await assertSucceeds(
+    userADb.collection("users").doc("userB").collection("notifications").doc("expiring_chat_notif").set({
+      id: "expiring_chat_notif",
+      userId: "userB",
+      title: "New message",
+      message: "Hey!",
+      type: "chat",
+      targetId: "userA_userB",
+      neverExpires: false,
+      expiresAt: expiryTs,
+    })
+  );
+
+  await assertSucceeds(
+    userBDb.collection("users").doc("userB").collection("notifications").doc("expiring_chat_notif").delete()
+  );
+
+  // Match document and permanent match notification remain completely untouched
+  const matchSnap = await assertSucceeds(userBDb.collection("matches").doc("userA_userB").get());
+  assert.strictEqual(matchSnap.exists, true);
+  const permNotifSnap = await assertSucceeds(
+    userBDb.collection("users").doc("userB").collection("notifications").doc("perm_match_notif").get()
+  );
+  assert.strictEqual(permNotifSnap.exists, true);
+});
+
+

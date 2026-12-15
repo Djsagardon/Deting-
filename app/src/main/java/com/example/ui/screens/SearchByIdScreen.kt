@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,19 +17,20 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
-import com.example.data.model.UserProfile
+import com.example.data.model.MemberSearchResult
 import com.example.data.repository.BondlyRepository
-import com.example.util.NoInternetException
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import com.example.util.BondlyErrorClassifier
+import com.example.util.NetworkConnectivityManager
+import com.example.util.NoInternetException
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -51,11 +54,12 @@ fun SearchByIdScreen(
     onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit,
     onNavigateToAdminDashboard: () -> Unit = {}
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val palette = BondlyTheme.colors
+    val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     var searchInput by remember { mutableStateOf("") }
     var isSearching by remember { mutableStateOf(false) }
-    var searchResultState by remember { mutableStateOf<com.example.data.model.MemberSearchResult?>(null) }
+    var searchResultState by remember { mutableStateOf<MemberSearchResult?>(null) }
     var hasSearched by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
     var errorCategory by remember { mutableStateOf(SearchErrorCategory.NONE) }
@@ -70,8 +74,9 @@ fun SearchByIdScreen(
                 title = {
                     Text(
                         text = "Search by Member ID",
+                        style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
-                        color = TextWhite
+                        color = palette.textPrimary
                     )
                 },
                 navigationIcon = {
@@ -79,31 +84,31 @@ fun SearchByIdScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back",
-                            tint = TextWhite
+                            tint = palette.textPrimary
                         )
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalDark)
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = palette.background)
             )
         },
-        containerColor = CharcoalDark
+        containerColor = palette.background
     ) { innerPadding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .widthIn(max = 640.dp)
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             item {
                 Text(
                     text = "Enter an exact Bondly Member ID (e.g. BD979241) to view their public profile and send a match request.",
-                    fontSize = 13.sp,
-                    color = TextMuted
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textMuted
                 )
             }
 
-            // Input Row
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -117,22 +122,23 @@ fun SearchByIdScreen(
                             searchError = null
                             errorCategory = SearchErrorCategory.NONE
                         },
-                        placeholder = { Text("BD979241", color = TextMuted) },
+                        placeholder = { Text("BD979241", color = palette.textMuted) },
                         singleLine = true,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("search_id_input"),
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(18.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = CharcoalCard,
-                            unfocusedContainerColor = CharcoalCard,
-                            focusedBorderColor = BondlyPink,
-                            unfocusedBorderColor = CharcoalBorder,
-                            focusedTextColor = TextWhite,
-                            unfocusedTextColor = TextWhite
+                            focusedContainerColor = palette.card,
+                            unfocusedContainerColor = palette.card,
+                            focusedBorderColor = palette.brandPrimary,
+                            unfocusedBorderColor = palette.border,
+                            focusedTextColor = palette.textPrimary,
+                            unfocusedTextColor = palette.textPrimary,
+                            cursorColor = palette.brandPrimary
                         ),
                         leadingIcon = {
-                            Icon(Icons.Filled.Tag, contentDescription = null, tint = BondlyPink)
+                            Icon(Icons.Filled.Tag, contentDescription = null, tint = palette.brandPrimary)
                         }
                     )
 
@@ -142,7 +148,7 @@ fun SearchByIdScreen(
                         onClick = {
                             val rawQuery = searchInput.trim()
                             if (rawQuery.isNotEmpty()) {
-                                if (!com.example.util.NetworkConnectivityManager.isConnected()) {
+                                if (!NetworkConnectivityManager.isConnected()) {
                                     hasSearched = true
                                     errorCategory = SearchErrorCategory.NETWORK
                                     searchError = "No internet connection. Please connect to the internet and try again."
@@ -155,7 +161,6 @@ fun SearchByIdScreen(
                                 errorCategory = SearchErrorCategory.NONE
                                 coroutineScope.launch {
                                     try {
-                                        // Secret admin access shortcut (verified strictly via trusted admin policy)
                                         if (rawQuery.equals("admin@123", ignoreCase = true)) {
                                             val isAdmin = repository.checkIsAdmin(currentUserId)
                                             if (isAdmin) {
@@ -184,9 +189,7 @@ fun SearchByIdScreen(
                                                     val normalizedUpper = rawQuery.uppercase(Locale.ROOT)
                                                     searchError = "No member found with ID $normalizedUpper. Please check the Member ID and try again."
                                                 }
-                                                else -> {
-                                                    searchResultState = res
-                                                }
+                                                else -> searchResultState = res
                                             }
                                         }.onFailure { e ->
                                             when {
@@ -213,8 +216,8 @@ fun SearchByIdScreen(
                         enabled = searchInput.isNotBlank() && !isSearching,
                         modifier = Modifier
                             .size(54.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(if (searchInput.isNotBlank()) BondlyPink else CharcoalBorder)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(if (searchInput.isNotBlank()) BondlyGradient else SolidColor(palette.border))
                             .testTag("search_submit_button")
                     ) {
                         if (isSearching) {
@@ -226,18 +229,19 @@ fun SearchByIdScreen(
                 }
             }
 
-            // Results View (approved public profile fields only — never phone numbers or private account data)
             val resultState = searchResultState
             val result = resultState?.profile
             if (resultState != null && result != null) {
                 item {
+                    val isGenuineVerified = result.verificationStatus.equals("verified", ignoreCase = true) || result.isAdmin
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("search_result_card"),
-                        shape = RoundedCornerShape(20.dp),
-                        colors = CardDefaults.cardColors(containerColor = CharcoalCard),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, BondlyPink)
+                        shape = RoundedCornerShape(24.dp),
+                        colors = CardDefaults.cardColors(containerColor = palette.card),
+                        border = BorderStroke(1.2.dp, palette.brandPrimary),
+                        elevation = CardDefaults.cardElevation(defaultElevation = if (palette.isDark) 0.dp else 3.dp)
                     ) {
                         Column(modifier = Modifier.padding(18.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -250,7 +254,7 @@ fun SearchByIdScreen(
                                         modifier = Modifier
                                             .size(68.dp)
                                             .clip(CircleShape)
-                                            .border(2.dp, BondlyPink, CircleShape)
+                                            .border(2.dp, palette.brandPrimary, CircleShape)
                                             .clickable { showFullImageViewer = true }
                                     )
                                 } else {
@@ -258,14 +262,14 @@ fun SearchByIdScreen(
                                         modifier = Modifier
                                             .size(68.dp)
                                             .clip(CircleShape)
-                                            .background(CharcoalCardElevated)
-                                            .border(2.dp, BondlyPink, CircleShape),
+                                            .background(palette.cardElevated)
+                                            .border(2.dp, palette.brandPrimary, CircleShape),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
                                             imageVector = Icons.Filled.Person,
                                             contentDescription = result.displayName,
-                                            tint = TextMuted,
+                                            tint = palette.textMuted,
                                             modifier = Modifier.size(34.dp)
                                         )
                                     }
@@ -275,16 +279,16 @@ fun SearchByIdScreen(
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text(
                                             text = if (result.age > 0) "${result.displayName}, ${result.age}" else result.displayName,
-                                            fontSize = 18.sp,
+                                            style = MaterialTheme.typography.titleLarge,
                                             fontWeight = FontWeight.Bold,
-                                            color = TextWhite
+                                            color = palette.textPrimary
                                         )
-                                        if (result.verificationStatus == "verified") {
+                                        if (isGenuineVerified) {
                                             Spacer(modifier = Modifier.width(6.dp))
                                             VerifiedBadge()
                                         }
                                     }
-                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Spacer(modifier = Modifier.height(6.dp))
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -292,8 +296,6 @@ fun SearchByIdScreen(
                                         UserIdChip(publicUserId = result.effectiveMemberId, showCopy = true)
                                         LevelBadge(level = result.userLevel, isAdmin = false)
                                     }
-
-                                    // Real online status respecting showOnlineStatus privacy toggle
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         val online = result.isVisibleOnlineTo(false)
@@ -301,14 +303,13 @@ fun SearchByIdScreen(
                                             modifier = Modifier
                                                 .size(8.dp)
                                                 .clip(CircleShape)
-                                                .background(if (online) OnlineGreen else TextMuted)
+                                                .background(if (online) OnlineGreenBright else palette.textMuted)
                                         )
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
                                             text = if (online) "Online now" else "Offline",
-                                            fontSize = 11.sp,
-                                            color = if (online) OnlineGreen else TextMuted,
-                                            fontWeight = FontWeight.SemiBold
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (online) OnlineGreen else palette.textMuted
                                         )
                                     }
                                 }
@@ -317,12 +318,12 @@ fun SearchByIdScreen(
                             if (result.city.isNotEmpty() || result.state.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Filled.LocationOn, contentDescription = null, tint = BondlyPink, modifier = Modifier.size(14.dp))
+                                    Icon(Icons.Filled.LocationOn, contentDescription = null, tint = palette.brandPrimary, modifier = Modifier.size(15.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(
                                         text = "${result.city}${if (result.state.isNotEmpty()) ", ${result.state}" else ""}",
-                                        fontSize = 12.sp,
-                                        color = TextLightGrey
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textSecondary
                                     )
                                 }
                             }
@@ -331,8 +332,8 @@ fun SearchByIdScreen(
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Text(
                                     text = result.bio,
-                                    fontSize = 13.sp,
-                                    color = TextLightGrey,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.textSecondary,
                                     maxLines = 3
                                 )
                             }
@@ -345,15 +346,15 @@ fun SearchByIdScreen(
                                 ) {
                                     result.interests.take(6).forEach { hobby ->
                                         Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = CharcoalCardElevated,
-                                            border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder)
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = palette.cardElevated,
+                                            border = BorderStroke(1.dp, palette.border)
                                         ) {
                                             Text(
                                                 text = hobby,
-                                                fontSize = 11.sp,
-                                                color = TextWhite,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.textPrimary,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                                             )
                                         }
                                     }
@@ -362,7 +363,6 @@ fun SearchByIdScreen(
 
                             Spacer(modifier = Modifier.height(16.dp))
 
-                            // Direct Match Request action based on live relationship state
                             when {
                                 resultState.isMatched -> {
                                     Row(
@@ -380,8 +380,8 @@ fun SearchByIdScreen(
                                             modifier = Modifier
                                                 .size(50.dp)
                                                 .clip(CircleShape)
-                                                .background(CharcoalCardElevated)
-                                                .border(1.dp, CharcoalBorder, CircleShape)
+                                                .background(palette.cardElevated)
+                                                .border(1.dp, palette.border, CircleShape)
                                         ) {
                                             Icon(Icons.Filled.Call, contentDescription = "Voice Call", tint = OnlineGreen)
                                         }
@@ -390,10 +390,10 @@ fun SearchByIdScreen(
                                             modifier = Modifier
                                                 .size(50.dp)
                                                 .clip(CircleShape)
-                                                .background(CharcoalCardElevated)
-                                                .border(1.dp, CharcoalBorder, CircleShape)
+                                                .background(palette.cardElevated)
+                                                .border(1.dp, palette.border, CircleShape)
                                         ) {
-                                            Icon(Icons.Filled.Videocam, contentDescription = "Video Call", tint = BondlyPink)
+                                            Icon(Icons.Filled.Videocam, contentDescription = "Video Call", tint = palette.brandPrimary)
                                         }
                                     }
                                 }
@@ -401,8 +401,8 @@ fun SearchByIdScreen(
                                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Surface(
                                             shape = RoundedCornerShape(14.dp),
-                                            color = BondlyPink.copy(alpha = 0.14f),
-                                            border = androidx.compose.foundation.BorderStroke(1.dp, BondlyPink.copy(alpha = 0.5f)),
+                                            color = palette.brandPrimarySoft,
+                                            border = BorderStroke(1.dp, palette.brandPrimary.copy(alpha = 0.5f)),
                                             modifier = Modifier.fillMaxWidth()
                                         ) {
                                             Row(
@@ -410,14 +410,9 @@ fun SearchByIdScreen(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.Center
                                             ) {
-                                                Icon(Icons.Filled.HourglassTop, contentDescription = null, tint = BondlyPink, modifier = Modifier.size(16.dp))
+                                                Icon(Icons.Filled.HourglassTop, contentDescription = null, tint = palette.brandPrimary, modifier = Modifier.size(16.dp))
                                                 Spacer(modifier = Modifier.width(6.dp))
-                                                Text(
-                                                    text = "Match Request Pending",
-                                                    color = BondlyPink,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
+                                                Text("Match Request Pending", color = palette.brandPrimary, style = MaterialTheme.typography.labelLarge)
                                             }
                                         }
                                         SecondaryButton(
@@ -432,23 +427,16 @@ fun SearchByIdScreen(
                                         PrimaryButton(
                                             text = if (isSendingRequest) "Accepting..." else "Accept Match Request",
                                             enabled = !isSendingRequest,
+                                            isLoading = isSendingRequest,
                                             onClick = {
                                                 isSendingRequest = true
                                                 coroutineScope.launch {
                                                     val res = repository.acceptMatchRequest(result.userId)
                                                     res.onSuccess {
                                                         searchResultState = resultState.copy(isMatched = true, receivedRequestStatus = "accepted")
-                                                        android.widget.Toast.makeText(
-                                                            context,
-                                                            "You matched with ${result.displayName}!",
-                                                            android.widget.Toast.LENGTH_SHORT
-                                                        ).show()
+                                                        Toast.makeText(context, "You matched with ${result.displayName}!", Toast.LENGTH_SHORT).show()
                                                     }.onFailure { err ->
-                                                        android.widget.Toast.makeText(
-                                                            context,
-                                                            err.localizedMessage ?: "Failed to accept match request",
-                                                            android.widget.Toast.LENGTH_SHORT
-                                                        ).show()
+                                                        Toast.makeText(context, err.localizedMessage ?: "Failed to accept match request", Toast.LENGTH_SHORT).show()
                                                     }
                                                     isSendingRequest = false
                                                 }
@@ -469,6 +457,7 @@ fun SearchByIdScreen(
                                         PrimaryButton(
                                             text = if (isSendingRequest) "Sending Request..." else "Send Match Request",
                                             enabled = !isSendingRequest,
+                                            isLoading = isSendingRequest,
                                             onClick = {
                                                 isSendingRequest = true
                                                 coroutineScope.launch {
@@ -479,18 +468,10 @@ fun SearchByIdScreen(
                                                         } else {
                                                             resultState.copy(sentRequestStatus = "pending")
                                                         }
-                                                        val msg = if (isMutual) {
-                                                            "It's a Match with ${result.displayName}!"
-                                                        } else {
-                                                            "Match request sent to ${result.displayName}!"
-                                                        }
-                                                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                                                        val msg = if (isMutual) "It's a Match with ${result.displayName}!" else "Match request sent to ${result.displayName}!"
+                                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                                     }.onFailure { err ->
-                                                        android.widget.Toast.makeText(
-                                                            context,
-                                                            err.localizedMessage ?: "Could not send match request",
-                                                            android.widget.Toast.LENGTH_SHORT
-                                                        ).show()
+                                                        Toast.makeText(context, err.localizedMessage ?: "Could not send match request", Toast.LENGTH_SHORT).show()
                                                     }
                                                     isSendingRequest = false
                                                 }
@@ -515,46 +496,30 @@ fun SearchByIdScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 32.dp),
+                            .padding(top = 24.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         when (errorCategory) {
-                            SearchErrorCategory.NETWORK -> {
-                                EmptyState(
-                                    title = "Connection Error",
-                                    description = searchError ?: "Unable to connect to live database. Please check your internet connection.",
-                                    icon = {
-                                        Icon(Icons.Filled.WifiOff, contentDescription = null, tint = ErrorRed, modifier = Modifier.size(48.dp))
-                                    }
-                                )
-                            }
-                            SearchErrorCategory.PERMISSION -> {
-                                EmptyState(
-                                    title = "Access Restricted",
-                                    description = searchError ?: "Security rules prevented searching this member ID.",
-                                    icon = {
-                                        Icon(Icons.Filled.Lock, contentDescription = null, tint = WarningOrange, modifier = Modifier.size(48.dp))
-                                    }
-                                )
-                            }
-                            SearchErrorCategory.SELF_SEARCH -> {
-                                EmptyState(
-                                    title = "That's Your Own Member ID",
-                                    description = searchError ?: "You cannot search for your own Member ID.",
-                                    icon = {
-                                        Icon(Icons.Filled.AccountCircle, contentDescription = null, tint = BondlyPink, modifier = Modifier.size(48.dp))
-                                    }
-                                )
-                            }
-                            else -> {
-                                EmptyState(
-                                    title = "No Member Found",
-                                    description = searchError ?: "Double check the Bondly Member ID (e.g. BD979241) and try again.",
-                                    icon = {
-                                        Icon(Icons.Filled.SearchOff, contentDescription = null, tint = TextMuted, modifier = Modifier.size(48.dp))
-                                    }
-                                )
-                            }
+                            SearchErrorCategory.NETWORK -> EmptyState(
+                                title = "Connection Error",
+                                description = searchError ?: "Unable to connect. Please check your internet connection.",
+                                icon = { Icon(Icons.Filled.WifiOff, contentDescription = null, tint = ErrorRed, modifier = Modifier.size(34.dp)) }
+                            )
+                            SearchErrorCategory.PERMISSION -> EmptyState(
+                                title = "Access Restricted",
+                                description = searchError ?: "Security rules prevented searching this member ID.",
+                                icon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = WarningOrange, modifier = Modifier.size(34.dp)) }
+                            )
+                            SearchErrorCategory.SELF_SEARCH -> EmptyState(
+                                title = "That's Your Own Member ID",
+                                description = searchError ?: "You cannot search for your own Member ID.",
+                                icon = { Icon(Icons.Filled.AccountCircle, contentDescription = null, tint = palette.brandPrimary, modifier = Modifier.size(34.dp)) }
+                            )
+                            else -> EmptyState(
+                                title = "No Member Found",
+                                description = searchError ?: "Double check the Bondly Member ID (e.g. BD979241) and try again.",
+                                icon = { Icon(Icons.Filled.SearchOff, contentDescription = null, tint = palette.textMuted, modifier = Modifier.size(34.dp)) }
+                            )
                         }
                     }
                 }

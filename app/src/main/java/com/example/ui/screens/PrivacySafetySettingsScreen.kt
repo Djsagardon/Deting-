@@ -1,8 +1,7 @@
 package com.example.ui.screens
 
 import android.widget.Toast
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -14,7 +13,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.data.repository.BondlyRepository
 import com.example.ui.theme.*
 import kotlinx.coroutines.launch
@@ -26,78 +24,98 @@ fun PrivacySafetySettingsScreen(
     repository: BondlyRepository,
     onBack: () -> Unit
 ) {
+    val palette = BondlyTheme.colors
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val userProfile by repository.observeProfile(currentUserId).collectAsState(initial = null)
 
     var showOnlineStatus by remember { mutableStateOf(true) }
-    var allowCallsFromMatchesOnly by remember { mutableStateOf(false) }
+    var allowCallsFromMatchesOnly by remember { mutableStateOf(true) }
+    var isUpdating by remember { mutableStateOf(false) }
 
     LaunchedEffect(userProfile) {
         userProfile?.let {
             showOnlineStatus = it.showOnlineStatus
+            allowCallsFromMatchesOnly = !it.allowCallsFrom.equals("everyone", ignoreCase = true)
         }
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Privacy & Safety", fontWeight = FontWeight.Bold, color = TextWhite) },
+                title = {
+                    Text(
+                        "Privacy & Safety",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextWhite)
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = palette.textPrimary)
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalDark)
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = palette.background)
             )
         },
-        containerColor = CharcoalDark
+        containerColor = palette.background
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .widthIn(max = 640.dp)
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = CharcoalCard),
-                border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder),
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = palette.card),
+                border = BorderStroke(1.dp, palette.border),
+                elevation = CardDefaults.cardElevation(defaultElevation = if (palette.isDark) 0.dp else 2.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(18.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Show Online Activity", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                            Text("Show Online Activity", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                             Spacer(modifier = Modifier.height(2.dp))
-                            Text("Let matches see when you are active on Bondly", fontSize = 12.sp, color = TextMuted)
+                            Text("Let matches see when you are active on Bondly", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
                         }
+                        Spacer(modifier = Modifier.width(12.dp))
                         Switch(
                             checked = showOnlineStatus,
+                            enabled = !isUpdating && userProfile != null,
                             onCheckedChange = { checked ->
+                                val base = userProfile ?: return@Switch
                                 showOnlineStatus = checked
+                                isUpdating = true
                                 coroutineScope.launch {
-                                    userProfile?.let {
-                                        repository.saveProfile(it.copy(showOnlineStatus = checked))
-                                        Toast.makeText(context, "Privacy setting saved", Toast.LENGTH_SHORT).show()
+                                    val res = repository.saveProfile(base.copy(showOnlineStatus = checked))
+                                    isUpdating = false
+                                    if (res.isSuccess) {
+                                        Toast.makeText(context, "Online activity visibility saved", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        showOnlineStatus = base.showOnlineStatus
+                                        Toast.makeText(context, res.exceptionOrNull()?.localizedMessage ?: "Could not save setting", Toast.LENGTH_SHORT).show()
                                     }
                                 }
                             },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = TextWhite,
-                                checkedTrackColor = BondlyPink,
-                                uncheckedThumbColor = TextMuted,
-                                uncheckedTrackColor = CharcoalCardElevated
+                                checkedTrackColor = palette.brandPrimary,
+                                uncheckedThumbColor = palette.textMuted,
+                                uncheckedTrackColor = palette.cardElevated
                             )
                         )
                     }
 
-                    Divider(color = CharcoalBorder, thickness = 0.5.dp, modifier = Modifier.padding(vertical = 12.dp))
+                    HorizontalDivider(color = palette.border.copy(alpha = 0.7f), thickness = 0.6.dp, modifier = Modifier.padding(vertical = 14.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -105,21 +123,35 @@ fun PrivacySafetySettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Only Matches Can Call", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
+                            Text("Only Matches Can Call", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                             Spacer(modifier = Modifier.height(2.dp))
-                            Text("Restrict incoming calls strictly to mutual matches", fontSize = 12.sp, color = TextMuted)
+                            Text("Restrict incoming calls strictly to mutual matches", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
                         }
+                        Spacer(modifier = Modifier.width(12.dp))
                         Switch(
                             checked = allowCallsFromMatchesOnly,
+                            enabled = !isUpdating && userProfile != null,
                             onCheckedChange = { checked ->
+                                val base = userProfile ?: return@Switch
                                 allowCallsFromMatchesOnly = checked
-                                Toast.makeText(context, "Call preference updated", Toast.LENGTH_SHORT).show()
+                                isUpdating = true
+                                coroutineScope.launch {
+                                    val newPref = if (checked) "matches" else "everyone"
+                                    val res = repository.saveProfile(base.copy(allowCallsFrom = newPref))
+                                    isUpdating = false
+                                    if (res.isSuccess) {
+                                        Toast.makeText(context, "Call preference saved", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        allowCallsFromMatchesOnly = !base.allowCallsFrom.equals("everyone", ignoreCase = true)
+                                        Toast.makeText(context, res.exceptionOrNull()?.localizedMessage ?: "Could not save setting", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
                             },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = TextWhite,
-                                checkedTrackColor = BondlyPink,
-                                uncheckedThumbColor = TextMuted,
-                                uncheckedTrackColor = CharcoalCardElevated
+                                checkedTrackColor = palette.brandPrimary,
+                                uncheckedThumbColor = palette.textMuted,
+                                uncheckedTrackColor = palette.cardElevated
                             )
                         )
                     }
@@ -127,19 +159,19 @@ fun PrivacySafetySettingsScreen(
             }
 
             Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = CharcoalCard),
-                border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder),
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = palette.card),
+                border = BorderStroke(1.dp, palette.border),
+                elevation = CardDefaults.cardElevation(defaultElevation = if (palette.isDark) 0.dp else 2.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Zero Contact Sharing Protection", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = BondlyPink)
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Text("Zero Contact Sharing Protection", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.brandPrimary)
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        "Bondly's safety engine actively redacts external contact info (phone numbers, WhatsApp links, payment handles) in initial chats to safeguard all community members.",
-                        fontSize = 12.sp,
-                        color = TextLightGrey,
-                        lineHeight = 18.sp
+                        "Bondly's safety filter protects community members by blocking external contact info (phone numbers, WhatsApp links, payment handles) in early chats.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
                     )
                 }
             }

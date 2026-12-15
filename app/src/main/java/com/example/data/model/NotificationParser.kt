@@ -18,7 +18,7 @@ object NotificationParser {
 
     fun fromSnapshot(snapshot: DocumentSnapshot?): NotificationItem? {
         if (snapshot == null || !snapshot.exists()) return null
-        val raw = snapshot.data ?: return null
+        val raw = snapshot.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) ?: return null
         return fromMap(snapshot.id, raw)
     }
 
@@ -42,6 +42,10 @@ object NotificationParser {
             ?: coerceBooleanNullable(raw["isDelivered"])
             ?: (deliveryStatus == "delivered" || deliveryStatus == "read" || read)
 
+        val neverExpires = coerceBooleanNullable(raw["neverExpires"])
+            ?: (type.equals("match", ignoreCase = true) || type.equals("match_accepted", ignoreCase = true))
+        val expiresAt = coerceTimestamp(raw["expiresAt"])
+
         val createdAt = coerceTimestamp(raw["createdAt"])
             ?: coerceTimestamp(raw["timestamp"])
         val deliveredAt = coerceTimestamp(raw["deliveredAt"])
@@ -60,6 +64,8 @@ object NotificationParser {
             read = read,
             delivered = delivered,
             deliveryStatus = deliveryStatus,
+            neverExpires = neverExpires,
+            expiresAt = expiresAt,
             createdAt = createdAt,
             deliveredAt = deliveredAt,
             readAt = readAt

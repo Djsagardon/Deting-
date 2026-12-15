@@ -3,14 +3,18 @@ package com.example
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.example.ui.BondlyApp
 import com.example.ui.theme.BondlyTheme
+import com.example.util.BondlyThemeMode
+import com.example.util.NetworkConnectivityManager
+import com.example.util.ThemePreferenceManager
 
 data class NotificationPayload(
     val type: String = "",
@@ -25,11 +29,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        com.example.util.NetworkConnectivityManager.initialize(applicationContext)
+        NetworkConnectivityManager.initialize(applicationContext)
+        ThemePreferenceManager.initialize(applicationContext)
         enableEdgeToEdge()
         extractNotificationPayload(intent)
         setContent {
-            BondlyTheme {
+            val themeMode by ThemePreferenceManager.themeMode.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+            val darkTheme = when (themeMode) {
+                BondlyThemeMode.DARK -> true
+                BondlyThemeMode.LIGHT -> false
+                BondlyThemeMode.SYSTEM -> systemDark
+            }
+            BondlyTheme(darkTheme = darkTheme) {
                 BondlyApp(
                     incomingNotification = activeNotificationPayload,
                     onConsumeNotification = { activeNotificationPayload = null }
@@ -58,4 +70,3 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
-

@@ -2,9 +2,12 @@ package com.example.ui.screens
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -17,34 +20,47 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.data.model.ChatMessage
+import com.example.data.model.ChatMessageParser
+import com.example.data.model.ChatMessagesState
 import com.example.data.model.DailyUsageQuota
 import com.example.data.model.Match
+import com.example.data.model.MatchesUiState
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
+import com.example.ui.components.EmptyState
+import com.example.ui.components.ErrorState
+import com.example.ui.components.FullScreenImageViewer
+import com.example.ui.components.LoadingState
 import com.example.ui.theme.*
 import com.example.util.AsiaKolkataTime
+import com.example.util.BondlyErrorClassifier
 import com.example.util.ContactSharingFilter
+import com.example.util.NetworkConnectivityManager
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,25 +73,36 @@ fun MatchesAndChatScreen(
     initialPartnerUid: String? = null,
     onClearInitialPartner: () -> Unit = {}
 ) {
+    val palette = BondlyTheme.colors
     val coroutineScope = rememberCoroutineScope()
-    val matchesFlow = remember(currentUserId) { repository.observeMatches() }
-    val matches by matchesFlow.collectAsState(initial = emptyList())
+    var refreshKey by remember { mutableIntStateOf(0) }
+    val matchesStateFlow = remember(currentUserId, refreshKey) { repository.observeMatchesState() }
+    val matchesState by matchesStateFlow.collectAsState(initial = MatchesUiState.Loading)
+    val matches = remember(matchesState) {
+        (matchesState as? MatchesUiState.Loaded)?.matches ?: emptyList()
+    }
     var selectedMatch by remember { mutableStateOf<Match?>(null) }
-    var isTrustedAdmin by remember { mutableStateOf(false) }
+    var actionSheetMatch by remember { mutableStateOf<Match?>(null) }
+    var isTrustedAdmin by remember(currentUserId) { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
 
     LaunchedEffect(currentUserId) {
         isTrustedAdmin = repository.checkIsAdmin(currentUserId)
     }
 
-    LaunchedEffect(initialPartnerUid, matches) {
-        if (!initialPartnerUid.isNullOrEmpty()) {
-            val existing = matches.find { it.user1Id == initialPartnerUid || it.user2Id == initialPartnerUid }
+    // Open target chat from notifications or PublicProfileScreen (supports BOTH matchId and partnerUid)
+    LaunchedEffect(initialPartnerUid, matches, isTrustedAdmin) {
+        val target = initialPartnerUid?.trim().orEmpty()
+        if (target.isNotEmpty()) {
+            val existing = matches.find {
+                it.id == target || it.user1Id == target || it.user2Id == target
+            }
             if (existing != null) {
                 selectedMatch = existing
                 onClearInitialPartner()
-            } else if (isTrustedAdmin) {
+            } else if (isTrustedAdmin && !target.contains("_")) {
                 coroutineScope.launch {
-                    val res = repository.getOrCreateAdminMatch(initialPartnerUid)
+                    val res = repository.getOrCreateAdminMatch(target)
                     res.onSuccess { m ->
                         selectedMatch = m
                         onClearInitialPartner()
@@ -85,17 +112,30 @@ fun MatchesAndChatScreen(
         }
     }
 
+    // Mark unread conversations as delivered once visible in the recipient's match list
+    val unreadMatchSignature = remember(matches, currentUserId, selectedMatch?.id) {
+        matches
+            .filter { it.id != selectedMatch?.id && it.unreadCountFor(currentUserId) > 0 }
+            .joinToString(",") { "${it.id}:${it.unreadCountFor(currentUserId)}" }
+    }
+    LaunchedEffect(unreadMatchSignature) {
+        matches
+            .filter { it.id != selectedMatch?.id && it.unreadCountFor(currentUserId) > 0 }
+            .forEach { match ->
+                repository.markConversationMessagesAsDelivered(match.id)
+            }
+    }
+
     BackHandler(enabled = selectedMatch != null) {
         selectedMatch = null
     }
 
-    // If a chat is open, render ActiveChatView
     val activeMatch = selectedMatch
     if (activeMatch != null) {
         val liveMatch = matches.find { it.id == activeMatch.id } ?: activeMatch
-        val partnerUid = if (liveMatch.user1Id == currentUserId) liveMatch.user2Id else liveMatch.user1Id
-        val partnerName = if (liveMatch.user1Id == currentUserId) liveMatch.user2Name else liveMatch.user1Name
-        val partnerPhoto = if (liveMatch.user1Id == currentUserId) liveMatch.user2Photo else liveMatch.user1Photo
+        val partnerUid = liveMatch.partnerId(currentUserId)
+        val partnerName = liveMatch.partnerName(currentUserId)
+        val partnerPhoto = liveMatch.partnerPhoto(currentUserId)
 
         ActiveChatView(
             match = liveMatch,
@@ -113,40 +153,123 @@ fun MatchesAndChatScreen(
         return
     }
 
-    // MAIN CONVERSATIONS LIST
+    val filteredMatches = remember(matches, searchQuery, currentUserId) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) {
+            matches
+        } else {
+            matches.filter { m ->
+                val pName = m.partnerName(currentUserId)
+                val pMemberId = m.partnerMemberId(currentUserId)
+                pName.contains(q, ignoreCase = true) ||
+                    pMemberId.contains(q, ignoreCase = true) ||
+                    m.lastMessage.contains(q, ignoreCase = true)
+            }
+        }
+    }
+
+    val totalUnread = remember(matches, currentUserId) {
+        matches.sumOf { it.unreadCountFor(currentUserId) }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(CharcoalDark)
+            .background(palette.background)
     ) {
-        // Top Header
+        // Header
         Surface(
-            color = CharcoalSurface,
-            tonalElevation = 4.dp,
-            modifier = Modifier.fillMaxWidth()
+            color = palette.background,
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "Matches & Chats",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = TextWhite,
-                    fontWeight = FontWeight.Bold
-                )
+            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "Messages",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = palette.textPrimary,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = if (matches.isEmpty()) "Your confirmed matches appear here"
+                            else if (totalUnread > 0) "$totalUnread unread · ${matches.size} connections"
+                            else "${matches.size} confirmed connection${if (matches.size == 1) "" else "s"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textMuted
+                        )
+                    }
+                }
+
+                if (matches.size >= 2) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = {
+                            Text(
+                                text = "Search conversations...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textMuted
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.Search,
+                                contentDescription = null,
+                                tint = palette.textMuted,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = "Clear search",
+                                        tint = palette.textMuted,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = palette.brandPrimary,
+                            unfocusedBorderColor = palette.border,
+                            focusedContainerColor = palette.card,
+                            unfocusedContainerColor = palette.card,
+                            focusedTextColor = palette.textPrimary,
+                            unfocusedTextColor = palette.textPrimary,
+                            cursorColor = palette.brandPrimary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("matches_search_input")
+                    )
+                }
             }
         }
 
-        // CONFIRMED MATCHES CAROUSEL
-        if (matches.isNotEmpty()) {
+        // Confirmed Matches Story Carousel
+        if (matchesState is MatchesUiState.Loaded && matches.isNotEmpty() && searchQuery.isBlank()) {
             Text(
-                text = "New Connections",
-                color = BondlyPink,
-                fontSize = 13.sp,
+                text = "Your Matches",
+                color = palette.brandPrimary,
+                style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 8.dp)
+                modifier = Modifier.padding(start = 20.dp, top = 4.dp, bottom = 10.dp)
             )
 
             LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 items(matches, key = { "avatar_${it.id}" }) { match ->
@@ -155,75 +278,141 @@ fun MatchesAndChatScreen(
                         currentUserId = currentUserId,
                         viewerIsAdmin = isTrustedAdmin,
                         repository = repository,
-                        onClick = { selectedMatch = match }
+                        onClick = { actionSheetMatch = match }
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
-            HorizontalDivider(color = CharcoalBorder, thickness = 0.5.dp)
+            Spacer(modifier = Modifier.height(14.dp))
+            HorizontalDivider(color = palette.border.copy(alpha = 0.7f), thickness = 0.8.dp)
         }
 
-        // ALL CONFIRMED MATCHES LIST
-        if (matches.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(32.dp)
+        // Loading / Error / Empty / Conversations List
+        when (val state = matchesState) {
+            is MatchesUiState.Loading -> {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        Icons.Outlined.ChatBubbleOutline,
-                        contentDescription = null,
-                        tint = TextMuted,
-                        modifier = Modifier.size(54.dp)
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = "No connections yet",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = TextWhite,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Explore profiles in Discover and send match requests to start real conversations!",
-                        color = TextMuted,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        fontSize = 13.sp
+                    LoadingState(message = "Loading your matches...")
+                }
+            }
+
+            is MatchesUiState.Error -> {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    ErrorState(
+                        message = state.message,
+                        onRetry = { refreshKey++ }
                     )
                 }
             }
-        } else {
-            Text(
-                text = "All Confirmed Matches",
-                color = TextLightGrey,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 6.dp)
-            )
 
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(vertical = 4.dp)
-            ) {
-                items(matches, key = { it.id }) { match ->
-                    MatchConversationRow(
-                        match = match,
-                        currentUserId = currentUserId,
-                        viewerIsAdmin = isTrustedAdmin,
-                        repository = repository,
-                        onClick = { selectedMatch = match }
+            is MatchesUiState.Loaded -> {
+                if (matches.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        EmptyState(
+                            title = "No connections yet",
+                            description = "Explore profiles in Discover and accept incoming requests to see your mutual matches here.",
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.ChatBubbleOutline,
+                                    contentDescription = null,
+                                    tint = palette.brandPrimary,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
+                        )
+                    }
+                } else if (filteredMatches.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        EmptyState(
+                            title = "No matching chats",
+                            description = "Try searching with a different name, Member ID, or keyword."
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "Conversations",
+                        color = palette.textSecondary,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(start = 20.dp, top = 12.dp, bottom = 6.dp)
                     )
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(filteredMatches, key = { it.id }) { match ->
+                            MatchConversationRow(
+                                match = match,
+                                currentUserId = currentUserId,
+                                viewerIsAdmin = isTrustedAdmin,
+                                repository = repository,
+                                onOpenChat = { selectedMatch = match },
+                                onStartAudioCall = { partnerUid, displayName ->
+                                    onStartCall(partnerUid, displayName, false)
+                                },
+                                onStartVideoCall = { partnerUid, displayName ->
+                                    onStartCall(partnerUid, displayName, true)
+                                },
+                                onOpenProfile = { partnerUid ->
+                                    onNavigateToPublicProfile(partnerUid)
+                                }
+                            )
+                        }
+                        item { Spacer(modifier = Modifier.height(12.dp)) }
+                    }
                 }
             }
         }
+    }
+
+    val sheetMatch = actionSheetMatch
+    if (sheetMatch != null) {
+        MatchedProfileActionSheet(
+            match = sheetMatch,
+            currentUserId = currentUserId,
+            viewerIsAdmin = isTrustedAdmin,
+            repository = repository,
+            onDismiss = { actionSheetMatch = null },
+            onOpenChat = {
+                actionSheetMatch = null
+                selectedMatch = sheetMatch
+            },
+            onStartAudioCall = { partnerUid, displayName ->
+                actionSheetMatch = null
+                onStartCall(partnerUid, displayName, false)
+            },
+            onStartVideoCall = { partnerUid, displayName ->
+                actionSheetMatch = null
+                onStartCall(partnerUid, displayName, true)
+            },
+            onOpenProfile = { partnerUid ->
+                actionSheetMatch = null
+                onNavigateToPublicProfile(partnerUid)
+            }
+        )
     }
 }
 
@@ -236,6 +425,7 @@ private fun MemberCircleAvatar(
     withGradientBorder: Boolean = false,
     onClick: (() -> Unit)? = null
 ) {
+    val palette = BondlyTheme.colors
     val baseModifier = Modifier
         .size(size)
         .let { if (onClick != null) it.clickable { onClick() } else it }
@@ -244,7 +434,7 @@ private fun MemberCircleAvatar(
         val imageModifier = Modifier
             .fillMaxSize()
             .clip(CircleShape)
-            .let { if (withGradientBorder) it.border(2.dp, BondlyGradient, CircleShape) else it }
+            .let { if (withGradientBorder) it.border(2.2.dp, BondlyGradient, CircleShape) else it }
 
         if (photoUrl.isNotBlank()) {
             AsyncImage(
@@ -255,13 +445,13 @@ private fun MemberCircleAvatar(
             )
         } else {
             Box(
-                modifier = imageModifier.background(CharcoalCardElevated),
+                modifier = imageModifier.background(palette.brandPrimarySoft),
                 contentAlignment = Alignment.Center
             ) {
                 val initial = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
                 Text(
                     text = initial,
-                    color = BondlyPink,
+                    color = palette.brandPrimary,
                     fontWeight = FontWeight.Bold,
                     fontSize = (size.value * 0.36f).sp
                 )
@@ -274,8 +464,8 @@ private fun MemberCircleAvatar(
                     .size(13.dp)
                     .align(Alignment.BottomEnd)
                     .clip(CircleShape)
-                    .background(OnlineGreen)
-                    .border(2.dp, CharcoalDark, CircleShape)
+                    .background(OnlineGreenBright)
+                    .border(2.dp, palette.surface, CircleShape)
             )
         }
     }
@@ -289,6 +479,7 @@ private fun MatchCarouselAvatar(
     repository: BondlyRepository,
     onClick: () -> Unit
 ) {
+    val palette = BondlyTheme.colors
     val partnerUid = if (match.user1Id == currentUserId) match.user2Id else match.user1Id
     val fallbackName = if (match.user1Id == currentUserId) match.user2Name else match.user1Name
     val fallbackPhoto = if (match.user1Id == currentUserId) match.user2Photo else match.user1Photo
@@ -301,7 +492,10 @@ private fun MatchCarouselAvatar(
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
+            .width(68.dp)
+            .clip(RoundedCornerShape(14.dp))
             .clickable { onClick() }
+            .padding(vertical = 2.dp)
             .testTag("match_avatar_${match.id}")
     ) {
         MemberCircleAvatar(
@@ -311,11 +505,11 @@ private fun MatchCarouselAvatar(
             showOnlineDot = isOnline,
             withGradientBorder = true
         )
-        Spacer(modifier = Modifier.height(4.dp))
+        Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = displayName.split(" ").firstOrNull() ?: displayName,
-            color = TextLightGrey,
-            fontSize = 11.sp,
+            color = palette.textPrimary,
+            style = MaterialTheme.typography.labelSmall,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
@@ -328,121 +522,377 @@ private fun MatchConversationRow(
     currentUserId: String,
     viewerIsAdmin: Boolean,
     repository: BondlyRepository,
-    onClick: () -> Unit
+    onOpenChat: () -> Unit,
+    onStartAudioCall: (partnerUid: String, displayName: String) -> Unit,
+    onStartVideoCall: (partnerUid: String, displayName: String) -> Unit,
+    onOpenProfile: (partnerUid: String) -> Unit
 ) {
-    val partnerUid = if (match.user1Id == currentUserId) match.user2Id else match.user1Id
-    val fallbackName = if (match.user1Id == currentUserId) match.user2Name else match.user1Name
-    val fallbackPhoto = if (match.user1Id == currentUserId) match.user2Photo else match.user1Photo
+    val palette = BondlyTheme.colors
+    val partnerUid = match.partnerId(currentUserId)
+    val fallbackName = match.partnerName(currentUserId)
+    val fallbackPhoto = match.partnerPhoto(currentUserId)
+    val fallbackMemberId = match.partnerMemberId(currentUserId)
     val partnerProfile by repository.observePublicProfile(partnerUid).collectAsState(initial = null)
 
-    val displayName = partnerProfile?.displayName?.ifBlank { fallbackName } ?: fallbackName
+    val displayName = partnerProfile?.displayName?.ifBlank { fallbackName }?.ifBlank { "Bondly Member" } ?: fallbackName.ifBlank { "Bondly Member" }
     val photoUrl = partnerProfile?.profilePhotoUrls?.firstOrNull()?.ifBlank { fallbackPhoto } ?: fallbackPhoto
+    val memberId = partnerProfile?.effectiveMemberId?.ifBlank { fallbackMemberId } ?: fallbackMemberId
+    val partnerAge = partnerProfile?.age ?: 0
+    val partnerCity = partnerProfile?.city?.trim().orEmpty()
     val isOnline = partnerProfile?.isVisibleOnlineTo(viewerIsAdmin) == true
     val unreadCount = match.unreadCountFor(currentUserId)
     val hasRealMsg = match.hasRealMessage()
-    val previewText = if (hasRealMsg) match.lastMessage else "Start a conversation"
+    val isLastMine = match.lastMessageSenderId == currentUserId
+    val previewText = when {
+        !hasRealMsg -> "Tap to say hello"
+        isLastMine -> "You: ${match.lastMessage}"
+        else -> match.lastMessage
+    }
     val timeLabel = remember(match.lastMessageTimestamp, match.createdAt) {
         AsiaKolkataTime.formatRelativeMessageTime(match.lastMessageTimestamp ?: match.createdAt)
     }
 
-    Surface(
-        color = CharcoalSurface,
+    val headerTitle = if (partnerAge >= 18) "$displayName, $partnerAge" else displayName
+    val subtitleMeta = buildList {
+        if (memberId.isNotBlank()) add(memberId)
+        if (partnerCity.isNotBlank()) add(partnerCity)
+    }.joinToString(" · ")
+
+    Card(
+        onClick = onOpenChat,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 4.dp)
             .testTag("match_row_${match.id}"),
-        shape = RoundedCornerShape(16.dp),
-        border = androidx.compose.foundation.BorderStroke(
-            width = if (unreadCount > 0) 1.dp else 0.5.dp,
-            color = if (unreadCount > 0) BondlyPink.copy(alpha = 0.6f) else CharcoalBorder
-        )
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (unreadCount > 0) palette.cardElevated else palette.card
+        ),
+        border = BorderStroke(
+            width = if (unreadCount > 0) 1.2.dp else 1.dp,
+            color = if (unreadCount > 0) palette.brandPrimary.copy(alpha = 0.55f) else palette.border
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (palette.isDark) 0.dp else 1.dp)
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                MemberCircleAvatar(
+                    photoUrl = photoUrl,
+                    displayName = displayName,
+                    size = 56.dp,
+                    showOnlineDot = isOnline,
+                    withGradientBorder = unreadCount > 0,
+                    onClick = { if (partnerUid.isNotBlank()) onOpenProfile(partnerUid) }
+                )
+
+                Spacer(modifier = Modifier.width(14.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = headerTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.textPrimary,
+                            fontWeight = if (unreadCount > 0) FontWeight.Bold else FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (timeLabel.isNotBlank()) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = timeLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (unreadCount > 0) palette.brandPrimary else palette.textMuted,
+                                fontWeight = if (unreadCount > 0) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
+                    }
+
+                    if (subtitleMeta.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = subtitleMeta,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = previewText,
+                            color = when {
+                                !hasRealMsg -> palette.brandPrimary
+                                unreadCount > 0 -> palette.textPrimary
+                                else -> palette.textMuted
+                            },
+                            fontWeight = if (unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+
+                        if (unreadCount > 0) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 22.dp, minHeight = 22.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.brandPrimary)
+                                    .padding(horizontal = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (unreadCount > 99) "99+" else unreadCount.toString(),
+                                    color = TextWhite,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(color = palette.border.copy(alpha = 0.55f), thickness = 0.6.dp)
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                MatchQuickActionChip(
+                    label = "Chat",
+                    icon = Icons.Outlined.ChatBubbleOutline,
+                    tint = palette.brandPrimary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("match_chat_action_${match.id}"),
+                    onClick = onOpenChat
+                )
+                MatchQuickActionChip(
+                    label = "Audio",
+                    icon = Icons.Filled.Call,
+                    tint = OnlineGreen,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("match_audio_call_action_${match.id}"),
+                    onClick = { if (partnerUid.isNotBlank()) onStartAudioCall(partnerUid, displayName) }
+                )
+                MatchQuickActionChip(
+                    label = "Video",
+                    icon = Icons.Filled.Videocam,
+                    tint = SuperLikeBlue,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("match_video_call_action_${match.id}"),
+                    onClick = { if (partnerUid.isNotBlank()) onStartVideoCall(partnerUid, displayName) }
+                )
+                MatchQuickActionChip(
+                    label = "Profile",
+                    icon = Icons.Filled.Person,
+                    tint = palette.textSecondary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("match_profile_action_${match.id}"),
+                    onClick = { if (partnerUid.isNotBlank()) onOpenProfile(partnerUid) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MatchQuickActionChip(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    tint: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val palette = BondlyTheme.colors
+    Surface(
+        onClick = onClick,
+        modifier = modifier.heightIn(min = 38.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = palette.cardElevated.copy(alpha = 0.7f),
+        border = BorderStroke(0.8.dp, palette.border.copy(alpha = 0.7f))
     ) {
         Row(
-            modifier = Modifier.padding(12.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = tint,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.textPrimary,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MatchedProfileActionSheet(
+    match: Match,
+    currentUserId: String,
+    viewerIsAdmin: Boolean,
+    repository: BondlyRepository,
+    onDismiss: () -> Unit,
+    onOpenChat: () -> Unit,
+    onStartAudioCall: (partnerUid: String, displayName: String) -> Unit,
+    onStartVideoCall: (partnerUid: String, displayName: String) -> Unit,
+    onOpenProfile: (partnerUid: String) -> Unit
+) {
+    val palette = BondlyTheme.colors
+    val partnerUid = match.partnerId(currentUserId)
+    val fallbackName = match.partnerName(currentUserId)
+    val fallbackPhoto = match.partnerPhoto(currentUserId)
+    val fallbackMemberId = match.partnerMemberId(currentUserId)
+    val partnerProfile by repository.observePublicProfile(partnerUid).collectAsState(initial = null)
+
+    val displayName = partnerProfile?.displayName?.ifBlank { fallbackName }?.ifBlank { "Bondly Member" } ?: fallbackName.ifBlank { "Bondly Member" }
+    val photoUrl = partnerProfile?.profilePhotoUrls?.firstOrNull()?.ifBlank { fallbackPhoto } ?: fallbackPhoto
+    val memberId = partnerProfile?.effectiveMemberId?.ifBlank { fallbackMemberId } ?: fallbackMemberId
+    val partnerAge = partnerProfile?.age ?: 0
+    val partnerCity = partnerProfile?.city?.trim().orEmpty()
+    val isOnline = partnerProfile?.isVisibleOnlineTo(viewerIsAdmin) == true
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = palette.card,
+        contentColor = palette.textPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
             MemberCircleAvatar(
                 photoUrl = photoUrl,
                 displayName = displayName,
-                size = 52.dp,
+                size = 76.dp,
                 showOnlineDot = isOnline,
-                withGradientBorder = false
+                withGradientBorder = true
             )
-
-            Spacer(modifier = Modifier.width(14.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = TextWhite,
-                        fontWeight = if (unreadCount > 0) FontWeight.Bold else FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (timeLabel.isNotBlank()) {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = timeLabel,
-                            fontSize = 11.sp,
-                            color = if (unreadCount > 0) BondlyPink else TextMuted,
-                            fontWeight = if (unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal
-                        )
-                    }
-                }
-
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = if (partnerAge >= 18) "$displayName, $partnerAge" else displayName,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = palette.textPrimary
+            )
+            val meta = buildList {
+                if (memberId.isNotBlank()) add(memberId)
+                if (partnerCity.isNotBlank()) add(partnerCity)
+                if (isOnline) add("Online now")
+            }.joinToString(" · ")
+            if (meta.isNotBlank()) {
                 Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = meta,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary
+                )
+            }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
+            Spacer(modifier = Modifier.height(20.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onOpenChat,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("sheet_open_chat_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.brandPrimary)
                 ) {
-                    Text(
-                        text = previewText,
-                        color = when {
-                            !hasRealMsg -> BondlyPink
-                            unreadCount > 0 -> TextWhite
-                            else -> TextLightGrey
-                        },
-                        fontWeight = if (unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Icon(Icons.Outlined.ChatBubbleOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Open Chat", fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = { if (partnerUid.isNotBlank()) onOpenProfile(partnerUid) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("sheet_view_profile_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, palette.border)
+                ) {
+                    Icon(Icons.Filled.Person, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("View Profile", fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                }
+            }
 
-                    if (unreadCount > 0) {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .defaultMinSize(minWidth = 22.dp, minHeight = 22.dp)
-                                .clip(CircleShape)
-                                .background(BondlyPink)
-                                .padding(horizontal = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = if (unreadCount > 99) "99+" else unreadCount.toString(),
-                                color = TextWhite,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { if (partnerUid.isNotBlank()) onStartAudioCall(partnerUid, displayName) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("sheet_audio_call_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, OnlineGreen.copy(alpha = 0.5f))
+                ) {
+                    Icon(Icons.Filled.Call, contentDescription = null, tint = OnlineGreen, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Audio Call", fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                }
+                OutlinedButton(
+                    onClick = { if (partnerUid.isNotBlank()) onStartVideoCall(partnerUid, displayName) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("sheet_video_call_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, SuperLikeBlue.copy(alpha = 0.5f))
+                ) {
+                    Icon(Icons.Filled.Videocam, contentDescription = null, tint = SuperLikeBlue, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Video Call", fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                 }
             }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ActiveChatView(
     match: Match,
@@ -457,15 +907,18 @@ fun ActiveChatView(
     onStartCall: (Boolean) -> Unit,
     onViewProfile: () -> Unit
 ) {
+    val palette = BondlyTheme.colors
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    val messagesFlow = remember(match.id) { repository.observeMessages(match.id) }
+    var retryKey by remember(match.id) { mutableIntStateOf(0) }
+    val messagesStateFlow = remember(match.id, retryKey) { repository.observeMessagesState(match.id) }
     val partnerProfileFlow = remember(partnerUid) { repository.observePublicProfile(partnerUid) }
     val dailyUsageFlow = remember(currentUserId) { repository.observeDailyUsage(currentUserId) }
 
-    val messages by messagesFlow.collectAsState(initial = emptyList())
+    val messagesState by messagesStateFlow.collectAsState(initial = ChatMessagesState.Loading)
+    val messages = (messagesState as? ChatMessagesState.Loaded)?.messages ?: emptyList()
     val partnerProfile by partnerProfileFlow.collectAsState(initial = null)
     val dailyUsage by dailyUsageFlow.collectAsState(
         initial = DailyUsageQuota(dateKey = AsiaKolkataTime.todayDateKey(), isUnlimited = isAdmin)
@@ -475,29 +928,93 @@ fun ActiveChatView(
     val resolvedPartnerPhoto = partnerProfile?.profilePhotoUrls?.firstOrNull()?.ifBlank { partnerPhoto } ?: partnerPhoto
     val isPartnerOnline = partnerProfile?.isVisibleOnlineTo(isAdmin) == true
 
-    var inputText by remember { mutableStateOf("") }
-    var isSending by remember { mutableStateOf(false) }
-    var warningMessage by remember { mutableStateOf<String?>(null) }
-    var showFullPhoto by remember { mutableStateOf(false) }
+    var inputText by remember(match.id) { mutableStateOf("") }
+    var pendingClientMessageId by remember(match.id) { mutableStateOf<String?>(null) }
+    var isSending by remember(match.id) { mutableStateOf(false) }
+    var warningMessage by remember(match.id) { mutableStateOf<String?>(null) }
+    var fullScreenPhotoUrl by remember { mutableStateOf<String?>(null) }
+    var messageForAction by remember { mutableStateOf<ChatMessage?>(null) }
 
     val quotaExhausted = !isAdmin && !dailyUsage.isUnlimited && dailyUsage.remainingMessages <= 0
 
-    // Auto mark all incoming messages as seen when reading
-    LaunchedEffect(match.id, messages.size) {
-        repository.markAllMessagesAsSeen(match.id)
+    // Mark incoming unseen messages as seen in real time whenever visible
+    val unseenPartnerMessageIds = remember(messages, currentUserId) {
+        messages
+            .filter { it.senderId != currentUserId && it.status != "seen" && it.id.isNotBlank() }
+            .map { it.id }
+    }
+    LaunchedEffect(match.id, unseenPartnerMessageIds) {
+        if (unseenPartnerMessageIds.isNotEmpty()) {
+            repository.markMessagesAsSeen(match.id, unseenPartnerMessageIds)
+        } else if (match.unreadCountFor(currentUserId) > 0) {
+            repository.markAllMessagesAsSeen(match.id)
+        }
     }
 
-    // Auto-scroll to bottom on new message
-    LaunchedEffect(messages.size) {
+    // Auto-scroll to newest message
+    val lastMessageId = messages.lastOrNull()?.id
+    LaunchedEffect(messages.size, lastMessageId) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
         }
     }
 
-    if (showFullPhoto && resolvedPartnerPhoto.isNotBlank()) {
-        com.example.ui.components.FullScreenImageViewer(
-            photoUrls = listOf(resolvedPartnerPhoto),
-            onDismiss = { showFullPhoto = false }
+    if (fullScreenPhotoUrl != null) {
+        FullScreenImageViewer(
+            photoUrls = listOf(fullScreenPhotoUrl!!),
+            onDismiss = { fullScreenPhotoUrl = null }
+        )
+    }
+
+    // Message Action Dialog (Delete for me / Delete for everyone)
+    messageForAction?.let { targetMsg ->
+        val isMine = targetMsg.senderId == currentUserId
+        AlertDialog(
+            onDismissRequest = { messageForAction = null },
+            containerColor = palette.card,
+            titleContentColor = palette.textPrimary,
+            textContentColor = palette.textSecondary,
+            title = { Text("Message Options", fontWeight = FontWeight.Bold) },
+            text = { Text("Choose how you would like to remove this message.") },
+            confirmButton = {
+                if (isMine) {
+                    TextButton(
+                        onClick = {
+                            val id = targetMsg.id
+                            messageForAction = null
+                            coroutineScope.launch {
+                                val res = repository.deleteMessageForEveryone(match.id, id)
+                                res.onFailure {
+                                    Toast.makeText(context, it.localizedMessage ?: "Could not delete message", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    ) {
+                        Text("Delete for Everyone", color = ErrorRed, fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { messageForAction = null }) {
+                        Text("Cancel", color = palette.textMuted)
+                    }
+                    TextButton(
+                        onClick = {
+                            val id = targetMsg.id
+                            messageForAction = null
+                            coroutineScope.launch {
+                                val res = repository.deleteMessageForMe(match.id, id)
+                                res.onFailure {
+                                    Toast.makeText(context, it.localizedMessage ?: "Could not remove message", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    ) {
+                        Text("Delete for Me", color = palette.brandPrimary, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
         )
     }
 
@@ -506,7 +1023,8 @@ fun ActiveChatView(
             TopAppBar(
                 title = {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         MemberCircleAvatar(
                             photoUrl = resolvedPartnerPhoto,
@@ -515,133 +1033,271 @@ fun ActiveChatView(
                             showOnlineDot = isPartnerOnline,
                             onClick = {
                                 if (resolvedPartnerPhoto.isNotBlank()) {
-                                    showFullPhoto = true
+                                    fullScreenPhotoUrl = resolvedPartnerPhoto
                                 }
                             }
                         )
                         Spacer(modifier = Modifier.width(10.dp))
-                        Column(modifier = Modifier.clickable { onViewProfile() }) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onViewProfile() }
+                                .padding(vertical = 2.dp)
+                        ) {
                             Text(
                                 text = resolvedPartnerName,
-                                color = TextWhite,
+                                color = palette.textPrimary,
+                                style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 16.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (isPartnerOnline) "Online" else "Offline",
-                                color = if (isPartnerOnline) OnlineGreen else TextMuted,
-                                fontSize = 11.sp
+                                text = if (isPartnerOnline) "Online now" else "Tap to view profile",
+                                color = if (isPartnerOnline) OnlineGreen else palette.textMuted,
+                                style = MaterialTheme.typography.labelSmall
                             )
                         }
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextWhite)
+                    IconButton(onClick = onBack, modifier = Modifier.testTag("chat_back_button")) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = palette.textPrimary
+                        )
                     }
                 },
                 actions = {
-                    IconButton(onClick = { onStartCall(true) }) {
-                        Icon(Icons.Default.Videocam, contentDescription = "Video Call", tint = BondlyPink)
+                    IconButton(onClick = { onStartCall(true) }, modifier = Modifier.testTag("chat_video_call_button")) {
+                        Icon(Icons.Default.Videocam, contentDescription = "Video Call", tint = palette.brandPrimary)
                     }
-                    IconButton(onClick = { onStartCall(false) }) {
-                        Icon(Icons.Default.Call, contentDescription = "Voice Call", tint = BondlyPink)
+                    IconButton(onClick = { onStartCall(false) }, modifier = Modifier.testTag("chat_voice_call_button")) {
+                        Icon(Icons.Default.Call, contentDescription = "Voice Call", tint = palette.brandPrimary)
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalSurface)
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = palette.surface)
             )
         },
-        containerColor = CharcoalDark
+        containerColor = palette.background
     ) { inner ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(inner)
+                .imePadding()
         ) {
+            HorizontalDivider(color = palette.border.copy(alpha = 0.7f), thickness = 0.6.dp)
+
             // Safety & Contact sharing alert
             if (warningMessage != null) {
                 Surface(
-                    color = ErrorRed.copy(alpha = 0.15f),
+                    color = palette.destructiveSoft,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier.padding(12.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(Icons.Default.Warning, contentDescription = null, tint = ErrorRed, modifier = Modifier.size(20.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(warningMessage!!, color = TextWhite, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                        IconButton(onClick = { warningMessage = null }, modifier = Modifier.size(24.dp)) {
-                            Icon(Icons.Default.Close, contentDescription = "Close", tint = TextWhite, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = warningMessage!!,
+                            color = palette.textPrimary,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { warningMessage = null }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "Dismiss warning", tint = palette.textPrimary, modifier = Modifier.size(16.dp))
                         }
                     }
                 }
             }
 
-            // Message List - Chronological, newest at the bottom
-            LazyColumn(
-                state = listState,
+            // Message List Area (Loading / Error / Empty / Loaded)
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(vertical = 12.dp)
             ) {
-                itemsIndexed(
-                    items = messages,
-                    key = { index, msg -> if (msg.id.isNotEmpty()) msg.id else "msg_${index}_${msg.localTimestamp}" }
-                ) { _, msg ->
-                    val isMine = msg.senderId == currentUserId
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(
-                                topStart = 18.dp,
-                                topEnd = 18.dp,
-                                bottomStart = if (isMine) 18.dp else 4.dp,
-                                bottomEnd = if (isMine) 4.dp else 18.dp
-                            ),
-                            color = if (isMine) BondlyPink else CharcoalCard,
-                            border = if (isMine) null else androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder),
-                            modifier = Modifier.widthIn(max = 280.dp)
-                        ) {
-                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                                Text(
-                                    text = msg.text,
-                                    color = TextWhite,
-                                    fontSize = 14.sp
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Row(
-                                    modifier = Modifier.align(Alignment.End),
-                                    verticalAlignment = Alignment.CenterVertically
+                when (val state = messagesState) {
+                    is ChatMessagesState.Loading -> {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            LoadingState(message = "Loading conversation...")
+                        }
+                    }
+                    is ChatMessagesState.Error -> {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            ErrorState(
+                                message = state.message,
+                                onRetry = { retryKey++ }
+                            )
+                        }
+                    }
+                    is ChatMessagesState.Loaded -> {
+                        if (state.messages.isEmpty()) {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier.padding(32.dp)
                                 ) {
-                                    val time = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(msg.localTimestamp))
-                                    Text(
-                                        text = time,
-                                        color = if (isMine) TextWhite.copy(alpha = 0.7f) else TextMuted,
-                                        fontSize = 10.sp
+                                    MemberCircleAvatar(
+                                        photoUrl = resolvedPartnerPhoto,
+                                        displayName = resolvedPartnerName,
+                                        size = 76.dp,
+                                        showOnlineDot = isPartnerOnline,
+                                        withGradientBorder = true,
+                                        onClick = onViewProfile
                                     )
-                                    if (isMine) {
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Icon(
-                                            imageVector = when (msg.status) {
-                                                "seen" -> Icons.Default.DoneAll
-                                                "delivered" -> Icons.Default.DoneAll
-                                                "sent" -> Icons.Default.Done
-                                                else -> Icons.Default.Schedule
-                                            },
-                                            contentDescription = msg.status,
-                                            tint = if (msg.status == "seen") SuperLikeBlue
-                                            else if (msg.status == "delivered") TextWhite.copy(alpha = 0.9f)
-                                            else TextWhite.copy(alpha = 0.6f),
-                                            modifier = Modifier.size(13.dp)
-                                        )
+                                    Spacer(modifier = Modifier.height(14.dp))
+                                    Text(
+                                        text = "You're connected with $resolvedPartnerName",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.textPrimary,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = "Send a warm greeting to start the conversation.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.textMuted,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                        } else {
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                contentPadding = PaddingValues(vertical = 12.dp)
+                            ) {
+                                itemsIndexed(
+                                    items = state.messages,
+                                    key = { index, msg -> if (msg.id.isNotEmpty()) msg.id else "msg_${index}_${msg.localTimestamp}" }
+                                ) { index, msg ->
+                                    val msgMillis = ChatMessageParser.effectiveTimestampMillis(msg)
+                                    val prevMillis = if (index > 0) ChatMessageParser.effectiveTimestampMillis(state.messages[index - 1]) else null
+                                    val showDateHeader = prevMillis == null || !isSameCalendarDay(prevMillis, msgMillis)
+
+                                    if (showDateHeader) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 6.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = palette.cardElevated,
+                                                border = BorderStroke(0.5.dp, palette.border)
+                                            ) {
+                                                Text(
+                                                    text = formatChatDateHeader(msgMillis),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.textMuted,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    val isMine = msg.senderId == currentUserId
+                                    val bubbleShape = RoundedCornerShape(
+                                        topStart = 20.dp,
+                                        topEnd = 20.dp,
+                                        bottomStart = if (isMine) 20.dp else 6.dp,
+                                        bottomEnd = if (isMine) 6.dp else 20.dp
+                                    )
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .widthIn(max = 290.dp)
+                                                .clip(bubbleShape)
+                                                .then(
+                                                    if (isMine) {
+                                                        Modifier.background(BondlyGradient)
+                                                    } else {
+                                                        Modifier
+                                                            .background(palette.incomingBubble)
+                                                            .border(1.dp, palette.incomingBubbleBorder, bubbleShape)
+                                                    }
+                                                )
+                                                .combinedClickable(
+                                                    onClick = {},
+                                                    onLongClick = {
+                                                        if (msg.id.isNotBlank()) {
+                                                            messageForAction = msg
+                                                        }
+                                                    }
+                                                )
+                                        ) {
+                                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                                if (msg.imageUrl.isNotBlank()) {
+                                                    AsyncImage(
+                                                        model = msg.imageUrl,
+                                                        contentDescription = "Shared photo",
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .heightIn(max = 220.dp)
+                                                            .clip(RoundedCornerShape(12.dp))
+                                                            .clickable { fullScreenPhotoUrl = msg.imageUrl }
+                                                    )
+                                                    if (msg.text.isNotBlank()) {
+                                                        Spacer(modifier = Modifier.height(6.dp))
+                                                    }
+                                                }
+                                                if (msg.text.isNotBlank()) {
+                                                    Text(
+                                                        text = msg.text,
+                                                        color = if (isMine) palette.outgoingBubbleText else palette.incomingBubbleText,
+                                                        style = MaterialTheme.typography.bodyMedium
+                                                    )
+                                                }
+                                                Spacer(modifier = Modifier.height(4.dp))
+                                                Row(
+                                                    modifier = Modifier.align(Alignment.End),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    val time = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(msgMillis))
+                                                    Text(
+                                                        text = time,
+                                                        color = if (isMine) TextWhite.copy(alpha = 0.78f) else palette.textMuted,
+                                                        fontSize = 10.sp
+                                                    )
+                                                    if (isMine) {
+                                                        Spacer(modifier = Modifier.width(4.dp))
+                                                        Icon(
+                                                            imageVector = when (msg.status) {
+                                                                "seen", "delivered" -> Icons.Default.DoneAll
+                                                                "sent" -> Icons.Default.Done
+                                                                else -> Icons.Default.Schedule
+                                                            },
+                                                            contentDescription = msg.status,
+                                                            tint = when (msg.status) {
+                                                                "seen" -> Color(0xFF7BE8FF)
+                                                                "delivered" -> TextWhite.copy(alpha = 0.92f)
+                                                                else -> TextWhite.copy(alpha = 0.65f)
+                                                            },
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -652,39 +1308,41 @@ fun ActiveChatView(
 
             // Daily Message Quota Banner (server-enforced 20/day IST)
             Surface(
-                color = if (quotaExhausted) WarningOrange.copy(alpha = 0.14f) else CharcoalCard,
+                color = if (quotaExhausted) palette.warningSoft else palette.cardElevated,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = when {
                             isAdmin || dailyUsage.isUnlimited -> "Unlimited messages (Admin)"
-                            quotaExhausted -> "Daily message limit reached (20/20). Resets at 12:00 AM IST."
+                            quotaExhausted -> "Daily limit reached (20/20). Resets at 12:00 AM IST."
                             else -> "Remaining messages today: ${dailyUsage.remainingMessages} / ${dailyUsage.dailyMessageLimit}"
                         },
                         color = when {
                             isAdmin || dailyUsage.isUnlimited -> OnlineGreen
                             quotaExhausted -> WarningOrange
                             dailyUsage.remainingMessages <= 5 -> WarningOrange
-                            else -> TextMuted
+                            else -> palette.textMuted
                         },
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
+                        style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.testTag("chat_daily_quota_label")
                     )
                 }
             }
 
-            // Input Bar
+            // Message Input Bar
             Surface(
-                color = CharcoalSurface,
-                modifier = Modifier.fillMaxWidth()
+                color = palette.surface,
+                shadowElevation = if (palette.isDark) 0.dp else 4.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
             ) {
                 Row(
                     modifier = Modifier
@@ -694,12 +1352,16 @@ fun ActiveChatView(
                 ) {
                     OutlinedTextField(
                         value = inputText,
-                        onValueChange = { inputText = it },
+                        onValueChange = {
+                            inputText = it
+                            if (it.isBlank()) pendingClientMessageId = null
+                        },
                         enabled = !quotaExhausted && !isSending,
                         placeholder = {
                             Text(
                                 text = if (quotaExhausted) "Daily limit reached (resets 12:00 AM IST)" else "Write a message...",
-                                color = TextMuted
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textMuted
                             )
                         },
                         modifier = Modifier
@@ -707,40 +1369,54 @@ fun ActiveChatView(
                             .testTag("chat_message_input"),
                         shape = RoundedCornerShape(24.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = BondlyPink,
-                            unfocusedBorderColor = CharcoalBorder,
-                            focusedTextColor = TextWhite,
-                            unfocusedTextColor = TextWhite,
-                            cursorColor = BondlyPink
+                            focusedBorderColor = palette.brandPrimary,
+                            unfocusedBorderColor = palette.border,
+                            focusedContainerColor = palette.card,
+                            unfocusedContainerColor = palette.card,
+                            focusedTextColor = palette.textPrimary,
+                            unfocusedTextColor = palette.textPrimary,
+                            cursorColor = palette.brandPrimary
                         ),
-                        maxLines = 3
+                        maxLines = 4
                     )
 
                     Spacer(modifier = Modifier.width(8.dp))
 
+                    val canSend = !quotaExhausted && !isSending && inputText.isNotBlank()
                     IconButton(
-                        enabled = !quotaExhausted && !isSending && inputText.isNotBlank(),
+                        enabled = canSend,
                         onClick = {
-                            if (inputText.isNotBlank() && !isSending && !quotaExhausted) {
-                                if (!com.example.util.NetworkConnectivityManager.isConnected()) {
-                                    Toast.makeText(context, "No internet connection. Please connect to the internet and try again.", Toast.LENGTH_SHORT).show()
+                            val toSend = inputText.trim()
+                            if (toSend.isNotEmpty() && !isSending && !quotaExhausted) {
+                                if (!NetworkConnectivityManager.isConnected()) {
+                                    Toast.makeText(
+                                        context,
+                                        "No internet connection. Please connect and try again.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                     return@IconButton
                                 }
-                                val check = ContactSharingFilter.checkMessage(inputText, userLevel, isAdmin)
+                                val check = ContactSharingFilter.checkMessage(toSend, userLevel, isAdmin)
                                 if (check.isRestricted) {
                                     warningMessage = check.reason
                                     return@IconButton
                                 }
-                                val toSend = inputText.trim()
-                                inputText = ""
+                                val clientMsgId = pendingClientMessageId ?: UUID.randomUUID().toString()
+                                pendingClientMessageId = clientMsgId
                                 warningMessage = null
                                 isSending = true
                                 coroutineScope.launch {
-                                    val sendResult = repository.sendMessage(match.id, toSend)
-                                    sendResult.onFailure { err ->
-                                        inputText = toSend
+                                    val sendResult = repository.sendMessage(
+                                        matchId = match.id,
+                                        text = toSend,
+                                        clientMessageId = clientMsgId
+                                    )
+                                    sendResult.onSuccess {
+                                        inputText = ""
+                                        pendingClientMessageId = null
+                                    }.onFailure { err ->
                                         val msg = err.localizedMessage
-                                            ?: com.example.util.BondlyErrorClassifier.getUserFriendlyMessage(err)
+                                            ?: BondlyErrorClassifier.getUserFriendlyMessage(err)
                                         Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                     }
                                     isSending = false
@@ -750,7 +1426,7 @@ fun ActiveChatView(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(CircleShape)
-                            .background(if (!quotaExhausted && inputText.isNotBlank()) BondlyGradient else androidx.compose.ui.graphics.SolidColor(CharcoalBorder))
+                            .background(if (canSend) BondlyGradient else SolidColor(palette.border))
                             .testTag("chat_send_button")
                     ) {
                         if (isSending) {
@@ -760,11 +1436,34 @@ fun ActiveChatView(
                                 modifier = Modifier.size(18.dp)
                             )
                         } else {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = TextWhite, modifier = Modifier.size(20.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send message",
+                                tint = if (canSend) TextWhite else palette.textMuted,
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                     }
                 }
             }
         }
     }
+}
+
+private fun isSameCalendarDay(ts1: Long, ts2: Long): Boolean {
+    val c1 = Calendar.getInstance().apply { timeInMillis = ts1 }
+    val c2 = Calendar.getInstance().apply { timeInMillis = ts2 }
+    return c1.get(Calendar.YEAR) == c2.get(Calendar.YEAR) &&
+        c1.get(Calendar.DAY_OF_YEAR) == c2.get(Calendar.DAY_OF_YEAR)
+}
+
+private fun formatChatDateHeader(timestampMillis: Long): String {
+    val now = System.currentTimeMillis()
+    if (isSameCalendarDay(now, timestampMillis)) return "Today"
+    val yesterday = Calendar.getInstance().apply {
+        timeInMillis = now
+        add(Calendar.DAY_OF_YEAR, -1)
+    }.timeInMillis
+    if (isSameCalendarDay(yesterday, timestampMillis)) return "Yesterday"
+    return SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(timestampMillis))
 }

@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,6 +11,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -19,20 +21,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
-import androidx.compose.ui.platform.testTag
-import com.example.data.model.MatchRequest
 import com.example.data.model.NotificationItem
 import com.example.data.repository.BondlyRepository
 import com.example.ui.components.EmptyState
 import com.example.ui.components.PrimaryButton
-import com.example.ui.components.SecondaryButton
 import com.example.ui.theme.*
+import com.example.util.NotificationExpirationPolicy
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -46,6 +47,7 @@ fun NotificationsScreen(
     onNavigateToMatches: () -> Unit,
     onNavigateToProfile: (String) -> Unit = {}
 ) {
+    val palette = BondlyTheme.colors
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val notificationsFlow = remember(currentUserId) { repository.observeNotifications() }
@@ -55,6 +57,18 @@ fun NotificationsScreen(
     var selectedAnnouncement by remember { mutableStateOf<NotificationItem?>(null) }
     var processingKey by remember { mutableStateOf<String?>(null) }
     var localActionStates by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(60_000L)
+            nowMillis = System.currentTimeMillis()
+        }
+    }
+
+    val activeNotifications = remember(notifications, nowMillis) {
+        NotificationExpirationPolicy.filterActive(notifications, nowMillis)
+    }
 
     val uniquePendingRequests = remember(pendingRequests) {
         pendingRequests.distinctBy { it.senderId.ifBlank { it.id } }
@@ -68,9 +82,9 @@ fun NotificationsScreen(
         uniquePendingRequests.mapNotNull { it.senderId.takeIf { id -> id.isNotBlank() } }.toSet()
     }
 
-    val pendingNotificationItems = remember(uniquePendingRequests, notifications) {
+    val pendingNotificationItems = remember(uniquePendingRequests, activeNotifications) {
         uniquePendingRequests.map { req ->
-            val matchingNotif = notifications.firstOrNull {
+            val matchingNotif = activeNotifications.firstOrNull {
                 it.type == "match_request" && it.targetId.isNotBlank() && it.targetId == req.senderId
             }
             val displayName = req.senderName.ifBlank { matchingNotif?.senderName.orEmpty() }.ifBlank { "Someone" }
@@ -92,8 +106,8 @@ fun NotificationsScreen(
         }
     }
 
-    val historyNotifications = remember(notifications, pendingSenderIds) {
-        notifications.filterNot { item ->
+    val historyNotifications = remember(activeNotifications, pendingSenderIds) {
+        activeNotifications.filterNot { item ->
             item.type == "match_request" && item.targetId in pendingSenderIds &&
                 (item.actionStatus.isBlank() || item.actionStatus == "pending")
         }
@@ -104,20 +118,32 @@ fun NotificationsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(CharcoalDark)
+                    .background(palette.background)
                     .statusBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = "Alerts & Activity",
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = TextWhite
-                )
+                Column {
+                    Text(
+                        text = "Alerts & Activity",
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = if (pendingNotificationItems.isNotEmpty()) {
+                            "${pendingNotificationItems.size} pending request${if (pendingNotificationItems.size == 1) "" else "s"}"
+                        } else {
+                            "Match requests, messages & updates"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textMuted
+                    )
+                }
             }
         },
-        containerColor = CharcoalDark
+        containerColor = palette.background
     ) { innerPadding ->
         if (pendingNotificationItems.isEmpty() && historyNotifications.isEmpty()) {
             Box(
@@ -127,23 +153,15 @@ fun NotificationsScreen(
                 contentAlignment = Alignment.Center
             ) {
                 EmptyState(
-                    title = "All Caught Up!",
-                    description = "You'll be notified here when you get new likes, match requests, call alerts, or community updates.",
+                    title = "All Caught Up",
+                    description = "You'll see new likes, match requests, message alerts, and community announcements here.",
                     icon = {
-                        Box(
-                            modifier = Modifier
-                                .size(72.dp)
-                                .clip(CircleShape)
-                                .background(CharcoalCardElevated),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.NotificationsNone,
-                                contentDescription = null,
-                                tint = BondlyPink,
-                                modifier = Modifier.size(36.dp)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Filled.NotificationsNone,
+                            contentDescription = null,
+                            tint = palette.brandPrimary,
+                            modifier = Modifier.size(34.dp)
+                        )
                     }
                 )
             }
@@ -151,18 +169,19 @@ fun NotificationsScreen(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding),
+                    .padding(innerPadding)
+                    .widthIn(max = 640.dp),
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 if (pendingNotificationItems.isNotEmpty()) {
                     item(key = "header_pending_requests") {
                         Text(
-                            text = "Pending Match Requests (${pendingNotificationItems.size})",
-                            fontSize = 13.sp,
+                            text = "PENDING MATCH REQUESTS (${pendingNotificationItems.size})",
+                            style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
-                            color = BondlyPink,
-                            modifier = Modifier.padding(bottom = 2.dp)
+                            color = palette.brandPrimary,
+                            modifier = Modifier.padding(start = 4.dp, bottom = 2.dp)
                         )
                     }
 
@@ -231,20 +250,18 @@ fun NotificationsScreen(
                     if (pendingNotificationItems.isNotEmpty()) {
                         item(key = "header_recent_activity") {
                             Text(
-                                text = "Recent Activity",
-                                fontSize = 13.sp,
+                                text = "RECENT ACTIVITY",
+                                style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
-                                color = TextMuted,
-                                modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
+                                color = palette.textMuted,
+                                modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 2.dp)
                             )
                         }
                     }
 
                     itemsIndexed(
                         items = historyNotifications,
-                        key = { index, item ->
-                            "hist_${index}_${item.id.ifBlank { "noid" }}"
-                        }
+                        key = { index, item -> "hist_${index}_${item.id.ifBlank { "noid" }}" }
                     ) { _, item ->
                         val itemKey = item.id.ifBlank { "hist_${item.targetId}" }
                         val resolvedStatus = when {
@@ -267,18 +284,13 @@ fun NotificationsScreen(
                                             onNavigateToProfile(item.targetId)
                                         }
                                     }
-                                    "match", "match_accepted", "chat", "message" -> {
+                                    "match", "match_accepted", "chat", "message", "call", "voice_call", "video_call" -> {
                                         onNavigateToMatches()
                                     }
                                     "admin_announcement" -> {
                                         selectedAnnouncement = item
                                     }
-                                    "call", "voice_call", "video_call" -> {
-                                        onNavigateToMatches()
-                                    }
-                                    else -> {
-                                        // standard acknowledge (including match_rejected)
-                                    }
+                                    else -> Unit
                                 }
                             },
                             onAcceptMatch = {
@@ -333,48 +345,47 @@ fun NotificationsScreen(
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = CharcoalCard),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFD700))
+                        .padding(12.dp),
+                    shape = RoundedCornerShape(24.dp),
+                    colors = CardDefaults.cardColors(containerColor = palette.card),
+                    border = BorderStroke(1.2.dp, BondlyGold)
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(20.dp),
+                            .padding(22.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(50.dp)
+                                .size(54.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFFFFD700).copy(alpha = 0.2f)),
+                                .background(BondlyGold.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Campaign,
                                 contentDescription = null,
-                                tint = Color(0xFFFFD700),
+                                tint = BondlyGold,
                                 modifier = Modifier.size(28.dp)
                             )
                         }
-                        Spacer(modifier = Modifier.height(12.dp))
+                        Spacer(modifier = Modifier.height(14.dp))
                         Text(
                             text = announcement.title.ifBlank { "Official Bondly Announcement" },
-                            fontSize = 17.sp,
+                            style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
-                            color = TextWhite,
+                            color = palette.textPrimary,
                             textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = announcement.body.ifBlank { "No additional details provided." },
-                            fontSize = 14.sp,
-                            color = TextLightGrey,
-                            textAlign = TextAlign.Center,
-                            lineHeight = 20.sp
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textSecondary,
+                            textAlign = TextAlign.Center
                         )
-                        Spacer(modifier = Modifier.height(18.dp))
+                        Spacer(modifier = Modifier.height(20.dp))
                         PrimaryButton(
                             text = "Acknowledge",
                             onClick = { selectedAnnouncement = null },
@@ -396,22 +407,23 @@ private fun NotificationCard(
     onAcceptMatch: () -> Unit,
     onRejectMatch: () -> Unit
 ) {
+    val palette = BondlyTheme.colors
     val (icon, iconColor) = when (item.type) {
-        "call", "voice_call", "video_call" -> Icons.Filled.Call to Color(0xFF00B0FF)
-        "admin_announcement" -> Icons.Filled.Campaign to Color(0xFFFFD700)
-        "match_accepted", "match" -> Icons.Filled.Celebration to BondlyPink
+        "welcome" -> Icons.Filled.AutoAwesome to palette.brandPrimary
+        "call", "voice_call", "video_call" -> Icons.Filled.Call to SuperLikeBlue
+        "admin_announcement" -> Icons.Filled.Campaign to BondlyGold
+        "match_accepted", "match" -> Icons.Filled.Celebration to palette.brandPrimary
         "match_rejected" -> Icons.Filled.Cancel to WarningOrange
-        "match_request" -> Icons.Filled.Favorite to BondlyPink
-        "chat", "message" -> Icons.Filled.Chat to OnlineGreen
-        "safety" -> Icons.Filled.Security to Color(0xFFFF9100)
-        else -> Icons.Filled.Notifications to BondlyPink
+        "match_request" -> Icons.Filled.Favorite to palette.brandPrimary
+        "chat", "message" -> Icons.AutoMirrored.Filled.Chat to OnlineGreen
+        "safety" -> Icons.Filled.Security to WarningOrange
+        else -> Icons.Filled.Notifications to palette.brandPrimary
     }
 
     val timeString = remember(item.timestamp) {
         try {
             val date = item.timestamp?.toDate() ?: Date()
-            val formatter = SimpleDateFormat("MMM d, h:mm a", Locale.getDefault())
-            formatter.format(date)
+            SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(date)
         } catch (_: Exception) {
             "Recent"
         }
@@ -421,37 +433,39 @@ private fun NotificationCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onClick() },
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = CharcoalCard),
-        border = androidx.compose.foundation.BorderStroke(
-            1.dp,
-            if (!item.isRead) {
-                if (item.type == "admin_announcement") Color(0xFFFFD700) else BondlyPink
-            } else CharcoalBorder
-        )
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (!item.isRead) palette.cardElevated else palette.card
+        ),
+        border = BorderStroke(
+            width = if (!item.isRead) 1.2.dp else 1.dp,
+            color = if (!item.isRead) {
+                if (item.type == "admin_announcement") BondlyGold else palette.brandPrimary.copy(alpha = 0.65f)
+            } else palette.border
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (palette.isDark) 0.dp else 1.dp)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Photo or Icon
                 if (item.senderPhotoUrl.isNotEmpty()) {
                     AsyncImage(
                         model = item.senderPhotoUrl,
                         contentDescription = item.senderName,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
-                            .size(46.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
-                            .border(1.5.dp, BondlyPink, CircleShape)
+                            .border(1.5.dp, palette.brandPrimary, CircleShape)
                     )
                 } else {
                     Box(
                         modifier = Modifier
-                            .size(46.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
-                            .background(iconColor.copy(alpha = 0.15f)),
+                            .background(iconColor.copy(alpha = 0.14f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -473,17 +487,17 @@ private fun NotificationCard(
                     ) {
                         Text(
                             text = item.title.ifBlank { "Bondly Notification" },
-                            fontSize = 15.sp,
+                            style = MaterialTheme.typography.titleSmall,
                             fontWeight = if (!item.isRead) FontWeight.Bold else FontWeight.SemiBold,
-                            color = if (item.type == "admin_announcement") Color(0xFFFFD700) else TextWhite
+                            color = if (item.type == "admin_announcement") BondlyGold else palette.textPrimary
                         )
 
                         if (!item.isRead) {
                             Box(
                                 modifier = Modifier
-                                    .size(8.dp)
+                                    .size(9.dp)
                                     .clip(CircleShape)
-                                    .background(if (item.type == "admin_announcement") Color(0xFFFFD700) else BondlyPink)
+                                    .background(if (item.type == "admin_announcement") BondlyGold else palette.brandPrimary)
                             )
                         }
                     }
@@ -492,70 +506,68 @@ private fun NotificationCard(
 
                     Text(
                         text = item.body.ifBlank { "Tap to view details." },
-                        fontSize = 13.sp,
-                        color = TextLightGrey,
-                        lineHeight = 18.sp
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
                     )
 
                     Spacer(modifier = Modifier.height(4.dp))
 
                     Text(
                         text = timeString,
-                        fontSize = 11.sp,
-                        color = TextMuted
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textMuted
                     )
                 }
             }
 
-            // Quick Actions for Match Request
             if (item.type == "match_request") {
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 when (effectiveActionStatus) {
                     "accepted" -> {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = OnlineGreen.copy(alpha = 0.14f),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, OnlineGreen.copy(alpha = 0.5f))
+                            color = palette.successSoft,
+                            border = BorderStroke(1.dp, OnlineGreen.copy(alpha = 0.5f))
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = OnlineGreen, modifier = Modifier.size(14.dp))
+                                Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = OnlineGreen, modifier = Modifier.size(15.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Match Accepted", color = OnlineGreen, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Match Accepted", color = OnlineGreen, style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
                     "rejected" -> {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = CharcoalCardElevated,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder)
+                            color = palette.cardElevated,
+                            border = BorderStroke(1.dp, palette.border)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Filled.Cancel, contentDescription = null, tint = TextMuted, modifier = Modifier.size(14.dp))
+                                Icon(Icons.Filled.Cancel, contentDescription = null, tint = palette.textMuted, modifier = Modifier.size(15.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Request Declined", color = TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Request Declined", color = palette.textMuted, style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
                     "resolved" -> {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = CharcoalCardElevated,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder)
+                            color = palette.cardElevated,
+                            border = BorderStroke(1.dp, palette.border)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Filled.CheckCircleOutline, contentDescription = null, tint = TextMuted, modifier = Modifier.size(14.dp))
+                                Icon(Icons.Filled.CheckCircleOutline, contentDescription = null, tint = palette.textMuted, modifier = Modifier.size(15.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Responded", color = TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Responded", color = palette.textMuted, style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
@@ -567,15 +579,15 @@ private fun NotificationCard(
                             OutlinedButton(
                                 onClick = onRejectMatch,
                                 enabled = !isProcessing,
-                                shape = RoundedCornerShape(18.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextLightGrey),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder),
+                                shape = RoundedCornerShape(20.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.textSecondary),
+                                border = BorderStroke(1.dp, palette.border),
                                 modifier = Modifier
-                                    .height(40.dp)
+                                    .heightIn(min = 44.dp)
                                     .testTag("reject_match_request_button"),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp)
+                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)
                             ) {
-                                Text("Reject", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Reject", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                             }
 
                             Spacer(modifier = Modifier.width(8.dp))
@@ -583,24 +595,24 @@ private fun NotificationCard(
                             Button(
                                 onClick = onAcceptMatch,
                                 enabled = !isProcessing,
-                                shape = RoundedCornerShape(18.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = BondlyPink),
+                                shape = RoundedCornerShape(20.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.brandPrimary),
                                 modifier = Modifier
-                                    .height(40.dp)
+                                    .heightIn(min = 44.dp)
                                     .testTag("accept_match_request_button"),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp)
+                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)
                             ) {
                                 if (isProcessing) {
                                     CircularProgressIndicator(
                                         color = TextWhite,
                                         strokeWidth = 2.dp,
-                                        modifier = Modifier.size(14.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
                                 } else {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Filled.Favorite, contentDescription = null, tint = TextWhite, modifier = Modifier.size(14.dp))
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Accept", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        Icon(Icons.Filled.Favorite, contentDescription = null, tint = TextWhite, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Accept", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = TextWhite)
                                     }
                                 }
                             }

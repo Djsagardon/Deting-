@@ -1,12 +1,10 @@
 package com.example.ui.screens
 
 import android.widget.Toast
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -20,7 +18,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.data.repository.BondlyRepository
 import com.example.ui.components.PrimaryButton
 import com.example.ui.theme.*
@@ -48,6 +45,7 @@ fun ReportUserScreen(
     repository: BondlyRepository,
     onBack: () -> Unit
 ) {
+    val palette = BondlyTheme.colors
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
@@ -61,21 +59,30 @@ fun ReportUserScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Report Member", fontWeight = FontWeight.Bold, color = TextWhite) },
+                title = {
+                    Text(
+                        "Report Member",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextWhite)
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = palette.textPrimary)
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalDark)
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = palette.background)
             )
         },
-        containerColor = CharcoalDark
+        containerColor = palette.background
     ) { innerPadding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .imePadding()
+                .widthIn(max = 640.dp)
                 .padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
             contentPadding = PaddingValues(vertical = 12.dp)
@@ -83,25 +90,24 @@ fun ReportUserScreen(
             item {
                 Text(
                     text = "Report $targetName",
-                    fontSize = 20.sp,
+                    style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
-                    color = TextWhite
+                    color = palette.textPrimary
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Select all reasons that apply. Your report is 100% confidential and immediately escalated to the Trust & Safety team.",
-                    fontSize = 13.sp,
-                    color = TextMuted,
-                    lineHeight = 18.sp
+                    text = "Select all reasons that apply. Your report is confidential and escalated to our Trust & Safety team.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textMuted
                 )
             }
 
             if (validationError != null) {
                 item {
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = ErrorRed.copy(alpha = 0.15f),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, ErrorRed),
+                        shape = RoundedCornerShape(14.dp),
+                        color = palette.destructiveSoft,
+                        border = BorderStroke(1.dp, ErrorRed),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
@@ -110,7 +116,7 @@ fun ReportUserScreen(
                         ) {
                             Icon(Icons.Filled.Warning, contentDescription = null, tint = ErrorRed, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(validationError!!, color = TextWhite, fontSize = 13.sp)
+                            Text(validationError!!, color = palette.textPrimary, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -118,9 +124,9 @@ fun ReportUserScreen(
 
             item {
                 Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = CharcoalCard),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder),
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(containerColor = palette.card),
+                    border = BorderStroke(1.dp, palette.border),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -132,38 +138,28 @@ fun ReportUserScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                "Select Reason(s) *",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = BondlyPink
-                            )
+                            Text("Select Reason(s) *", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.brandPrimary)
                             if (selectedReasons.isNotEmpty()) {
-                                Text(
-                                    "${selectedReasons.size} selected",
-                                    fontSize = 12.sp,
-                                    color = TextLightGrey
-                                )
+                                Text("${selectedReasons.size} selected", style = MaterialTheme.typography.labelSmall, color = palette.textMuted)
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
 
                         AllReportReasons.forEach { reason ->
                             val isChecked = selectedReasons.contains(reason)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(RoundedCornerShape(10.dp))
                                     .clickable {
-                                        if (isChecked) {
-                                            selectedReasons.remove(reason)
-                                        } else {
+                                        if (isChecked) selectedReasons.remove(reason)
+                                        else {
                                             selectedReasons.add(reason)
                                             validationError = null
                                         }
                                     }
-                                    .padding(vertical = 4.dp),
+                                    .padding(vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Checkbox(
@@ -177,16 +173,16 @@ fun ReportUserScreen(
                                         }
                                     },
                                     colors = CheckboxDefaults.colors(
-                                        checkedColor = BondlyPink,
-                                        uncheckedColor = CharcoalBorder,
+                                        checkedColor = palette.brandPrimary,
+                                        uncheckedColor = palette.border,
                                         checkmarkColor = TextWhite
                                     )
                                 )
-                                Spacer(modifier = Modifier.width(8.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = reason,
-                                    fontSize = 14.sp,
-                                    color = if (isChecked) TextWhite else TextLightGrey,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (isChecked) palette.textPrimary else palette.textSecondary,
                                     fontWeight = if (isChecked) FontWeight.SemiBold else FontWeight.Normal
                                 )
                             }
@@ -197,28 +193,24 @@ fun ReportUserScreen(
 
             item {
                 Column {
-                    Text(
-                        "Additional Message",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextWhite
-                    )
+                    Text("Additional Message", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     Spacer(modifier = Modifier.height(6.dp))
                     OutlinedTextField(
                         value = additionalMessage,
                         onValueChange = { additionalMessage = it },
-                        placeholder = { Text("Provide details about the incident (optional)...", color = TextMuted) },
+                        placeholder = { Text("Provide details about the incident (optional)...", color = palette.textMuted) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(110.dp),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(16.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = CharcoalCard,
-                            unfocusedContainerColor = CharcoalCard,
-                            focusedBorderColor = BondlyPink,
-                            unfocusedBorderColor = CharcoalBorder,
-                            focusedTextColor = TextWhite,
-                            unfocusedTextColor = TextWhite
+                            focusedContainerColor = palette.card,
+                            unfocusedContainerColor = palette.card,
+                            focusedBorderColor = palette.brandPrimary,
+                            unfocusedBorderColor = palette.border,
+                            focusedTextColor = palette.textPrimary,
+                            unfocusedTextColor = palette.textPrimary,
+                            cursorColor = palette.brandPrimary
                         )
                     )
                 }
@@ -228,6 +220,7 @@ fun ReportUserScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable { alsoBlock = !alsoBlock }
                         .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -236,22 +229,22 @@ fun ReportUserScreen(
                         checked = alsoBlock,
                         onCheckedChange = { alsoBlock = it },
                         colors = CheckboxDefaults.colors(
-                            checkedColor = BondlyPink,
-                            uncheckedColor = CharcoalBorder,
+                            checkedColor = palette.brandPrimary,
+                            uncheckedColor = palette.border,
                             checkmarkColor = TextWhite
                         )
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        "Also block $targetName immediately from discovering or calling me",
-                        fontSize = 13.sp,
-                        color = TextLightGrey
+                        "Also block $targetName immediately from discovering or contacting me",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
                     )
                 }
             }
 
             item {
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 PrimaryButton(
                     text = "Submit Report",
                     isLoading = isSubmitting,
@@ -267,7 +260,7 @@ fun ReportUserScreen(
                         coroutineScope.launch {
                             try {
                                 val photoUrl = targetProfile?.profilePhotoUrls?.firstOrNull() ?: ""
-                                val publicId = targetProfile?.publicUserId ?: ""
+                                val publicId = targetProfile?.effectiveMemberId ?: ""
 
                                 val result = repository.submitReport(
                                     reportedUid = targetUid,
@@ -302,9 +295,9 @@ fun ReportUserScreen(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp)
                         .testTag("submit_report_button")
                 )
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
     }

@@ -3,6 +3,7 @@ package com.example.ui.components
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -44,11 +45,15 @@ fun ProfileCard(
     isProcessing: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val palette = BondlyTheme.colors
     val coroutineScope = rememberCoroutineScope()
     var photoIndex by remember(profile.userId) { mutableIntStateOf(0) }
     var showFullScreenViewer by remember { mutableStateOf(false) }
     val photos = remember(profile.profilePhotoUrls) {
         profile.profilePhotoUrls.filter { it.isNotBlank() }
+    }
+    val isGenuineVerified = remember(profile.verificationStatus, profile.isAdmin) {
+        profile.verificationStatus.equals("verified", ignoreCase = true) || profile.isAdmin
     }
 
     var dragOffsetY by remember(profile.userId) { mutableFloatStateOf(0f) }
@@ -66,7 +71,6 @@ fun ProfileCard(
                 detectVerticalDragGestures(
                     onDragEnd = {
                         if (dragOffsetY < -200f) {
-                            // Swiped up: smoothly pass/skip and advance to next profile
                             coroutineScope.launch {
                                 dragOffsetY = -1200f
                                 delay(120)
@@ -81,7 +85,6 @@ fun ProfileCard(
                     },
                     onVerticalDrag = { change, dragAmount ->
                         change.consume()
-                        // Only allow upward drag gesture
                         if (dragAmount < 0 || dragOffsetY < 0) {
                             dragOffsetY = (dragOffsetY + dragAmount).coerceAtMost(0f)
                         }
@@ -92,20 +95,19 @@ fun ProfileCard(
         Card(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(24.dp))
-                .border(1.dp, CharcoalBorder, RoundedCornerShape(24.dp))
                 .testTag("profile_card_${profile.userId}"),
-            colors = CardDefaults.cardColors(containerColor = CharcoalCard),
-            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
+            shape = RoundedCornerShape(28.dp),
+            colors = CardDefaults.cardColors(containerColor = palette.card),
+            border = BorderStroke(1.dp, palette.border),
+            elevation = CardDefaults.cardElevation(defaultElevation = if (palette.isDark) 2.dp else 6.dp)
         ) {
             Column {
-                // PHOTO CAROUSEL
+                // PHOTO HERO
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(380.dp)
+                        .heightIn(min = 310.dp, max = 390.dp)
                         .clickable {
-                            // Tap to cycle through photos
                             if (photos.size > 1) {
                                 photoIndex = (photoIndex + 1) % photos.size
                             } else {
@@ -124,50 +126,49 @@ fun ProfileCard(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .background(CharcoalCardElevated),
+                                .background(palette.cardElevated),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Person,
                                 contentDescription = profile.displayName,
-                                tint = TextMuted,
+                                tint = palette.textMuted,
                                 modifier = Modifier.size(72.dp)
                             )
                         }
                     }
 
-                    // Dark Bottom Gradient
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(CardOverlayGradient)
                     )
 
-                    // Top photo indicators
+                    // Top Photo Progress Bars
                     if (photos.size > 1) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             for (i in photos.indices) {
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(3.dp)
-                                        .clip(RoundedCornerShape(2.dp))
-                                        .background(if (i == photoIndex) BondlyPink else Color.White.copy(alpha = 0.4f))
+                                        .height(3.5.dp)
+                                        .clip(CircleShape)
+                                        .background(if (i == photoIndex) TextWhite else TextWhite.copy(alpha = 0.35f))
                                 )
                             }
                         }
                     }
 
-                    // Level Badge / Exclusive Badge & Bondly ID top row
+                    // Level Badge & Member ID Top Row
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = if (photos.size > 1) 24.dp else 12.dp, start = 16.dp, end = 16.dp),
+                            .padding(top = if (photos.size > 1) 24.dp else 14.dp, start = 16.dp, end = 16.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -177,15 +178,15 @@ fun ProfileCard(
                             if (profile.effectiveMemberId.isNotEmpty()) {
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = Color.Black.copy(alpha = 0.65f),
-                                    border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder)
+                                    color = Color(0x990C0B13),
+                                    border = BorderStroke(1.dp, TextWhite.copy(alpha = 0.22f))
                                 ) {
                                     Text(
                                         text = profile.effectiveMemberId,
                                         color = TextWhite,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                                     )
                                 }
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -194,22 +195,27 @@ fun ProfileCard(
                                 IconButton(
                                     onClick = { showFullScreenViewer = true },
                                     modifier = Modifier
-                                        .size(28.dp)
+                                        .size(34.dp)
                                         .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.65f))
+                                        .background(Color(0x990C0B13))
                                 ) {
-                                    Icon(Icons.Default.Fullscreen, contentDescription = "View Fullscreen", tint = TextWhite, modifier = Modifier.size(18.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.Fullscreen,
+                                        contentDescription = "View Fullscreen",
+                                        tint = TextWhite,
+                                        modifier = Modifier.size(18.dp)
+                                    )
                                 }
                             }
                         }
                     }
 
-                    // Swipe Up Indicator when dragging
+                    // Swipe Up Pass Hint
                     if (dragOffsetY < -60f) {
                         Surface(
                             shape = RoundedCornerShape(16.dp),
-                            color = Color.Black.copy(alpha = 0.75f),
-                            border = androidx.compose.foundation.BorderStroke(1.5.dp, ErrorRed),
+                            color = Color(0xCC0C0B13),
+                            border = BorderStroke(1.5.dp, ErrorRed),
                             modifier = Modifier
                                 .align(Alignment.Center)
                                 .padding(16.dp)
@@ -225,54 +231,55 @@ fun ProfileCard(
                         }
                     }
 
-                    // Overlay Info at Bottom of Image
+                    // Bottom Identity Overlay
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
-                            .padding(16.dp)
+                            .padding(18.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 text = if (profile.age > 0) "${profile.displayName}, ${profile.age}" else profile.displayName,
                                 style = MaterialTheme.typography.headlineMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = TextWhite
+                                fontWeight = FontWeight.ExtraBold,
+                                color = TextWhite,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            if (profile.verificationStatus == "verified") {
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Icon(Icons.Default.Verified, contentDescription = "Verified", tint = VerifiedBlue, modifier = Modifier.size(20.dp))
+                            if (isGenuineVerified) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                VerifiedBadge()
                             }
                         }
 
                         if (profile.city.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(4.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.LocationOn, contentDescription = null, tint = BondlyPink, modifier = Modifier.size(14.dp))
+                                Icon(Icons.Default.LocationOn, contentDescription = null, tint = BondlyRose, modifier = Modifier.size(15.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
                                     text = "${profile.city}${if (profile.state.isNotEmpty()) ", ${profile.state}" else ""}",
-                                    color = TextLightGrey,
-                                    fontSize = 13.sp
+                                    color = TextWhite.copy(alpha = 0.88f),
+                                    style = MaterialTheme.typography.bodySmall
                                 )
                             }
                         }
                     }
                 }
 
-                // DETAILS & BIO
-                Column(modifier = Modifier.padding(16.dp)) {
-                    if (profile.bio.isNotEmpty()) {
+                // BIO, INTERESTS & ACTION BAR
+                Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp)) {
+                    if (profile.bio.isNotBlank()) {
                         Text(
                             text = profile.bio,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = TextLightGrey,
+                            color = palette.textSecondary,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                     }
 
-                    // Hobbies & Interests FlowRow
                     if (profile.interests.isNotEmpty()) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -281,13 +288,13 @@ fun ProfileCard(
                             profile.interests.take(5).forEach { interest ->
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = CharcoalCardElevated,
-                                    border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder)
+                                    color = palette.cardElevated,
+                                    border = BorderStroke(1.dp, palette.border)
                                 ) {
                                     Text(
                                         text = interest,
-                                        color = TextLightGrey,
-                                        fontSize = 12.sp,
+                                        color = palette.textPrimary,
+                                        style = MaterialTheme.typography.labelSmall,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                                     )
                                 }
@@ -296,57 +303,53 @@ fun ProfileCard(
                         Spacer(modifier = Modifier.height(16.dp))
                     }
 
-                    // ACTION BUTTONS (Pass, SuperLike, Details, Like)
+                    // Action Buttons (all >= 48dp touch targets)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // Pass Button
                         IconButton(
                             onClick = onPass,
                             modifier = Modifier
-                                .size(52.dp)
+                                .size(54.dp)
                                 .clip(CircleShape)
-                                .background(CharcoalCardElevated)
-                                .border(1.dp, CharcoalBorder, CircleShape)
+                                .background(palette.cardElevated)
+                                .border(1.dp, palette.border, CircleShape)
                                 .testTag("pass_button")
                         ) {
                             Icon(Icons.Default.Close, contentDescription = "Pass", tint = ErrorRed, modifier = Modifier.size(26.dp))
                         }
 
-                        // SuperLike Button
                         IconButton(
                             onClick = onSuperLike,
                             modifier = Modifier
-                                .size(44.dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
-                                .background(CharcoalCardElevated)
-                                .border(1.dp, CharcoalBorder, CircleShape)
+                                .background(palette.cardElevated)
+                                .border(1.dp, palette.border, CircleShape)
                                 .testTag("superlike_button")
                         ) {
                             Icon(Icons.Default.Star, contentDescription = "Super Like", tint = SuperLikeBlue, modifier = Modifier.size(22.dp))
                         }
 
-                        // View Details Button
                         IconButton(
                             onClick = onViewDetails,
                             modifier = Modifier
-                                .size(44.dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
-                                .background(CharcoalCardElevated)
-                                .border(1.dp, CharcoalBorder, CircleShape)
+                                .background(palette.cardElevated)
+                                .border(1.dp, palette.border, CircleShape)
                                 .testTag("details_button")
                         ) {
                             Icon(Icons.Default.Info, contentDescription = "Profile Details", tint = BondlyGold, modifier = Modifier.size(22.dp))
                         }
 
-                        // Like / Match Button (Gradient)
                         IconButton(
                             onClick = { if (!isProcessing) onLike() },
                             enabled = !isProcessing,
                             modifier = Modifier
-                                .size(56.dp)
+                                .size(58.dp)
                                 .clip(CircleShape)
                                 .background(BondlyGradient)
                                 .testTag("like_button")

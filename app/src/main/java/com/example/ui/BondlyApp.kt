@@ -1,55 +1,48 @@
 package com.example.ui
 
 import android.Manifest
-import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.outlined.Chat
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.data.model.*
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.NotificationPayload
+import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
-import androidx.compose.ui.text.font.FontWeight
 import com.example.ui.components.IncomingCallDialog
 import com.example.ui.components.NoInternetScreen
 import com.example.ui.components.PrimaryButton
-import androidx.compose.material.icons.filled.Warning
 import com.example.ui.screens.*
 import com.example.ui.theme.*
-import com.example.util.NetworkConnectivityManager
-import com.example.util.UserLevelManager
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
-import kotlinx.coroutines.launch
-
-import androidx.compose.ui.text.style.TextAlign
-import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.ui.viewmodel.AuthViewModel
 import com.example.ui.viewmodel.AppAuthState
+import com.example.ui.viewmodel.AuthViewModel
 import com.example.ui.viewmodel.BondlySessionUiViewModel
 import com.example.ui.viewmodel.OnboardingViewModel
-import com.google.firebase.auth.FirebaseUser
-
-import com.example.NotificationPayload
+import com.example.util.NetworkConnectivityManager
+import com.example.util.UserLevelManager
+import kotlinx.coroutines.launch
 
 @Composable
 fun BondlyApp(
@@ -57,7 +50,7 @@ fun BondlyApp(
     incomingNotification: NotificationPayload? = null,
     onConsumeNotification: () -> Unit = {}
 ) {
-
+    val palette = BondlyTheme.colors
     val context = LocalContext.current
     LaunchedEffect(Unit) {
         NetworkConnectivityManager.initialize(context)
@@ -89,13 +82,19 @@ fun BondlyApp(
     when (val state = authState) {
         is AppAuthState.Initializing -> {
             Box(
-                modifier = Modifier.fillMaxSize().background(CharcoalDark),
-                contentAlignment = androidx.compose.ui.Alignment.Center
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(palette.background),
+                contentAlignment = Alignment.Center
             ) {
-                Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = BondlyPink, strokeWidth = 3.dp)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(color = palette.brandPrimary, strokeWidth = 3.dp)
                     Spacer(modifier = Modifier.height(16.dp))
-                    Text("Connecting to Bondly...", color = TextWhite, fontSize = 14.sp)
+                    Text(
+                        text = "Connecting to Bondly...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textPrimary
+                    )
                 }
             }
         }
@@ -119,16 +118,29 @@ fun BondlyApp(
 
         is AppAuthState.RequestFailed -> {
             Box(
-                modifier = Modifier.fillMaxSize().background(CharcoalDark).padding(24.dp),
-                contentAlignment = androidx.compose.ui.Alignment.Center
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(palette.background)
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
             ) {
                 Column(
-                    horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+                    horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Icon(Icons.Filled.Warning, contentDescription = null, tint = ErrorRed, modifier = Modifier.size(48.dp))
-                    Text("Could not connect to Bondly", color = TextWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                    Text(state.message, color = TextMuted, fontSize = 13.sp, textAlign = TextAlign.Center)
+                    Text(
+                        text = "Could not connect to Bondly",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.textPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = state.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textMuted,
+                        textAlign = TextAlign.Center
+                    )
                     if (state.canRetry) {
                         PrimaryButton(text = "Retry", onClick = { authViewModel.retry() })
                     }
@@ -146,8 +158,6 @@ fun BondlyApp(
                 else -> ""
             }
             val onboardingInitialProfile = (state as? AppAuthState.AuthenticatedProfileIncomplete)?.profile
-            // Single shared branch keyed by UID prevents destroying OnboardingProfileScreen
-            // when authState transitions between NotCreated and Incomplete during setup.
             key(onboardingUserId) {
                 OnboardingProfileScreen(
                     currentUserId = onboardingUserId,
@@ -179,7 +189,6 @@ fun BondlyApp(
                 )
             }
         }
-
     }
 }
 
@@ -193,6 +202,7 @@ private fun AuthenticatedAppContent(
     onConsumeNotification: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
+    val palette = BondlyTheme.colors
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
@@ -209,7 +219,6 @@ private fun AuthenticatedAppContent(
         }
     }
 
-    // Strict Online-Only Barrier: When no internet connection, block all operations with clear message and Retry
     if (!isOnline) {
         NoInternetScreen(
             onRetry = {
@@ -225,7 +234,6 @@ private fun AuthenticatedAppContent(
         return
     }
 
-    // Notification permission for Android 13+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
@@ -295,15 +303,23 @@ private fun AuthenticatedAppContent(
     val liveProfile by remember(currentUserId) { repository.observeProfile(currentUserId) }.collectAsState(initial = initialProfile)
     val currentProfile = liveProfile ?: initialProfile
     val incomingCall by remember(currentUserId) { repository.observeIncomingCalls() }.collectAsState(initial = null)
-    var isCurrentAdmin by remember(currentUserId) { mutableStateOf(false) }
+    val matchesForBadges by remember(currentUserId) { repository.observeMatches() }.collectAsState(initial = emptyList())
+    val pendingRequestsForBadges by remember(currentUserId) { repository.observePendingIncomingMatchRequests(currentUserId) }.collectAsState(initial = emptyList())
+    val unreadMessagesCount = remember(matchesForBadges, currentUserId) {
+        matchesForBadges.sumOf { it.unreadCountFor(currentUserId) }
+    }
+    val pendingAlertsCount = remember(pendingRequestsForBadges) {
+        pendingRequestsForBadges.distinctBy { it.senderId.ifBlank { it.id } }.size
+    }
 
+    var isCurrentAdmin by remember(currentUserId) { mutableStateOf(false) }
     LaunchedEffect(currentUserId) {
         if (currentUserId.isNotEmpty()) {
             isCurrentAdmin = repository.checkIsAdmin(currentUserId)
         }
     }
 
-    // Accurate real-time online presence management
+    // Real-time online presence
     DisposableEffect(currentUserId, isOnline) {
         if (isOnline && currentUserId.isNotEmpty()) {
             coroutineScope.launch {
@@ -319,7 +335,6 @@ private fun AuthenticatedAppContent(
         }
     }
 
-    // Live heartbeat every 45s while user is active
     LaunchedEffect(currentUserId, isOnline) {
         while (isOnline && currentUserId.isNotEmpty()) {
             kotlinx.coroutines.delay(45_000L)
@@ -328,7 +343,7 @@ private fun AuthenticatedAppContent(
     }
 
     val currentScreen by sessionUiViewModel.currentScreen.collectAsState()
-    val selectedTab by sessionUiViewModel.selectedTab.collectAsState() // 0: Discover, 1: Matches, 2: Alerts, 3: Profile
+    val selectedTab by sessionUiViewModel.selectedTab.collectAsState()
     val pendingChatPartnerUid by sessionUiViewModel.pendingChatPartnerUid.collectAsState()
 
     fun navigateTo(screen: Screen) {
@@ -343,23 +358,23 @@ private fun AuthenticatedAppContent(
                 if (payload.targetId.isNotBlank()) {
                     navigateTo(Screen.PublicProfile(payload.targetId))
                 } else {
-                    sessionUiViewModel.resetToMainTab(2) // Alerts tab
+                    sessionUiViewModel.resetToMainTab(2)
                 }
             }
             "chat", "message" -> {
                 if (payload.targetId.isNotBlank()) {
                     sessionUiViewModel.setPendingChatPartner(payload.targetId)
                 }
-                sessionUiViewModel.resetToMainTab(1) // Matches and Chat tab
+                sessionUiViewModel.resetToMainTab(1)
             }
             "match", "match_accepted" -> {
                 if (payload.targetId.isNotBlank()) {
                     sessionUiViewModel.setPendingChatPartner(payload.targetId)
                 }
-                sessionUiViewModel.resetToMainTab(1) // Matches tab
+                sessionUiViewModel.resetToMainTab(1)
             }
             "admin_announcement", "announcement", "system", "match_rejected" -> {
-                sessionUiViewModel.resetToMainTab(2) // Alerts / Notifications tab
+                sessionUiViewModel.resetToMainTab(2)
             }
             else -> {
                 if (payload.targetId.isNotBlank()) {
@@ -369,7 +384,6 @@ private fun AuthenticatedAppContent(
         }
         onConsumeNotification()
     }
-
 
     fun navigateBack() {
         sessionUiViewModel.navigateBack()
@@ -385,7 +399,6 @@ private fun AuthenticatedAppContent(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
         val recordAudioGranted = permissions[Manifest.permission.RECORD_AUDIO] == true
-        val cameraGranted = permissions[Manifest.permission.CAMERA] == true
         val pending = pendingCallParams
         if (recordAudioGranted && pending != null) {
             val (targetUid, targetName, isVideo) = pending
@@ -415,7 +428,7 @@ private fun AuthenticatedAppContent(
                 if (!progression.isVideoCallAllowed) {
                     Toast.makeText(
                         context,
-                        "Video Calling is unlocked at Level 3 (Trusted). Keep using Bondly to progress!\n\nRequirement: 30+ days on Bondly and 15 active days.",
+                        "Video Calling unlocks at Level 3 (Trusted): 30+ days on Bondly and 15 active days.",
                         Toast.LENGTH_LONG
                     ).show()
                     return
@@ -424,7 +437,7 @@ private fun AuthenticatedAppContent(
                 if (!progression.isVoiceCallAllowed) {
                     Toast.makeText(
                         context,
-                        "Voice Calling is unlocked at Level 2 (Member). Keep using Bondly to progress!\n\nRequirement: 7+ days on Bondly and 5 active days.",
+                        "Voice Calling unlocks at Level 2 (Member): 7+ days on Bondly and 5 active days.",
                         Toast.LENGTH_LONG
                     ).show()
                     return
@@ -480,120 +493,142 @@ private fun AuthenticatedAppContent(
         )
     }
 
-    // Main Scaffold
     Scaffold(
         bottomBar = {
             if (currentScreen == Screen.Main) {
-                NavigationBar(
-                    containerColor = CharcoalCard,
-                    tonalElevation = 8.dp,
-                    windowInsets = WindowInsets.navigationBars
-                ) {
-                    // Tab 0: Discover
-                    NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { sessionUiViewModel.setSelectedTab(0) },
-                        icon = {
-                            Icon(
-                                imageVector = if (selectedTab == 0) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                                contentDescription = "Discover",
-                                tint = if (selectedTab == 0) BondlyPink else TextMuted
-                            )
-                        },
-                        label = {
-                            Text(
-                                "Discover",
-                                fontSize = 11.sp,
-                                color = if (selectedTab == 0) TextWhite else TextMuted
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            indicatorColor = CharcoalCardElevated
-                        ),
-                        modifier = Modifier.testTag("nav_discover")
-                    )
+                Column {
+                    HorizontalDivider(color = palette.border.copy(alpha = 0.7f), thickness = 0.6.dp)
+                    NavigationBar(
+                        containerColor = palette.navBarContainer,
+                        tonalElevation = 0.dp,
+                        windowInsets = WindowInsets.navigationBars
+                    ) {
+                        NavigationBarItem(
+                            selected = selectedTab == 0,
+                            onClick = { sessionUiViewModel.setSelectedTab(0) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (selectedTab == 0) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                                    contentDescription = "Discover",
+                                    tint = if (selectedTab == 0) palette.brandPrimary else palette.textMuted
+                                )
+                            },
+                            label = {
+                                Text(
+                                    "Discover",
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selectedTab == 0) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selectedTab == 0) palette.brandPrimary else palette.textMuted
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                indicatorColor = palette.navBarIndicator
+                            ),
+                            modifier = Modifier.testTag("nav_discover")
+                        )
 
-                    // Tab 1: Matches
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { sessionUiViewModel.setSelectedTab(1) },
-                        icon = {
-                            Icon(
-                                imageVector = if (selectedTab == 1) Icons.Filled.Chat else Icons.Outlined.Chat,
-                                contentDescription = "Matches",
-                                tint = if (selectedTab == 1) BondlyPink else TextMuted
-                            )
-                        },
-                        label = {
-                            Text(
-                                "Matches",
-                                fontSize = 11.sp,
-                                color = if (selectedTab == 1) TextWhite else TextMuted
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            indicatorColor = CharcoalCardElevated
-                        ),
-                        modifier = Modifier.testTag("nav_matches")
-                    )
+                        NavigationBarItem(
+                            selected = selectedTab == 1,
+                            onClick = { sessionUiViewModel.setSelectedTab(1) },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        if (unreadMessagesCount > 0) {
+                                            Badge(containerColor = palette.brandPrimary, contentColor = TextWhite) {
+                                                Text(if (unreadMessagesCount > 99) "99+" else unreadMessagesCount.toString())
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = if (selectedTab == 1) Icons.AutoMirrored.Filled.Chat else Icons.AutoMirrored.Outlined.Chat,
+                                        contentDescription = "Matches",
+                                        tint = if (selectedTab == 1) palette.brandPrimary else palette.textMuted
+                                    )
+                                }
+                            },
+                            label = {
+                                Text(
+                                    "Matches",
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selectedTab == 1) palette.brandPrimary else palette.textMuted
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                indicatorColor = palette.navBarIndicator
+                            ),
+                            modifier = Modifier.testTag("nav_matches")
+                        )
 
-                    // Tab 2: Alerts
-                    NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = { sessionUiViewModel.setSelectedTab(2) },
-                        icon = {
-                            Icon(
-                                imageVector = if (selectedTab == 2) Icons.Filled.Notifications else Icons.Outlined.Notifications,
-                                contentDescription = "Alerts",
-                                tint = if (selectedTab == 2) BondlyPink else TextMuted
-                            )
-                        },
-                        label = {
-                            Text(
-                                "Alerts",
-                                fontSize = 11.sp,
-                                color = if (selectedTab == 2) TextWhite else TextMuted
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            indicatorColor = CharcoalCardElevated
-                        ),
-                        modifier = Modifier.testTag("nav_alerts")
-                    )
+                        NavigationBarItem(
+                            selected = selectedTab == 2,
+                            onClick = { sessionUiViewModel.setSelectedTab(2) },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        if (pendingAlertsCount > 0) {
+                                            Badge(containerColor = palette.brandPrimary, contentColor = TextWhite) {
+                                                Text(if (pendingAlertsCount > 99) "99+" else pendingAlertsCount.toString())
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = if (selectedTab == 2) Icons.Filled.Notifications else Icons.Outlined.Notifications,
+                                        contentDescription = "Alerts",
+                                        tint = if (selectedTab == 2) palette.brandPrimary else palette.textMuted
+                                    )
+                                }
+                            },
+                            label = {
+                                Text(
+                                    "Alerts",
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selectedTab == 2) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selectedTab == 2) palette.brandPrimary else palette.textMuted
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                indicatorColor = palette.navBarIndicator
+                            ),
+                            modifier = Modifier.testTag("nav_alerts")
+                        )
 
-                    // Tab 3: Profile
-                    NavigationBarItem(
-                        selected = selectedTab == 3,
-                        onClick = { sessionUiViewModel.setSelectedTab(3) },
-                        icon = {
-                            Icon(
-                                imageVector = if (selectedTab == 3) Icons.Filled.Person else Icons.Outlined.Person,
-                                contentDescription = "Profile",
-                                tint = if (selectedTab == 3) BondlyPink else TextMuted
-                            )
-                        },
-                        label = {
-                            Text(
-                                "Profile",
-                                fontSize = 11.sp,
-                                color = if (selectedTab == 3) TextWhite else TextMuted
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            indicatorColor = CharcoalCardElevated
-                        ),
-                        modifier = Modifier.testTag("nav_profile")
-                    )
+                        NavigationBarItem(
+                            selected = selectedTab == 3,
+                            onClick = { sessionUiViewModel.setSelectedTab(3) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (selectedTab == 3) Icons.Filled.Person else Icons.Outlined.Person,
+                                    contentDescription = "Profile",
+                                    tint = if (selectedTab == 3) palette.brandPrimary else palette.textMuted
+                                )
+                            },
+                            label = {
+                                Text(
+                                    "Profile",
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selectedTab == 3) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selectedTab == 3) palette.brandPrimary else palette.textMuted
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                indicatorColor = palette.navBarIndicator
+                            ),
+                            modifier = Modifier.testTag("nav_profile")
+                        )
+                    }
                 }
             }
         },
-        containerColor = CharcoalDark
+        containerColor = palette.background
     ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(if (currentScreen == Screen.Main) innerPadding else PaddingValues(0.dp))
-                .background(CharcoalDark)
+                .background(palette.background)
         ) {
             when (val screen = currentScreen) {
                 is Screen.Main -> {
@@ -614,7 +649,7 @@ private fun AuthenticatedAppContent(
                         )
                         1 -> MatchesAndChatScreen(
                             currentUserId = currentUserId,
-                            currentUserProfile = currentProfile ?: UserProfile(),
+                            currentUserProfile = currentProfile,
                             repository = repository,
                             onStartCall = { targetUid, targetName, isVideo ->
                                 handleStartCall(targetUid, targetName, isVideo)
@@ -636,7 +671,10 @@ private fun AuthenticatedAppContent(
                             currentUserId = currentUserId,
                             userProfile = currentProfile,
                             onNavigateToSettings = { navigateTo(Screen.Settings) },
-                            isCurrentAdmin = isCurrentAdmin
+                            isCurrentAdmin = isCurrentAdmin,
+                            onNavigateToEditProfile = { navigateTo(Screen.EditProfile) },
+                            onNavigateToPhotoManagement = { navigateTo(Screen.PhotoManagement) },
+                            onNavigateToPrivacySafety = { navigateTo(Screen.PrivacySafetySettings) }
                         )
                     }
                 }
@@ -684,7 +722,7 @@ private fun AuthenticatedAppContent(
                 is Screen.PhotoManagement -> {
                     PhotoManagementScreen(
                         currentUserId = currentUserId,
-                        profile = currentProfile ?: UserProfile(),
+                        profile = currentProfile,
                         repository = repository,
                         sessionUiViewModel = sessionUiViewModel,
                         onBack = { navigateBack() }

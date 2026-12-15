@@ -1,6 +1,6 @@
 package com.example.ui.components
 
-import androidx.compose.animation.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -12,12 +12,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.ui.theme.*
 import com.example.util.NetworkConnectivityManager
 import kotlinx.coroutines.launch
@@ -27,6 +25,7 @@ fun NoInternetScreen(
     modifier: Modifier = Modifier,
     onRetry: () -> Unit = {}
 ) {
+    val palette = BondlyTheme.colors
     val coroutineScope = rememberCoroutineScope()
     var isProbing by remember { mutableStateOf(false) }
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
@@ -34,7 +33,7 @@ fun NoInternetScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(CharcoalDark)
+            .background(palette.background)
             .padding(28.dp)
             .testTag("no_internet_screen"),
         contentAlignment = Alignment.Center
@@ -42,58 +41,54 @@ fun NoInternetScreen(
         Card(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 480.dp),
-            shape = RoundedCornerShape(24.dp),
-            colors = CardDefaults.cardColors(containerColor = CharcoalCard),
-            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
+                .widthIn(max = 460.dp),
+            shape = RoundedCornerShape(28.dp),
+            colors = CardDefaults.cardColors(containerColor = palette.card),
+            border = BorderStroke(1.dp, palette.border),
+            elevation = CardDefaults.cardElevation(defaultElevation = if (palette.isDark) 0.dp else 4.dp)
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(32.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(20.dp)
+                verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
-                // Warning Wifi Off Icon
                 Box(
                     modifier = Modifier
                         .size(80.dp)
                         .clip(CircleShape)
-                        .background(BondlyPink.copy(alpha = 0.15f)),
+                        .background(palette.brandPrimarySoft),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.WifiOff,
                         contentDescription = "No internet connection",
-                        tint = BondlyPink,
-                        modifier = Modifier.size(42.dp)
+                        tint = palette.brandPrimary,
+                        modifier = Modifier.size(40.dp)
                     )
                 }
 
-                // Mandatory Title
                 Text(
                     text = "No internet connection",
-                    fontSize = 22.sp,
+                    style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
-                    color = TextWhite,
+                    color = palette.textPrimary,
                     textAlign = TextAlign.Center
                 )
 
-                // Mandatory Subtitle
                 Text(
                     text = "Please connect to the internet and try again.",
-                    fontSize = 15.sp,
-                    color = TextMuted,
-                    textAlign = TextAlign.Center,
-                    lineHeight = 22.sp
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.textMuted,
+                    textAlign = TextAlign.Center
                 )
 
-                // Feedback message if still offline after manual retry
                 feedbackMessage?.let { msg ->
                     Text(
                         text = msg,
-                        fontSize = 13.sp,
-                        color = BondlyPink,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.brandPrimary,
                         textAlign = TextAlign.Center,
                         fontWeight = FontWeight.Medium
                     )
@@ -101,7 +96,6 @@ fun NoInternetScreen(
 
                 Spacer(modifier = Modifier.height(4.dp))
 
-                // Retry Button
                 PrimaryButton(
                     text = if (isProbing) "Checking connection..." else "Retry",
                     onClick = {
@@ -120,6 +114,7 @@ fun NoInternetScreen(
                             }
                         }
                     },
+                    isLoading = isProbing,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("retry_connection_button")

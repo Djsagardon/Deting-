@@ -1,8 +1,8 @@
 package com.example.ui.screens
 
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -20,7 +20,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.data.repository.BondlyRepository
 import com.example.ui.components.EmptyState
 import com.example.ui.theme.*
@@ -33,6 +32,7 @@ fun BlockedUsersScreen(
     repository: BondlyRepository,
     onBack: () -> Unit
 ) {
+    val palette = BondlyTheme.colors
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val blockedIds by repository.observeBlockedUserIds().collectAsState(initial = emptyList())
@@ -40,16 +40,23 @@ fun BlockedUsersScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Blocked Members", fontWeight = FontWeight.Bold, color = TextWhite) },
+                title = {
+                    Text(
+                        "Blocked Members",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextWhite)
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = palette.textPrimary)
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalDark)
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = palette.background)
             )
         },
-        containerColor = CharcoalDark
+        containerColor = palette.background
     ) { innerPadding ->
         if (blockedIds.isEmpty()) {
             Box(
@@ -62,15 +69,7 @@ fun BlockedUsersScreen(
                     title = "No Blocked Members",
                     description = "When you block accounts, they will appear here and cannot view your profile or contact you.",
                     icon = {
-                        Box(
-                            modifier = Modifier
-                                .size(72.dp)
-                                .clip(CircleShape)
-                                .background(CharcoalCardElevated),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Filled.Block, contentDescription = null, tint = TextMuted, modifier = Modifier.size(36.dp))
-                        }
+                        Icon(Icons.Filled.Block, contentDescription = null, tint = palette.brandPrimary, modifier = Modifier.size(34.dp))
                     }
                 )
             }
@@ -78,36 +77,39 @@ fun BlockedUsersScreen(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding),
+                    .padding(innerPadding)
+                    .widthIn(max = 640.dp),
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(blockedIds) { uid ->
+                items(blockedIds, key = { it }) { uid ->
                     Card(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = CharcoalCard),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, CharcoalBorder),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = palette.card),
+                        border = BorderStroke(1.dp, palette.border),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
-                            modifier = Modifier.padding(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(
                                     modifier = Modifier
-                                        .size(40.dp)
+                                        .size(42.dp)
                                         .clip(CircleShape)
-                                        .background(CharcoalCardElevated),
+                                        .background(palette.cardElevated),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(Icons.Filled.Person, contentDescription = null, tint = TextMuted)
+                                    Icon(Icons.Filled.Person, contentDescription = null, tint = palette.textMuted)
                                 }
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column {
-                                    Text("Member ID", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextWhite)
-                                    Text(uid.take(12) + "...", fontSize = 12.sp, color = TextMuted)
+                                    Text("Blocked Member", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                                    Text(uid.take(12) + "...", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
                                 }
                             }
 
@@ -119,7 +121,7 @@ fun BlockedUsersScreen(
                                     }
                                 }
                             ) {
-                                Text("Unblock", color = BondlyPink, fontWeight = FontWeight.Bold)
+                                Text("Unblock", color = palette.brandPrimary, fontWeight = FontWeight.Bold)
                             }
                         }
                     }

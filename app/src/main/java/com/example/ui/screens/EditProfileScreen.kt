@@ -1,15 +1,18 @@
 package com.example.ui.screens
 
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -18,13 +21,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.ui.components.PrimaryButton
 import com.example.ui.theme.*
+import com.example.util.AllIndianStatesAndUTs
+import com.example.util.BondlyErrorClassifier
+import com.example.util.DobValidationResult
+import com.example.util.DobValidator
+import com.example.util.NetworkConnectivityManager
 import kotlinx.coroutines.launch
+import java.util.Calendar
 
 val AvailableHobbies = listOf(
     "Cricket", "Bollywood", "Chai & Conversations", "Travel & Roadtrips", "Cooking & Foodie",
@@ -32,7 +40,7 @@ val AvailableHobbies = listOf(
     "Art & Painting", "Pets & Animals", "Coffee & Cafes", "Dancing", "Movies & OTT"
 )
 
-val IndianStates = com.example.util.AllIndianStatesAndUTs
+val IndianStates = AllIndianStatesAndUTs
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -41,11 +49,15 @@ fun EditProfileScreen(
     repository: BondlyRepository,
     onBack: () -> Unit
 ) {
+    val palette = BondlyTheme.colors
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val userProfile by repository.observeProfile(currentUserId).collectAsState(initial = null)
 
     var displayName by remember { mutableStateOf("") }
+    var birthMonth by remember { mutableStateOf("") }
+    var birthDay by remember { mutableStateOf("") }
+    var birthYear by remember { mutableStateOf("") }
     var gender by remember { mutableStateOf("") }
     var bio by remember { mutableStateOf("") }
     var city by remember { mutableStateOf("") }
@@ -55,9 +67,13 @@ fun EditProfileScreen(
     var isSaving by remember { mutableStateOf(false) }
     var stateDropdownExpanded by remember { mutableStateOf(false) }
 
-    LaunchedEffect(userProfile) {
+    LaunchedEffect(userProfile?.userId) {
         val p = userProfile ?: return@LaunchedEffect
         displayName = p.displayName
+        val (m, d, y) = DobValidator.parseStoredDobToMdyStrings(p.dob)
+        birthMonth = m
+        birthDay = d
+        birthYear = y
         gender = p.gender
         bio = p.bio
         city = p.city
@@ -66,50 +82,145 @@ fun EditProfileScreen(
         selectedHobbies = p.interests.toSet()
     }
 
+    val textFieldColors = OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = palette.card,
+        unfocusedContainerColor = palette.card,
+        focusedBorderColor = palette.brandPrimary,
+        unfocusedBorderColor = palette.border,
+        focusedTextColor = palette.textPrimary,
+        unfocusedTextColor = palette.textPrimary,
+        cursorColor = palette.brandPrimary
+    )
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Edit Profile", fontWeight = FontWeight.Bold, color = TextWhite) },
+                title = {
+                    Text(
+                        "Edit Profile",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextWhite)
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = palette.textPrimary)
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalDark)
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = palette.background)
             )
         },
-        containerColor = CharcoalDark
+        containerColor = palette.background
     ) { innerPadding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(innerPadding)
+                .imePadding()
+                .widthIn(max = 640.dp),
             contentPadding = PaddingValues(20.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            // Display Name
             item {
-                Text("Full Name", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BondlyPink)
+                Text("Full Name", style = MaterialTheme.typography.labelLarge, color = palette.brandPrimary)
                 Spacer(modifier = Modifier.height(6.dp))
                 OutlinedTextField(
                     value = displayName,
                     onValueChange = { displayName = it },
-                    modifier = Modifier.fillMaxWidth().testTag("edit_display_name_input"),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = CharcoalCard,
-                        unfocusedContainerColor = CharcoalCard,
-                        focusedBorderColor = BondlyPink,
-                        unfocusedBorderColor = CharcoalBorder,
-                        focusedTextColor = TextWhite,
-                        unfocusedTextColor = TextWhite
-                    )
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("edit_display_name_input"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = textFieldColors
                 )
             }
 
-            // Gender Selection
             item {
-                Text("Gender", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BondlyPink)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Date of Birth (MM / DD / YYYY)", style = MaterialTheme.typography.labelLarge, color = palette.brandPrimary)
+                        Text(
+                            "Enter Month / Day / Year (Must be 18+)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textMuted
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            val maxCal = Calendar.getInstance().apply {
+                                add(Calendar.YEAR, -DobValidator.MIN_AGE_YEARS)
+                            }
+                            val initYear = birthYear.toIntOrNull()?.takeIf { it in 1900..maxCal.get(Calendar.YEAR) }
+                                ?: (maxCal.get(Calendar.YEAR) - 4)
+                            val initMonthZero = (birthMonth.toIntOrNull()?.takeIf { it in 1..12 } ?: 1) - 1
+                            val initDay = birthDay.toIntOrNull()?.takeIf { it in 1..31 } ?: 1
+                            val picker = android.app.DatePickerDialog(
+                                context,
+                                { _, y, mZero, d ->
+                                    birthMonth = "%02d".format(mZero + 1)
+                                    birthDay = "%02d".format(d)
+                                    birthYear = "%04d".format(y)
+                                },
+                                initYear,
+                                initMonthZero,
+                                initDay
+                            )
+                            picker.datePicker.maxDate = maxCal.timeInMillis
+                            picker.show()
+                        },
+                        modifier = Modifier.testTag("edit_dob_picker_button")
+                    ) {
+                        Icon(Icons.Filled.CalendarMonth, contentDescription = "Pick date of birth", tint = palette.brandPrimary, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Calendar", color = palette.brandPrimary)
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = birthMonth,
+                        onValueChange = { birthMonth = it.filter { c -> c.isDigit() }.take(2) },
+                        label = { Text("Month") },
+                        placeholder = { Text("MM", color = palette.textMuted) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f).testTag("edit_dob_month"),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = textFieldColors
+                    )
+                    OutlinedTextField(
+                        value = birthDay,
+                        onValueChange = { birthDay = it.filter { c -> c.isDigit() }.take(2) },
+                        label = { Text("Day") },
+                        placeholder = { Text("DD", color = palette.textMuted) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f).testTag("edit_dob_day"),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = textFieldColors
+                    )
+                    OutlinedTextField(
+                        value = birthYear,
+                        onValueChange = { birthYear = it.filter { c -> c.isDigit() }.take(4) },
+                        label = { Text("Year") },
+                        placeholder = { Text("YYYY", color = palette.textMuted) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1.4f).testTag("edit_dob_year"),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = textFieldColors
+                    )
+                }
+            }
+
+            item {
+                Text("Gender", style = MaterialTheme.typography.labelLarge, color = palette.brandPrimary)
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -117,82 +228,75 @@ fun EditProfileScreen(
                 ) {
                     listOf("Woman", "Man", "Non-binary").forEach { option ->
                         val isSelected = gender.equals(option, ignoreCase = true)
-                        Box(
+                        Surface(
+                            onClick = { gender = option },
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (isSelected) BondlyPink else CharcoalCard)
-                                .border(
-                                    width = if (isSelected) 2.dp else 1.dp,
-                                    color = if (isSelected) BondlyPink else CharcoalBorder,
-                                    shape = RoundedCornerShape(14.dp)
-                                )
-                                .clickable { gender = option }
-                                .padding(vertical = 12.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("edit_gender_$option"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = option,
-                                fontSize = 13.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (isSelected) TextWhite else TextLightGrey
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isSelected) palette.brandPrimary else palette.card,
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) palette.brandPrimary else palette.border
                             )
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 12.dp)) {
+                                Text(
+                                    text = option,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) TextWhite else palette.textPrimary
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // Location
             item {
-                Text("City & State", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BondlyPink)
+                Text("City & State", style = MaterialTheme.typography.labelLarge, color = palette.brandPrimary)
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = city,
                         onValueChange = { city = it },
-                        placeholder = { Text("City", color = TextMuted) },
-                        modifier = Modifier.weight(1f).testTag("edit_city_input"),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = CharcoalCard,
-                            unfocusedContainerColor = CharcoalCard,
-                            focusedBorderColor = BondlyPink,
-                            unfocusedBorderColor = CharcoalBorder,
-                            focusedTextColor = TextWhite,
-                            unfocusedTextColor = TextWhite
-                        )
+                        singleLine = true,
+                        placeholder = { Text("City", color = palette.textMuted) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("edit_city_input"),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = textFieldColors
                     )
 
-                    Box(modifier = Modifier.weight(1f)) {
+                    ExposedDropdownMenuBox(
+                        expanded = stateDropdownExpanded,
+                        onExpandedChange = { stateDropdownExpanded = !stateDropdownExpanded },
+                        modifier = Modifier.weight(1f)
+                    ) {
                         OutlinedTextField(
                             value = selectedState.ifEmpty { "Select State" },
                             onValueChange = {},
                             readOnly = true,
+                            singleLine = true,
                             trailingIcon = {
-                                Icon(Icons.Filled.ArrowDropDown, contentDescription = null, tint = TextLightGrey)
+                                Icon(Icons.Filled.ArrowDropDown, contentDescription = "Select state", tint = palette.textSecondary)
                             },
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { stateDropdownExpanded = true },
-                            shape = RoundedCornerShape(14.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = CharcoalCard,
-                                unfocusedContainerColor = CharcoalCard,
-                                focusedBorderColor = BondlyPink,
-                                unfocusedBorderColor = CharcoalBorder,
-                                focusedTextColor = TextWhite,
-                                unfocusedTextColor = TextWhite
-                            )
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                .fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = textFieldColors
                         )
-                        DropdownMenu(
+                        ExposedDropdownMenu(
                             expanded = stateDropdownExpanded,
                             onDismissRequest = { stateDropdownExpanded = false },
-                            modifier = Modifier.background(CharcoalCard)
+                            modifier = Modifier.background(palette.card)
                         ) {
                             IndianStates.forEach { st ->
                                 DropdownMenuItem(
-                                    text = { Text(st, color = TextWhite) },
+                                    text = { Text(st, color = palette.textPrimary) },
                                     onClick = {
                                         selectedState = st
                                         stateDropdownExpanded = false
@@ -204,30 +308,35 @@ fun EditProfileScreen(
                 }
             }
 
-            // About Me
             item {
-                Text("About Me (Bio)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BondlyPink)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("About Me (Bio)", style = MaterialTheme.typography.labelLarge, color = palette.brandPrimary)
+                    Text(
+                        text = "${bio.length}/400",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textMuted
+                    )
+                }
                 Spacer(modifier = Modifier.height(6.dp))
                 OutlinedTextField(
                     value = bio,
-                    onValueChange = { bio = it },
-                    placeholder = { Text("Share a little about who you are and what you enjoy...", color = TextMuted) },
-                    modifier = Modifier.fillMaxWidth().height(120.dp).testTag("edit_bio_input"),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = CharcoalCard,
-                        unfocusedContainerColor = CharcoalCard,
-                        focusedBorderColor = BondlyPink,
-                        unfocusedBorderColor = CharcoalBorder,
-                        focusedTextColor = TextWhite,
-                        unfocusedTextColor = TextWhite
-                    )
+                    onValueChange = { if (it.length <= 400) bio = it },
+                    placeholder = { Text("Share a little about who you are and what you enjoy...", color = palette.textMuted) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(126.dp)
+                        .testTag("edit_bio_input"),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = textFieldColors
                 )
             }
 
-            // Dating Preference
             item {
-                Text("Looking For", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BondlyPink)
+                Text("Looking For", style = MaterialTheme.typography.labelLarge, color = palette.brandPrimary)
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -235,30 +344,30 @@ fun EditProfileScreen(
                 ) {
                     listOf("Women", "Men", "Everyone").forEach { pref ->
                         val isSelected = datingPreference == pref
-                        Box(
+                        Surface(
+                            onClick = { datingPreference = pref },
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (isSelected) BondlyPink else CharcoalCard)
-                                .border(1.dp, if (isSelected) BondlyPink else CharcoalBorder, RoundedCornerShape(14.dp))
-                                .clickable { datingPreference = pref }
-                                .padding(vertical = 12.dp),
-                            contentAlignment = Alignment.Center
+                                .heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isSelected) palette.brandPrimary else palette.card,
+                            border = BorderStroke(1.dp, if (isSelected) palette.brandPrimary else palette.border)
                         ) {
-                            Text(
-                                text = pref,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isSelected) TextWhite else TextLightGrey
-                            )
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 12.dp)) {
+                                Text(
+                                    text = pref,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isSelected) TextWhite else palette.textPrimary
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // Hobbies & Interests
             item {
-                Text("Hobbies & Interests", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BondlyPink)
+                Text("Hobbies & Interests", style = MaterialTheme.typography.labelLarge, color = palette.brandPrimary)
                 Spacer(modifier = Modifier.height(8.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -268,36 +377,31 @@ fun EditProfileScreen(
                         val isSelected = selectedHobbies.contains(hobby)
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (isSelected) BondlyPink.copy(alpha = 0.2f) else CharcoalCard)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isSelected) palette.brandPrimarySoft else palette.card)
                                 .border(
                                     1.dp,
-                                    if (isSelected) BondlyPink else CharcoalBorder,
-                                    RoundedCornerShape(12.dp)
+                                    if (isSelected) palette.brandPrimary else palette.border,
+                                    RoundedCornerShape(14.dp)
                                 )
                                 .clickable {
-                                    selectedHobbies = if (isSelected) {
-                                        selectedHobbies - hobby
-                                    } else {
-                                        selectedHobbies + hobby
-                                    }
+                                    selectedHobbies = if (isSelected) selectedHobbies - hobby else selectedHobbies + hobby
                                 }
-                                .padding(horizontal = 14.dp, vertical = 8.dp)
+                                .padding(horizontal = 14.dp, vertical = 9.dp)
                         ) {
                             Text(
                                 text = hobby,
-                                fontSize = 12.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                color = if (isSelected) BondlyPink else TextLightGrey
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) palette.brandPrimary else palette.textPrimary
                             )
                         }
                     }
                 }
             }
 
-            // Save Button
             item {
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
                 PrimaryButton(
                     text = "Save Profile",
                     isLoading = isSaving,
@@ -312,14 +416,32 @@ fun EditProfileScreen(
                             Toast.makeText(context, "Please select your gender", Toast.LENGTH_SHORT).show()
                             return@PrimaryButton
                         }
-                        if (!com.example.util.NetworkConnectivityManager.isConnected()) {
-                            Toast.makeText(context, "No internet connection. Please connect to the internet and try again.", Toast.LENGTH_SHORT).show()
+                        val hasAnyDobInput = birthMonth.isNotBlank() || birthDay.isNotBlank() || birthYear.isNotBlank()
+                        val (resolvedDob, resolvedAge) = if (hasAnyDobInput) {
+                            when (val dobCheck = DobValidator.validate(birthMonth, birthDay, birthYear)) {
+                                is DobValidationResult.Valid -> dobCheck.parsed.toStorageString() to dobCheck.parsed.age
+                                is DobValidationResult.Invalid -> {
+                                    Toast.makeText(context, dobCheck.errorMessage, Toast.LENGTH_SHORT).show()
+                                    return@PrimaryButton
+                                }
+                            }
+                        } else if (base.dob.isNotBlank()) {
+                            Toast.makeText(context, "Please enter a valid date of birth (MM / DD / YYYY).", Toast.LENGTH_SHORT).show()
+                            return@PrimaryButton
+                        } else {
+                            base.dob to base.age
+                        }
+
+                        if (!NetworkConnectivityManager.isConnected()) {
+                            Toast.makeText(context, "No internet connection. Please connect and try again.", Toast.LENGTH_SHORT).show()
                             return@PrimaryButton
                         }
                         isSaving = true
                         coroutineScope.launch {
                             val updated = base.copy(
                                 displayName = displayName.trim(),
+                                dob = resolvedDob,
+                                age = resolvedAge,
                                 gender = effectiveGender,
                                 bio = bio.trim(),
                                 city = city.trim(),
@@ -333,13 +455,16 @@ fun EditProfileScreen(
                                 Toast.makeText(context, "Profile updated successfully!", Toast.LENGTH_SHORT).show()
                                 onBack()
                             } else {
-                                val msg = com.example.util.BondlyErrorClassifier.getUserFriendlyMessage(saveResult.exceptionOrNull())
+                                val msg = BondlyErrorClassifier.getUserFriendlyMessage(saveResult.exceptionOrNull())
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             }
                         }
                     },
-                    modifier = Modifier.fillMaxWidth().testTag("save_profile_button")
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("save_profile_button")
                 )
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
     }

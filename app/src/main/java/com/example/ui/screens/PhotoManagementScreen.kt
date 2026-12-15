@@ -1,10 +1,10 @@
 package com.example.ui.screens
 
 import android.net.Uri
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,14 +30,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.data.upload.PhotoSlotState
 import com.example.data.upload.ProfilePhotoUploadManager
+import com.example.ui.components.PrimaryButton
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.BondlySessionUiViewModel
-import androidx.lifecycle.viewmodel.compose.viewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -48,9 +49,9 @@ fun PhotoManagementScreen(
     sessionUiViewModel: BondlySessionUiViewModel = viewModel(),
     onBack: () -> Unit
 ) {
+    val palette = BondlyTheme.colors
     val context = LocalContext.current
 
-    // Lifecycle-safe upload manager preserved across Photo Picker round-trips & config changes
     val uploadManager = remember(currentUserId, sessionUiViewModel) {
         sessionUiViewModel.getOrCreatePhotoManager(
             userId = currentUserId,
@@ -70,7 +71,6 @@ fun PhotoManagementScreen(
     val isSequentialUploading by uploadManager.isSequentialUploading.collectAsState()
     val activeSlotIndex by uploadManager.activeSlotIndex.collectAsState()
 
-    // Multi-photo picker launcher: Selects up to 5 photos in ONE operation without leaving this screen
     val multiPhotoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(5)
     ) { uris: List<Uri> ->
@@ -79,14 +79,12 @@ fun PhotoManagementScreen(
         }
     }
 
-    // Single-photo picker launcher: Target a specific slot (preserved in ViewModel across picker lifecycle)
     val singlePhotoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         sessionUiViewModel.onPhotoManagementSingleSelected(context, uri, currentUserId)
     }
 
-    // Count successful and failed slots
     val successCount = photoSlots.count { it is PhotoSlotState.Success }
     val failedSlots = photoSlots.mapIndexedNotNull { idx, state ->
         if (state is PhotoSlotState.Failed) idx to state else null
@@ -99,14 +97,14 @@ fun PhotoManagementScreen(
                     Column {
                         Text(
                             text = "Manage Photos ($successCount/5)",
-                            color = TextWhite,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp
+                            color = palette.textPrimary,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = if (successCount == 5) "All 5 photos uploaded" else "5 photos required for connection",
-                            color = if (successCount == 5) OnlineGreen else TextMuted,
-                            fontSize = 11.sp
+                            text = if (successCount == 5) "All 5 photos uploaded" else "5 photos required for full visibility",
+                            color = if (successCount == 5) OnlineGreen else palette.textMuted,
+                            style = MaterialTheme.typography.labelSmall
                         )
                     }
                 },
@@ -115,14 +113,14 @@ fun PhotoManagementScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back",
-                            tint = TextWhite
+                            tint = palette.textPrimary
                         )
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalDark)
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = palette.background)
             )
         },
-        containerColor = CharcoalDark
+        containerColor = palette.background
     ) { innerPadding ->
         Column(
             modifier = Modifier
@@ -132,9 +130,9 @@ fun PhotoManagementScreen(
         ) {
             if (failedSlots.isNotEmpty()) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = ErrorRed.copy(alpha = 0.15f),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, ErrorRed.copy(alpha = 0.5f)),
+                    shape = RoundedCornerShape(16.dp),
+                    color = palette.destructiveSoft,
+                    border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.5f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 12.dp)
@@ -153,15 +151,14 @@ fun PhotoManagementScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "${failedSlots.size} photo(s) failed to upload",
-                                color = TextWhite,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp
+                                color = palette.textPrimary,
+                                style = MaterialTheme.typography.labelLarge
                             )
                             val firstError = failedSlots.firstOrNull()?.second?.errorMessage ?: "Connection error"
                             Text(
                                 text = firstError,
-                                color = TextLightGrey,
-                                fontSize = 11.sp,
+                                color = palette.textSecondary,
+                                style = MaterialTheme.typography.bodySmall,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -173,53 +170,42 @@ fun PhotoManagementScreen(
                                 }
                             }
                         ) {
-                            Text("Retry All", color = BondlyPink, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text("Retry All", color = palette.brandPrimary, style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
             }
 
-            // Top action button: Select up to 5 photos together in 1 operation
-            Button(
+            PrimaryButton(
+                text = if (isSequentialUploading) "Add / Replace Photos (Uploading...)" else "Select Up to 5 Photos Together",
                 onClick = {
                     multiPhotoPickerLauncher.launch(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                     )
                 },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.PhotoLibrary,
+                        contentDescription = null,
+                        tint = TextWhite,
+                        modifier = Modifier.size(19.dp)
+                    )
+                },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("select_all_photos_button"),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = BondlyPink)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.PhotoLibrary,
-                    contentDescription = null,
-                    tint = TextWhite,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (isSequentialUploading) "Add / Replace Photos (Uploading...)" else "Select Up to 5 Photos Together",
-                    fontWeight = FontWeight.Bold,
-                    color = TextWhite,
-                    fontSize = 14.sp
-                )
-            }
+                    .testTag("select_all_photos_button")
+            )
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Explanation / guidance text
             Text(
-                text = "Bondly requires exactly 5 photos. Your 1st photo is your primary profile cover. Uploads proceed securely one at a time via encrypted storage.",
-                color = TextLightGrey,
-                fontSize = 12.sp,
-                lineHeight = 16.sp
+                text = "Bondly requires 5 photos. Slot 1 is your primary profile cover. Uploads run safely in the background.",
+                color = palette.textMuted,
+                style = MaterialTheme.typography.bodySmall
             )
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // EXACTLY 5 PHOTO SLOTS in a clean, responsive 2-column or 3-column layout
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -243,9 +229,7 @@ fun PhotoManagementScreen(
                                 is PhotoSlotState.Failed -> {
                                     uploadManager.retrySlot(context, slotIndex, currentUserId)
                                 }
-                                is PhotoSlotState.Uploading -> {
-                                    // Busy uploading, ignore clicks
-                                }
+                                is PhotoSlotState.Uploading -> Unit
                                 else -> {
                                     sessionUiViewModel.targetSinglePhotoSlotIndex = slotIndex
                                     singlePhotoPickerLauncher.launch(
@@ -254,12 +238,8 @@ fun PhotoManagementScreen(
                                 }
                             }
                         },
-                        onDeleteClick = {
-                            uploadManager.clearSlot(slotIndex, currentUserId)
-                        },
-                        onRetryClick = {
-                            uploadManager.retrySlot(context, slotIndex, currentUserId)
-                        }
+                        onDeleteClick = { uploadManager.clearSlot(slotIndex, currentUserId) },
+                        onRetryClick = { uploadManager.retrySlot(context, slotIndex, currentUserId) }
                     )
                 }
             }
@@ -267,9 +247,6 @@ fun PhotoManagementScreen(
     }
 }
 
-/**
- * Individual Photo Slot Card supporting Empty, Selected, Uploading, Success, and Failed states.
- */
 @Composable
 private fun PhotoSlotCard(
     slotIndex: Int,
@@ -280,22 +257,23 @@ private fun PhotoSlotCard(
     onDeleteClick: () -> Unit,
     onRetryClick: () -> Unit
 ) {
+    val palette = BondlyTheme.colors
     val borderColor = when {
         slotState is PhotoSlotState.Success -> OnlineGreen
-        isUploadingThis || slotState is PhotoSlotState.Uploading -> BondlyPink
+        isUploadingThis || slotState is PhotoSlotState.Uploading -> palette.brandPrimary
         slotState is PhotoSlotState.Failed -> ErrorRed
         slotState is PhotoSlotState.Selected -> BondlyGold
-        isPrimary -> BondlyPink.copy(alpha = 0.8f)
-        else -> CharcoalBorder
+        isPrimary -> palette.brandPrimary.copy(alpha = 0.7f)
+        else -> palette.border
     }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(180.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(CharcoalCard)
-            .border(1.5.dp, borderColor, RoundedCornerShape(16.dp))
+            .height(185.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(palette.card)
+            .border(1.5.dp, borderColor, RoundedCornerShape(20.dp))
             .clickable(enabled = !isUploadingThis) { onSlotClick() }
             .testTag("photo_slot_$slotIndex"),
         contentAlignment = Alignment.Center
@@ -303,7 +281,6 @@ private fun PhotoSlotCard(
         val displayUrl = slotState.displayUrl
 
         if (!displayUrl.isNullOrEmpty() && (slotState is PhotoSlotState.Success || slotState is PhotoSlotState.Selected || slotState is PhotoSlotState.Uploading)) {
-            // Display loaded image
             AsyncImage(
                 model = displayUrl,
                 contentDescription = "Photo Slot ${slotIndex + 1}",
@@ -311,10 +288,9 @@ private fun PhotoSlotCard(
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Primary Cover badge
             if (isPrimary) {
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = BondlyPink,
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -325,12 +301,11 @@ private fun PhotoSlotCard(
                         color = TextWhite,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                     )
                 }
             }
 
-            // Success checkmark indicator
             if (slotState is PhotoSlotState.Success) {
                 Surface(
                     shape = CircleShape,
@@ -338,27 +313,26 @@ private fun PhotoSlotCard(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(8.dp)
-                        .size(22.dp)
+                        .size(24.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Default.Check,
                             contentDescription = "Uploaded",
-                            tint = CharcoalDark,
+                            tint = TextWhite,
                             modifier = Modifier.size(14.dp)
                         )
                     }
                 }
             }
 
-            // Remove/Delete photo button
             if (!isUploadingThis) {
                 IconButton(
                     onClick = onDeleteClick,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(6.dp)
-                        .size(28.dp)
+                        .size(32.dp)
                         .clip(CircleShape)
                         .background(Color.Black.copy(alpha = 0.65f))
                         .testTag("delete_photo_slot_$slotIndex")
@@ -373,7 +347,6 @@ private fun PhotoSlotCard(
             }
         }
 
-        // Uploading indicator overlay
         if (isUploadingThis || slotState is PhotoSlotState.Uploading) {
             Box(
                 modifier = Modifier
@@ -388,50 +361,30 @@ private fun PhotoSlotCard(
                         strokeWidth = 3.dp
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Uploading...",
-                        color = TextWhite,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "via secure cloud",
-                        color = TextLightGrey,
-                        fontSize = 9.sp
-                    )
+                    Text("Uploading...", color = TextWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("via secure cloud", color = TextLightGrey, fontSize = 10.sp)
                 }
             }
         }
 
-        // Failed state with retry affordance
         if (slotState is PhotoSlotState.Failed) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(CharcoalCardElevated.copy(alpha = 0.95f))
-                    .padding(8.dp),
+                    .background(palette.cardElevated.copy(alpha = 0.96f))
+                    .padding(10.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Warning,
-                        contentDescription = "Upload Failed",
-                        tint = ErrorRed,
-                        modifier = Modifier.size(28.dp)
-                    )
+                    Icon(Icons.Default.Warning, contentDescription = "Upload Failed", tint = ErrorRed, modifier = Modifier.size(28.dp))
                     Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Upload Failed",
-                        color = TextWhite,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Text("Upload Failed", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     Text(
                         text = slotState.errorMessage,
-                        color = TextLightGrey,
+                        color = palette.textSecondary,
                         fontSize = 10.sp,
                         textAlign = TextAlign.Center,
                         maxLines = 2,
@@ -441,18 +394,13 @@ private fun PhotoSlotCard(
                     Spacer(modifier = Modifier.height(8.dp))
                     Button(
                         onClick = onRetryClick,
-                        colors = ButtonDefaults.buttonColors(containerColor = BondlyPink),
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.brandPrimary),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                         modifier = Modifier
-                            .height(28.dp)
+                            .height(32.dp)
                             .testTag("retry_slot_$slotIndex")
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = null,
-                            tint = TextWhite,
-                            modifier = Modifier.size(14.dp)
-                        )
+                        Icon(Icons.Default.Refresh, contentDescription = null, tint = TextWhite, modifier = Modifier.size(14.dp))
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Retry", fontSize = 11.sp, color = TextWhite)
                     }
@@ -460,7 +408,6 @@ private fun PhotoSlotCard(
             }
         }
 
-        // Empty state placeholder
         if (slotState is PhotoSlotState.Empty) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -468,14 +415,14 @@ private fun PhotoSlotCard(
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = CharcoalCardElevated,
-                    modifier = Modifier.size(44.dp)
+                    color = palette.brandPrimarySoft,
+                    modifier = Modifier.size(46.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Default.AddAPhoto,
                             contentDescription = "Add photo to slot ${slotIndex + 1}",
-                            tint = if (isPrimary) BondlyPink else TextMuted,
+                            tint = if (isPrimary) palette.brandPrimary else palette.textMuted,
                             modifier = Modifier.size(22.dp)
                         )
                     }
@@ -483,15 +430,11 @@ private fun PhotoSlotCard(
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = if (isPrimary) "Slot 1 (Primary)" else "Slot ${slotIndex + 1}",
-                    color = if (isPrimary) BondlyPink else TextLightGrey,
-                    fontWeight = if (isPrimary) FontWeight.Bold else FontWeight.Normal,
+                    color = if (isPrimary) palette.brandPrimary else palette.textPrimary,
+                    fontWeight = if (isPrimary) FontWeight.Bold else FontWeight.Medium,
                     fontSize = 12.sp
                 )
-                Text(
-                    text = "Tap to choose",
-                    color = TextMuted,
-                    fontSize = 10.sp
-                )
+                Text("Tap to choose", color = palette.textMuted, fontSize = 10.sp)
             }
         }
     }

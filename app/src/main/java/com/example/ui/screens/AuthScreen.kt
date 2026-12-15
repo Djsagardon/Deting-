@@ -4,16 +4,18 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.util.Log
-import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -23,21 +25,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import com.example.R
 import com.example.ui.components.PrimaryButton
 import com.example.ui.theme.*
 import com.example.util.NetworkConnectivityManager
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
@@ -60,6 +62,7 @@ fun AuthScreen(
     externalErrorMessage: String? = null,
     onAuthSuccess: (FirebaseUser) -> Unit = {}
 ) {
+    val palette = BondlyTheme.colors
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val credentialManager = remember { CredentialManager.create(context) }
@@ -74,142 +77,166 @@ fun AuthScreen(
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    listOf(CharcoalDark, CharcoalSurface)
+                    listOf(
+                        palette.background,
+                        if (palette.isDark) CharcoalSurface else PorcelainCardElevated
+                    )
                 )
-            ),
+            )
+            .statusBarsPadding()
+            .navigationBarsPadding(),
         contentAlignment = Alignment.Center
     ) {
         Column(
             modifier = Modifier
-                .padding(32.dp)
-                .fillMaxWidth(),
+                .widthIn(max = 460.dp)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            // New Brand Logo
             Box(
                 modifier = Modifier
-                    .size(100.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .border(2.dp, BondlyPink, RoundedCornerShape(24.dp)),
+                    .size(104.dp)
+                    .clip(RoundedCornerShape(28.dp))
+                    .border(2.dp, BondlyGradient, RoundedCornerShape(28.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                androidx.compose.foundation.Image(
-                    painter = androidx.compose.ui.res.painterResource(id = com.example.R.drawable.bondly_logo),
+                Image(
+                    painter = painterResource(id = R.drawable.bondly_logo),
                     contentDescription = "Bondly Logo",
                     modifier = Modifier.fillMaxSize()
                 )
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
             Text(
                 text = "Bondly",
-                fontSize = 32.sp,
+                style = MaterialTheme.typography.displayMedium,
                 fontWeight = FontWeight.ExtraBold,
-                color = TextWhite,
-                letterSpacing = 1.sp
+                color = palette.textPrimary
             )
 
             Spacer(modifier = Modifier.height(6.dp))
 
             Text(
-                text = "Authentic Indian Dating & Social Connections",
-                fontSize = 14.sp,
-                color = TextMuted,
+                text = "Authentic Dating & Meaningful Connections",
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textMuted,
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(40.dp))
+            Spacer(modifier = Modifier.height(28.dp))
 
-            // Checkboxes
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable { isAgeConfirmed = !isAgeConfirmed }
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = palette.card),
+                border = BorderStroke(1.dp, palette.border),
+                elevation = CardDefaults.cardElevation(defaultElevation = if (palette.isDark) 0.dp else 3.dp)
             ) {
-                Checkbox(
-                    checked = isAgeConfirmed,
-                    onCheckedChange = { isAgeConfirmed = it },
-                    colors = CheckboxDefaults.colors(
-                        checkedColor = BondlyPink,
-                        uncheckedColor = CharcoalBorder,
-                        checkmarkColor = TextWhite
-                    )
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "I confirm I am 18 years of age or older",
-                    fontSize = 13.sp,
-                    color = TextLightGrey
-                )
-            }
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { isAgeConfirmed = !isAgeConfirmed }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = isAgeConfirmed,
+                            onCheckedChange = { isAgeConfirmed = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = palette.brandPrimary,
+                                uncheckedColor = palette.border,
+                                checkmarkColor = TextWhite
+                            )
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "I confirm I am 18 years of age or older",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textPrimary
+                        )
+                    }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable { isTermsAccepted = !isTermsAccepted }
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Checkbox(
-                    checked = isTermsAccepted,
-                    onCheckedChange = { isTermsAccepted = it },
-                    colors = CheckboxDefaults.colors(
-                        checkedColor = BondlyPink,
-                        uncheckedColor = CharcoalBorder,
-                        checkmarkColor = TextWhite
-                    )
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "I accept Bondly's Safety Rules & Community Guidelines",
-                    fontSize = 13.sp,
-                    color = TextLightGrey
-                )
+                    HorizontalDivider(color = palette.border.copy(alpha = 0.6f))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { isTermsAccepted = !isTermsAccepted }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = isTermsAccepted,
+                            onCheckedChange = { isTermsAccepted = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = palette.brandPrimary,
+                                uncheckedColor = palette.border,
+                                checkmarkColor = TextWhite
+                            )
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "I accept Bondly's Safety Rules & Community Guidelines",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textPrimary
+                        )
+                    }
+                }
             }
 
             if (errorMessage != null) {
                 Spacer(modifier = Modifier.height(14.dp))
-                Text(
-                    text = errorMessage ?: "",
-                    fontSize = 13.sp,
-                    color = ErrorRed,
-                    textAlign = TextAlign.Center
-                )
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = palette.destructiveSoft,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = errorMessage ?: "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ErrorRed,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
             }
 
             val isOnline by NetworkConnectivityManager.isOnline.collectAsState()
             if (!isOnline) {
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(14.dp))
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = BondlyPink.copy(alpha = 0.12f))
+                    colors = CardDefaults.cardColors(containerColor = palette.brandPrimarySoft)
                 ) {
                     Row(
                         modifier = Modifier.padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Default.WifiOff, contentDescription = null, tint = BondlyPink)
+                        Icon(Icons.Default.WifiOff, contentDescription = null, tint = palette.brandPrimary)
                         Text(
                             text = "No internet connection. Please connect to the internet and try again.",
-                            color = TextWhite,
-                            fontSize = 13.sp,
-                            lineHeight = 18.sp
+                            color = palette.textPrimary,
+                            style = MaterialTheme.typography.bodySmall
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(28.dp))
+            Spacer(modifier = Modifier.height(22.dp))
 
-            // Google Sign In Button
             PrimaryButton(
                 text = "Continue with Google",
                 onClick = {
@@ -288,14 +315,26 @@ fun AuthScreen(
                     .testTag("google_signin_button")
             )
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(18.dp))
 
-            Text(
-                text = "Protected with end-to-end user verification and anti-harassment policy.",
-                fontSize = 11.sp,
-                color = TextMuted,
-                textAlign = TextAlign.Center
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.VerifiedUser,
+                    contentDescription = null,
+                    tint = palette.textMuted,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Protected by Google Sign-In & anti-harassment safety policies",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.textMuted,
+                    textAlign = TextAlign.Center
+                )
+            }
         }
     }
 }

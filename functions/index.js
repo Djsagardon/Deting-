@@ -35,9 +35,28 @@ const DAILY_MESSAGE_LIMIT = 20;
 const DAILY_CALL_LIMIT = 1;
 const DAILY_DISCOVER_IMPRESSION_LIMIT = 10;
 const REJECTION_COOLDOWN_MS = 48 * 60 * 60 * 1000; // Exactly 48 hours
+const NOTIFICATION_EXPIRATION_MS = 48 * 60 * 60 * 1000; // Exactly 48 hours
 const NEW_USER_BOOST_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // First 7 days
 const MEMBER_ID_REGEX = /^BD[0-9]{6,8}$/;
 const DECLINED_REQUEST_MESSAGE = "Your match request was declined by the user.";
+const WELCOME_NOTIFICATION_TITLE = "Welcome to Bondly!";
+const WELCOME_NOTIFICATION_MESSAGE =
+  "Welcome to Bondly! Your journey starts here. Complete your profile and discover new connections.";
+
+function buildNotificationLifecycleFields(type, actionStatus = "", nowMs = Date.now()) {
+  const normalizedType = String(type || "system").trim().toLowerCase();
+  const normalizedAction = String(actionStatus || "").trim().toLowerCase();
+  if (normalizedType === "match" || normalizedType === "match_accepted") {
+    return { neverExpires: true };
+  }
+  if (normalizedType === "match_request" && (!normalizedAction || normalizedAction === "pending")) {
+    return { neverExpires: false };
+  }
+  return {
+    neverExpires: false,
+    expiresAt: admin.firestore.Timestamp.fromMillis(nowMs + NOTIFICATION_EXPIRATION_MS),
+  };
+}
 
 // =============================================================================
 // PURE HELPERS (Exported under _helpers for deterministic unit testing)
@@ -1148,6 +1167,9 @@ exports.sendMatchRequest = onCall(async (request) => {
     const myName = String(myData.displayName || "Someone").trim();
     const targetName = String(targetData.displayName || "Member").trim();
 
+    const myMemberId = String(myData.memberId || myData.publicUserId || "").trim();
+    const targetMemberId = String(targetData.memberId || targetData.publicUserId || "").trim();
+
     const isMutual =
       (reverseReqSnap.exists && reverseReqSnap.data()?.status === "pending") ||
       reverseLikeSnap.exists;
@@ -1162,6 +1184,8 @@ exports.sendMatchRequest = onCall(async (request) => {
         user2Name: myUid < targetUid ? targetName : myName,
         user1Photo: myUid < targetUid ? myPhotos[0] || "" : targetPhotos[0] || "",
         user2Photo: myUid < targetUid ? targetPhotos[0] || "" : myPhotos[0] || "",
+        user1MemberId: myUid < targetUid ? myMemberId : targetMemberId,
+        user2MemberId: myUid < targetUid ? targetMemberId : myMemberId,
         users: myUid < targetUid ? [myUid, targetUid] : [targetUid, myUid],
         lastMessage: "",
         lastMessageSenderId: "",
@@ -1200,6 +1224,7 @@ exports.sendMatchRequest = onCall(async (request) => {
         read: false,
         delivered: false,
         deliveryStatus: "saved",
+        ...buildNotificationLifecycleFields("match_accepted"),
         createdAt: nowTs,
       });
 
@@ -1216,6 +1241,7 @@ exports.sendMatchRequest = onCall(async (request) => {
         read: false,
         delivered: false,
         deliveryStatus: "saved",
+        ...buildNotificationLifecycleFields("match_accepted"),
         createdAt: nowTs,
       });
 
@@ -1259,6 +1285,7 @@ exports.sendMatchRequest = onCall(async (request) => {
       delivered: false,
       deliveryStatus: "saved",
       actionStatus: "pending",
+      ...buildNotificationLifecycleFields("match_request", "pending"),
       createdAt: nowTs,
     });
 
@@ -1326,6 +1353,8 @@ exports.respondToMatchRequest = onCall(async (request) => {
     const senderName = String(senderData.displayName || reqData.senderName || "Member").trim();
     const myPhoto = extractPhotoUrls(myData)[0] || "";
     const senderPhoto = extractPhotoUrls(senderData)[0] || String(reqData.senderPhotoUrl || "");
+    const myMemberId = String(myData.memberId || myData.publicUserId || "").trim();
+    const senderMemberId = String(senderData.memberId || senderData.publicUserId || "").trim();
 
     if (action === "accept") {
       if (!matchSnap.exists) {
@@ -1339,6 +1368,8 @@ exports.respondToMatchRequest = onCall(async (request) => {
           user2Name: u2 === myUid ? myName : senderName,
           user1Photo: u1 === myUid ? myPhoto : senderPhoto,
           user2Photo: u2 === myUid ? myPhoto : senderPhoto,
+          user1MemberId: u1 === myUid ? myMemberId : senderMemberId,
+          user2MemberId: u2 === myUid ? myMemberId : senderMemberId,
           users: [u1, u2],
           lastMessage: "",
           lastMessageSenderId: "",
@@ -1362,7 +1393,7 @@ exports.respondToMatchRequest = onCall(async (request) => {
         );
       }
 
-      // Notify BOTH users about the mutual match
+      // Notify BOTH users about the mutual match (permanent, never expires)
       const senderNotifRef = db.collection("users").doc(senderUid).collection("notifications").doc();
       tx.set(senderNotifRef, {
         id: senderNotifRef.id,
@@ -1376,6 +1407,7 @@ exports.respondToMatchRequest = onCall(async (request) => {
         read: false,
         delivered: false,
         deliveryStatus: "saved",
+        ...buildNotificationLifecycleFields("match_accepted", "", nowMs),
         createdAt: nowTs,
       });
 
@@ -1392,6 +1424,7 @@ exports.respondToMatchRequest = onCall(async (request) => {
         read: false,
         delivered: false,
         deliveryStatus: "saved",
+        ...buildNotificationLifecycleFields("match_accepted", "", nowMs),
         createdAt: nowTs,
       });
 
@@ -1433,6 +1466,7 @@ exports.respondToMatchRequest = onCall(async (request) => {
       read: false,
       delivered: false,
       deliveryStatus: "saved",
+      ...buildNotificationLifecycleFields("match_rejected", "", nowMs),
       createdAt: nowTs,
     });
 
@@ -1829,6 +1863,7 @@ exports.backfillPublicProfiles = onCall(async (request) => {
  */
 exports.onUserDocumentWritten = onDocumentWritten("users/{userId}", async (event) => {
   const { userId } = event.params;
+  const beforeSnap = event.data?.before;
   const afterSnap = event.data?.after;
 
   if (!afterSnap || !afterSnap.exists) {
@@ -1837,10 +1872,56 @@ exports.onUserDocumentWritten = onDocumentWritten("users/{userId}", async (event
     return;
   }
 
+  const beforeData = beforeSnap && beforeSnap.exists ? beforeSnap.data() || {} : null;
+  const afterData = afterSnap.data() || {};
+
   try {
-    await syncPublicProjection(userId, afterSnap.data() || {});
+    await syncPublicProjection(userId, afterData);
   } catch (err) {
     logger.error("onUserDocumentWritten sync failed", { userId, err: err.message });
+  }
+
+  // Deliver the one-time Welcome notification ONLY when a brand-new account completes onboarding
+  const isNewlyCompletedAccount =
+    afterData.profileCompleted === true &&
+    afterData.welcomeNotificationSent !== true &&
+    (!beforeData || beforeData.profileCompleted !== true);
+
+  if (isNewlyCompletedAccount) {
+    const welcomeId = `welcome_${userId}`;
+    const userRef = db.collection("users").doc(userId);
+    const welcomeRef = userRef.collection("notifications").doc(welcomeId);
+    try {
+      await db.runTransaction(async (tx) => {
+        const [uSnap, wSnap] = await Promise.all([tx.get(userRef), tx.get(welcomeRef)]);
+        const latestUser = uSnap.exists ? uSnap.data() || {} : {};
+        if (latestUser.welcomeNotificationSent === true || wSnap.exists) {
+          if (latestUser.welcomeNotificationSent !== true) {
+            tx.set(userRef, { welcomeNotificationSent: true }, { merge: true });
+          }
+          return;
+        }
+        const nowTs = admin.firestore.FieldValue.serverTimestamp();
+        tx.set(welcomeRef, {
+          id: welcomeId,
+          userId,
+          title: WELCOME_NOTIFICATION_TITLE,
+          message: WELCOME_NOTIFICATION_MESSAGE,
+          type: "welcome",
+          targetId: userId,
+          senderName: "Bondly",
+          senderPhotoUrl: "",
+          read: false,
+          delivered: false,
+          deliveryStatus: "saved",
+          ...buildNotificationLifecycleFields("welcome"),
+          createdAt: nowTs,
+        });
+        tx.set(userRef, { welcomeNotificationSent: true }, { merge: true });
+      });
+    } catch (err) {
+      logger.error("onUserDocumentWritten welcome notification failed", { userId, err: err.message });
+    }
   }
 });
 
@@ -1959,10 +2040,20 @@ exports.onNotificationCreated = onDocumentCreated(
         senderName: data.senderName || "",
       });
 
-      await snap.ref.update({
+      const updateFields = {
         deliveryStatus: result.successCount > 0 ? "queued" : "saved",
         pushDispatched: true,
-      });
+      };
+      // Ensure 48h expiresAt is stamped on ordinary notifications (never on match/match_accepted/pending match_request)
+      const lifecycle = buildNotificationLifecycleFields(data.type, data.actionStatus);
+      if (lifecycle.neverExpires === true && data.neverExpires !== true) {
+        updateFields.neverExpires = true;
+      } else if (lifecycle.expiresAt && !data.expiresAt && data.neverExpires !== true) {
+        updateFields.expiresAt = lifecycle.expiresAt;
+        updateFields.neverExpires = false;
+      }
+
+      await snap.ref.update(updateFields);
     } catch (err) {
       logger.error("onNotificationCreated failed", { userId, notificationId, err: err.message });
     }
@@ -2067,6 +2158,7 @@ async function dispatchBroadcast(broadcastRef, broadcastData) {
         delivered: false,
         deliveryStatus: "queued",
         pushDispatched: true,
+        ...buildNotificationLifecycleFields("admin_announcement"),
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
       });
 

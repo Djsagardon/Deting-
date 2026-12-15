@@ -42,6 +42,8 @@ import com.example.ui.components.SecondaryButton
 import com.example.ui.theme.*
 import com.example.util.AllIndianStatesAndUTs
 import com.example.util.AvailableHobbies
+import com.example.util.DobValidationResult
+import com.example.util.DobValidator
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Calendar
@@ -246,14 +248,71 @@ fun OnboardingProfileScreen(
                                 }
 
                                 item {
-                                    Text("Date of Birth (Must be 18+)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BondlyPink)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                "Date of Birth (MM / DD / YYYY)",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = BondlyPink
+                                            )
+                                            Text(
+                                                "Enter Month / Day / Year (Must be 18+)",
+                                                fontSize = 11.sp,
+                                                color = TextMuted
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                val maxCal = Calendar.getInstance().apply {
+                                                    add(Calendar.YEAR, -DobValidator.MIN_AGE_YEARS)
+                                                }
+                                                val initYear = birthYear.toIntOrNull()?.takeIf { it in 1900..maxCal.get(Calendar.YEAR) }
+                                                    ?: (maxCal.get(Calendar.YEAR) - 4)
+                                                val initMonthZero = (birthMonth.toIntOrNull()?.takeIf { it in 1..12 } ?: 1) - 1
+                                                val initDay = birthDay.toIntOrNull()?.takeIf { it in 1..31 } ?: 1
+                                                val picker = android.app.DatePickerDialog(
+                                                    context,
+                                                    { _, y, mZero, d ->
+                                                        onboardingViewModel.updateBirthDate(
+                                                            month = "%02d".format(mZero + 1),
+                                                            day = "%02d".format(d),
+                                                            year = "%04d".format(y)
+                                                        )
+                                                    },
+                                                    initYear,
+                                                    initMonthZero,
+                                                    initDay
+                                                )
+                                                picker.datePicker.maxDate = maxCal.timeInMillis
+                                                picker.show()
+                                            },
+                                            modifier = Modifier.testTag("onboarding_dob_picker_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.CalendarMonth,
+                                                contentDescription = "Pick date of birth",
+                                                tint = BondlyPink,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Calendar", color = BondlyPink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         OutlinedTextField(
-                                            value = birthDay,
-                                            onValueChange = { onboardingViewModel.updateBirthDay(it) },
-                                            placeholder = { Text("DD", color = TextMuted) },
-                                            modifier = Modifier.weight(1f),
+                                            value = birthMonth,
+                                            onValueChange = { onboardingViewModel.updateBirthMonth(it) },
+                                            label = { Text("Month", color = TextMuted, fontSize = 11.sp) },
+                                            placeholder = { Text("MM", color = TextMuted) },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            modifier = Modifier.weight(1f).testTag("onboarding_dob_month"),
                                             shape = RoundedCornerShape(14.dp),
                                             colors = OutlinedTextFieldDefaults.colors(
                                                 focusedContainerColor = CharcoalCard,
@@ -265,10 +324,13 @@ fun OnboardingProfileScreen(
                                             )
                                         )
                                         OutlinedTextField(
-                                            value = birthMonth,
-                                            onValueChange = { onboardingViewModel.updateBirthMonth(it) },
-                                            placeholder = { Text("MM", color = TextMuted) },
-                                            modifier = Modifier.weight(1f),
+                                            value = birthDay,
+                                            onValueChange = { onboardingViewModel.updateBirthDay(it) },
+                                            label = { Text("Day", color = TextMuted, fontSize = 11.sp) },
+                                            placeholder = { Text("DD", color = TextMuted) },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            modifier = Modifier.weight(1f).testTag("onboarding_dob_day"),
                                             shape = RoundedCornerShape(14.dp),
                                             colors = OutlinedTextFieldDefaults.colors(
                                                 focusedContainerColor = CharcoalCard,
@@ -282,8 +344,11 @@ fun OnboardingProfileScreen(
                                         OutlinedTextField(
                                             value = birthYear,
                                             onValueChange = { onboardingViewModel.updateBirthYear(it) },
+                                            label = { Text("Year", color = TextMuted, fontSize = 11.sp) },
                                             placeholder = { Text("YYYY", color = TextMuted) },
-                                            modifier = Modifier.weight(1.5f),
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            modifier = Modifier.weight(1.4f).testTag("onboarding_dob_year"),
                                             shape = RoundedCornerShape(14.dp),
                                             colors = OutlinedTextFieldDefaults.colors(
                                                 focusedContainerColor = CharcoalCard,
@@ -293,6 +358,21 @@ fun OnboardingProfileScreen(
                                                 focusedTextColor = TextWhite,
                                                 unfocusedTextColor = TextWhite
                                             )
+                                        )
+                                    }
+                                    val liveDobCheck = remember(birthMonth, birthDay, birthYear) {
+                                        if (birthMonth.isNotEmpty() && birthDay.isNotEmpty() && birthYear.length == 4) {
+                                            DobValidator.validate(birthMonth, birthDay, birthYear)
+                                        } else {
+                                            null
+                                        }
+                                    }
+                                    if (liveDobCheck is DobValidationResult.Invalid) {
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = liveDobCheck.errorMessage,
+                                            fontSize = 11.sp,
+                                            color = WarningOrange
                                         )
                                     }
                                 }
@@ -378,18 +458,23 @@ fun OnboardingProfileScreen(
                                                 unfocusedTextColor = TextWhite
                                             )
                                         )
-                                        Box(modifier = Modifier.weight(1.2f)) {
+                                        ExposedDropdownMenuBox(
+                                            expanded = stateDropdownExpanded,
+                                            onExpandedChange = { stateDropdownExpanded = !stateDropdownExpanded },
+                                            modifier = Modifier.weight(1.2f)
+                                        ) {
                                             OutlinedTextField(
                                                 value = selectedState,
                                                 onValueChange = {},
                                                 readOnly = true,
                                                 placeholder = { Text("Select your state", color = TextMuted) },
                                                 trailingIcon = {
-                                                    IconButton(onClick = { stateDropdownExpanded = true }) {
-                                                        Icon(Icons.Filled.ArrowDropDown, contentDescription = "Select State", tint = TextLightGrey)
-                                                    }
+                                                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = stateDropdownExpanded)
                                                 },
-                                                modifier = Modifier.fillMaxWidth().clickable { stateDropdownExpanded = true }.testTag("onboarding_state_selector"),
+                                                modifier = Modifier
+                                                    .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
+                                                    .fillMaxWidth()
+                                                    .testTag("onboarding_state_selector"),
                                                 shape = RoundedCornerShape(14.dp),
                                                 colors = OutlinedTextFieldDefaults.colors(
                                                     focusedContainerColor = CharcoalCard,
@@ -400,7 +485,7 @@ fun OnboardingProfileScreen(
                                                     unfocusedTextColor = TextWhite
                                                 )
                                             )
-                                            DropdownMenu(
+                                            ExposedDropdownMenu(
                                                 expanded = stateDropdownExpanded,
                                                 onDismissRequest = { stateDropdownExpanded = false },
                                                 modifier = Modifier
@@ -1145,12 +1230,12 @@ fun OnboardingProfileScreen(
                                             return@PrimaryButton
                                         }
 
-                                        val currentYear = Calendar.getInstance().get(Calendar.YEAR)
-                                        val y = birthYear.toIntOrNull() ?: 2000
-                                        val calculatedAge = currentYear - y
-                                        if (calculatedAge < 18) {
-                                            onboardingViewModel.setErrorMessage("You must be at least 18 years old to join Bondly.")
-                                            return@PrimaryButton
+                                        when (val dobCheck = DobValidator.validate(birthMonth, birthDay, birthYear)) {
+                                            is DobValidationResult.Invalid -> {
+                                                onboardingViewModel.setErrorMessage(dobCheck.errorMessage)
+                                                return@PrimaryButton
+                                            }
+                                            is DobValidationResult.Valid -> Unit
                                         }
 
                                         if (gender.isBlank()) {
@@ -1267,12 +1352,24 @@ fun OnboardingProfileScreen(
                                                     return@launch
                                                 }
 
-                                                onboardingViewModel.setSaving(true, "Generating your permanent Member ID & saving profile...")
-                                                val currentYear = Calendar.getInstance().get(Calendar.YEAR)
-                                                val ageInt = (currentYear - (birthYear.toIntOrNull() ?: 2000)).coerceAtLeast(18)
-                                                val formattedDob = "${birthDay.padStart(2, '0')}/${birthMonth.padStart(2, '0')}/$birthYear"
-
+                                                val dobValidation = DobValidator.validate(birthMonth, birthDay, birthYear)
                                                 val baseProfile = uiState.baseProfile ?: initialProfile ?: UserProfile()
+                                                val (finalDob, ageInt) = when (dobValidation) {
+                                                    is DobValidationResult.Valid -> {
+                                                        dobValidation.parsed.toStorageString() to dobValidation.parsed.age
+                                                    }
+                                                    is DobValidationResult.Invalid -> {
+                                                        if (baseProfile.dob.isNotBlank() && baseProfile.age >= DobValidator.MIN_AGE_YEARS) {
+                                                            baseProfile.dob to baseProfile.age
+                                                        } else {
+                                                            onboardingViewModel.setSaving(false)
+                                                            onboardingViewModel.setErrorMessage(dobValidation.errorMessage)
+                                                            return@launch
+                                                        }
+                                                    }
+                                                }
+
+                                                onboardingViewModel.setSaving(true, "Generating your permanent Member ID & saving profile...")
                                                 val existingId = uiState.preservedMemberId.ifBlank { baseProfile.effectiveMemberId }
 
                                                 val profileToSave = baseProfile.copy(
@@ -1280,7 +1377,7 @@ fun OnboardingProfileScreen(
                                                     memberId = existingId,
                                                     publicUserId = existingId,
                                                     displayName = fullName.trim(),
-                                                    dob = baseProfile.dob.ifBlank { formattedDob },
+                                                    dob = finalDob,
                                                     age = ageInt,
                                                     gender = gender.trim(),
                                                     state = selectedState.trim(),

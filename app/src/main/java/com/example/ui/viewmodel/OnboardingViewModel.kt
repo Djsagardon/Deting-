@@ -21,9 +21,9 @@ data class OnboardingUiState(
     val userId: String = "",
     val currentStep: Int = 1,
     val fullName: String = "",
-    val birthDay: String = "01",
-    val birthMonth: String = "01",
-    val birthYear: String = "2000",
+    val birthDay: String = "",
+    val birthMonth: String = "",
+    val birthYear: String = "",
     val gender: String = "",
     val selectedState: String = "",
     val city: String = "",
@@ -228,9 +228,9 @@ class OnboardingViewModel(
                     userId = userId,
                     currentStep = (savedStateHandle.get<Int>(KEY_STEP) ?: 1).coerceIn(1, 4),
                     fullName = savedStateHandle.get<String>(KEY_FULL_NAME) ?: initialProfile?.displayName.orEmpty(),
-                    birthDay = savedStateHandle.get<String>(KEY_BIRTH_DAY) ?: "01",
-                    birthMonth = savedStateHandle.get<String>(KEY_BIRTH_MONTH) ?: "01",
-                    birthYear = savedStateHandle.get<String>(KEY_BIRTH_YEAR) ?: "2000",
+                    birthDay = savedStateHandle.get<String>(KEY_BIRTH_DAY) ?: "",
+                    birthMonth = savedStateHandle.get<String>(KEY_BIRTH_MONTH) ?: "",
+                    birthYear = savedStateHandle.get<String>(KEY_BIRTH_YEAR) ?: "",
                     gender = savedStateHandle.get<String>(KEY_GENDER) ?: initialProfile?.gender.orEmpty(),
                     selectedState = savedStateHandle.get<String>(KEY_STATE) ?: initialProfile?.state.orEmpty(),
                     city = savedStateHandle.get<String>(KEY_CITY) ?: initialProfile?.city.orEmpty(),
@@ -323,9 +323,9 @@ class OnboardingViewModel(
                     userId = userId,
                     currentStep = (savedStateHandle.get<Int>(KEY_STEP) ?: 1).coerceIn(1, 4),
                     fullName = savedStateHandle.get<String>(KEY_FULL_NAME) ?: initialProfile?.displayName.orEmpty(),
-                    birthDay = savedStateHandle.get<String>(KEY_BIRTH_DAY) ?: "01",
-                    birthMonth = savedStateHandle.get<String>(KEY_BIRTH_MONTH) ?: "01",
-                    birthYear = savedStateHandle.get<String>(KEY_BIRTH_YEAR) ?: "2000",
+                    birthDay = savedStateHandle.get<String>(KEY_BIRTH_DAY) ?: "",
+                    birthMonth = savedStateHandle.get<String>(KEY_BIRTH_MONTH) ?: "",
+                    birthYear = savedStateHandle.get<String>(KEY_BIRTH_YEAR) ?: "",
                     gender = savedStateHandle.get<String>(KEY_GENDER) ?: initialProfile?.gender.orEmpty(),
                     selectedState = savedStateHandle.get<String>(KEY_STATE) ?: initialProfile?.state.orEmpty(),
                     city = savedStateHandle.get<String>(KEY_CITY) ?: initialProfile?.city.orEmpty(),
@@ -399,15 +399,29 @@ class OnboardingViewModel(
     }
 
     fun updateBirthDay(value: String) {
-        if (value.length <= 2) mutateAndPersist { it.copy(birthDay = value, errorMessage = null) }
+        val digits = value.filter { it.isDigit() }.take(2)
+        mutateAndPersist { it.copy(birthDay = digits, errorMessage = null) }
     }
 
     fun updateBirthMonth(value: String) {
-        if (value.length <= 2) mutateAndPersist { it.copy(birthMonth = value, errorMessage = null) }
+        val digits = value.filter { it.isDigit() }.take(2)
+        mutateAndPersist { it.copy(birthMonth = digits, errorMessage = null) }
     }
 
     fun updateBirthYear(value: String) {
-        if (value.length <= 4) mutateAndPersist { it.copy(birthYear = value, errorMessage = null) }
+        val digits = value.filter { it.isDigit() }.take(4)
+        mutateAndPersist { it.copy(birthYear = digits, errorMessage = null) }
+    }
+
+    fun updateBirthDate(month: String, day: String, year: String) {
+        mutateAndPersist {
+            it.copy(
+                birthMonth = month.filter { c -> c.isDigit() }.take(2),
+                birthDay = day.filter { c -> c.isDigit() }.take(2),
+                birthYear = year.filter { c -> c.isDigit() }.take(4),
+                errorMessage = null
+            )
+        }
     }
 
     fun updateGender(value: String) {

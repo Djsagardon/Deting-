@@ -1,33 +1,34 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.*
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.outlined.PersonSearch
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.ui.components.*
 import com.example.ui.theme.*
+import com.example.util.BondlyErrorClassifier
 import kotlinx.coroutines.launch
 
 @Composable
@@ -40,8 +41,9 @@ fun DiscoverScreen(
     onNavigateToChat: (String) -> Unit,
     onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit
 ) {
+    val palette = BondlyTheme.colors
     val coroutineScope = rememberCoroutineScope()
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
 
     var batchProfiles by remember { mutableStateOf<List<UserProfile>>(emptyList()) }
     var actedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -84,12 +86,12 @@ fun DiscoverScreen(
                         batch.limitReached -> "Daily discovery limit reached (${batch.dailyLimit}/${batch.dailyLimit}). Resets at 12:00 AM IST."
                         else -> batch.message.ifBlank { "No new profiles available right now." }
                     }
-                    android.widget.Toast.makeText(context, toastText, android.widget.Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
                 }
             }.onFailure { err ->
-                errorMessage = com.example.util.BondlyErrorClassifier.getUserFriendlyMessage(err)
+                errorMessage = BondlyErrorClassifier.getUserFriendlyMessage(err)
                 if (isRefresh) {
-                    android.widget.Toast.makeText(context, errorMessage, android.widget.Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, errorMessage, Toast.LENGTH_SHORT).show()
                 }
             }
             isLoading = false
@@ -118,14 +120,15 @@ fun DiscoverScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(CharcoalDark)
+            .background(palette.background)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
-            // Header
+            // Editorial Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -139,30 +142,29 @@ fun DiscoverScreen(
                             text = "Discover",
                             style = MaterialTheme.typography.headlineMedium,
                             fontWeight = FontWeight.ExtraBold,
-                            color = TextWhite
+                            color = palette.textPrimary
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = CharcoalCardElevated,
-                            border = androidx.compose.foundation.BorderStroke(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (limitReached && !isUnlimited) palette.warningSoft else palette.brandPrimarySoft,
+                            border = BorderStroke(
                                 1.dp,
-                                if (limitReached && !isUnlimited) WarningOrange else CharcoalBorder
+                                if (limitReached && !isUnlimited) WarningOrange.copy(alpha = 0.5f) else palette.brandPrimary.copy(alpha = 0.3f)
                             )
                         ) {
                             Text(
                                 text = if (isUnlimited) "Unlimited" else "${usedToday.coerceAtMost(dailyLimit)}/$dailyLimit today",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (limitReached && !isUnlimited) WarningOrange else BondlyPink,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (limitReached && !isUnlimited) WarningOrange else palette.brandPrimary,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                             )
                         }
                     }
                     Text(
-                        text = "Smart daily recommendations for you",
-                        fontSize = 13.sp,
-                        color = TextMuted
+                        text = "Curated matches tailored for you",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textMuted
                     )
                 }
 
@@ -177,13 +179,13 @@ fun DiscoverScreen(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(CircleShape)
-                            .background(CharcoalCardElevated)
-                            .border(1.dp, CharcoalBorder, CircleShape)
+                            .background(palette.card)
+                            .border(1.dp, palette.border, CircleShape)
                             .testTag("refresh_discover_button")
                     ) {
                         if (isRefreshing) {
                             CircularProgressIndicator(
-                                color = BondlyPink,
+                                color = palette.brandPrimary,
                                 strokeWidth = 2.dp,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -191,7 +193,7 @@ fun DiscoverScreen(
                             Icon(
                                 imageVector = Icons.Filled.Refresh,
                                 contentDescription = "Refresh recommendations",
-                                tint = TextLightGrey,
+                                tint = palette.textPrimary,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -202,14 +204,14 @@ fun DiscoverScreen(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(CircleShape)
-                            .background(CharcoalCardElevated)
-                            .border(1.dp, CharcoalBorder, CircleShape)
+                            .background(palette.card)
+                            .border(1.dp, palette.border, CircleShape)
                             .testTag("search_by_id_button")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Search,
                             contentDescription = "Search by Member ID",
-                            tint = BondlyPink,
+                            tint = palette.brandPrimary,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -224,15 +226,7 @@ fun DiscoverScreen(
                         .fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator(color = BondlyPink)
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = "Finding compatible profiles...",
-                            color = TextMuted,
-                            fontSize = 13.sp
-                        )
-                    }
+                    LoadingState(message = "Finding compatible profiles...")
                 }
             } else if (candidates.isEmpty()) {
                 Box(
@@ -257,20 +251,12 @@ fun DiscoverScreen(
                         title = emptyTitle,
                         description = emptyDesc,
                         icon = {
-                            Box(
-                                modifier = Modifier
-                                    .size(72.dp)
-                                    .clip(CircleShape)
-                                    .background(CharcoalCardElevated),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = if (limitReached && !isUnlimited) Icons.Outlined.Schedule else Icons.Outlined.PersonSearch,
-                                    contentDescription = null,
-                                    tint = if (limitReached && !isUnlimited) WarningOrange else BondlyPink,
-                                    modifier = Modifier.size(36.dp)
-                                )
-                            }
+                            Icon(
+                                imageVector = if (limitReached && !isUnlimited) Icons.Outlined.Schedule else Icons.Outlined.PersonSearch,
+                                contentDescription = null,
+                                tint = if (limitReached && !isUnlimited) WarningOrange else palette.brandPrimary,
+                                modifier = Modifier.size(34.dp)
+                            )
                         },
                         actionButton = {
                             Column(
@@ -280,12 +266,16 @@ fun DiscoverScreen(
                                 PrimaryButton(
                                     text = if (isRefreshing) "Refreshing..." else "Refresh Profiles",
                                     enabled = !isRefreshing,
+                                    isLoading = isRefreshing,
                                     onClick = { loadRecommendations(isRefresh = true) },
-                                    modifier = Modifier.testTag("empty_refresh_profiles_button")
+                                    modifier = Modifier
+                                        .widthIn(min = 210.dp)
+                                        .testTag("empty_refresh_profiles_button")
                                 )
                                 SecondaryButton(
                                     text = "Search by Member ID",
-                                    onClick = onNavigateToSearchById
+                                    onClick = onNavigateToSearchById,
+                                    modifier = Modifier.widthIn(min = 210.dp)
                                 )
                             }
                         }
@@ -297,7 +287,9 @@ fun DiscoverScreen(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
+                        .fillMaxWidth()
+                        .widthIn(max = 520.dp)
+                        .align(Alignment.CenterHorizontally),
                     contentAlignment = Alignment.Center
                 ) {
                     ProfileCard(
@@ -313,17 +305,17 @@ fun DiscoverScreen(
                                         if (isMutual) {
                                             matchedUser = currentCandidate
                                         } else {
-                                            android.widget.Toast.makeText(
+                                            Toast.makeText(
                                                 context,
                                                 "Match request sent to ${currentCandidate.displayName}!",
-                                                android.widget.Toast.LENGTH_SHORT
+                                                Toast.LENGTH_SHORT
                                             ).show()
                                         }
                                     }.onFailure { err ->
-                                        android.widget.Toast.makeText(
+                                        Toast.makeText(
                                             context,
                                             err.localizedMessage ?: "Could not send match request",
-                                            android.widget.Toast.LENGTH_SHORT
+                                            Toast.LENGTH_SHORT
                                         ).show()
                                     }
                                     isSwiping = false
@@ -338,10 +330,10 @@ fun DiscoverScreen(
                                 coroutineScope.launch {
                                     val rejResult = repository.rejectUser(rejectedId)
                                     rejResult.onFailure { err ->
-                                        android.widget.Toast.makeText(
+                                        Toast.makeText(
                                             context,
                                             err.localizedMessage ?: "Could not save pass",
-                                            android.widget.Toast.LENGTH_SHORT
+                                            Toast.LENGTH_SHORT
                                         ).show()
                                     }
                                     isSwiping = false
@@ -358,17 +350,17 @@ fun DiscoverScreen(
                                         if (isMutual) {
                                             matchedUser = currentCandidate
                                         } else {
-                                            android.widget.Toast.makeText(
+                                            Toast.makeText(
                                                 context,
                                                 "Super Like sent to ${currentCandidate.displayName}!",
-                                                android.widget.Toast.LENGTH_SHORT
+                                                Toast.LENGTH_SHORT
                                             ).show()
                                         }
                                     }.onFailure { err ->
-                                        android.widget.Toast.makeText(
+                                        Toast.makeText(
                                             context,
                                             err.localizedMessage ?: "Could not send super like",
-                                            android.widget.Toast.LENGTH_SHORT
+                                            Toast.LENGTH_SHORT
                                         ).show()
                                     }
                                     isSwiping = false
@@ -390,10 +382,10 @@ fun DiscoverScreen(
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    colors = CardDefaults.cardColors(containerColor = CharcoalCard),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, BondlyPink)
+                        .padding(12.dp),
+                    shape = RoundedCornerShape(28.dp),
+                    colors = CardDefaults.cardColors(containerColor = palette.card),
+                    border = BorderStroke(1.5.dp, BondlyPink)
                 ) {
                     Column(
                         modifier = Modifier
@@ -402,23 +394,22 @@ fun DiscoverScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = "It's a Match! 🎉",
-                            fontSize = 24.sp,
+                            text = "It's a Match!",
+                            style = MaterialTheme.typography.headlineMedium,
                             fontWeight = FontWeight.ExtraBold,
-                            color = BondlyPink,
+                            color = palette.brandPrimary,
                             textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "You and ${match.displayName} liked each other!",
-                            fontSize = 14.sp,
-                            color = TextLightGrey,
+                            text = "You and ${match.displayName} connected on Bondly.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textSecondary,
                             textAlign = TextAlign.Center
                         )
 
                         Spacer(modifier = Modifier.height(24.dp))
 
-                        // Avatars side by side
                         Row(
                             horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically
@@ -431,26 +422,34 @@ fun DiscoverScreen(
                                 contentDescription = "You",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
-                                    .size(80.dp)
+                                    .size(82.dp)
                                     .clip(CircleShape)
-                                    .border(2.dp, BondlyPink, CircleShape)
+                                    .border(2.5.dp, BondlyPink, CircleShape)
                             )
-                            Spacer(modifier = Modifier.width(16.dp))
-                            Icon(
-                                imageVector = Icons.Filled.Favorite,
-                                contentDescription = null,
-                                tint = BondlyPink,
-                                modifier = Modifier.size(32.dp)
-                            )
-                            Spacer(modifier = Modifier.width(16.dp))
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(BondlyGradient),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Favorite,
+                                    contentDescription = null,
+                                    tint = TextWhite,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
                             AsyncImage(
                                 model = matchPhoto,
                                 contentDescription = match.displayName,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
-                                    .size(80.dp)
+                                    .size(82.dp)
                                     .clip(CircleShape)
-                                    .border(2.dp, BondlyPurple, CircleShape)
+                                    .border(2.5.dp, BondlyPurple, CircleShape)
                             )
                         }
 

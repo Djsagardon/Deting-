@@ -261,10 +261,18 @@ class AuthFlowUnitTest {
     }
 
     @Test
-    fun testScenario8_DobExtractionDerivesBirthYearFromAgeWhenDobMissing() {
+    fun testScenario8_DobExtractionReturnsBlankWhenDobMissingInsteadOfFabricatingDate() {
         val profileWithAgeOnly = UserProfile(age = 27, dob = "")
-        val (_, _, year) = UserProfileParser.extractDobParts(profileWithAgeOnly, currentYear = 2026)
-        assertEquals("1999", year)
+        val (day, month, year) = UserProfileParser.extractDobParts(profileWithAgeOnly, currentYear = 2026)
+        assertEquals("", day)
+        assertEquals("", month)
+        assertEquals("", year)
+
+        val profileWithSavedIsoDob = UserProfile(age = 27, dob = "1999-04-19")
+        val (savedDay, savedMonth, savedYear) = UserProfileParser.extractDobParts(profileWithSavedIsoDob, currentYear = 2026)
+        assertEquals("19", savedDay)
+        assertEquals("04", savedMonth)
+        assertEquals("1999", savedYear)
     }
 
     @Test
