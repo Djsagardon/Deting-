@@ -71,9 +71,9 @@ fun EditProfileScreen(
     LaunchedEffect(userProfile?.userId) {
         val p = userProfile ?: return@LaunchedEffect
         displayName = p.displayName
-        val (m, d, y) = DobValidator.parseStoredDobToMdyStrings(p.dob)
-        birthMonth = m
+        val (d, m, y) = DobValidator.parseStoredDobToDmyStrings(p.dob)
         birthDay = d
+        birthMonth = m
         birthYear = y
         gender = p.gender
         bio = p.bio
@@ -146,9 +146,9 @@ fun EditProfileScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Date of Birth (MM / DD / YYYY)", style = MaterialTheme.typography.labelLarge, color = palette.brandPrimary)
+                        Text("Date of Birth (DD / MM / YYYY)", style = MaterialTheme.typography.labelLarge, color = palette.brandPrimary)
                         Text(
-                            "Enter Month / Day / Year (Must be 18+)",
+                            "Enter Day / Month / Year (Must be 18+)",
                             style = MaterialTheme.typography.labelSmall,
                             color = palette.textMuted
                         )
@@ -165,8 +165,8 @@ fun EditProfileScreen(
                             val picker = android.app.DatePickerDialog(
                                 context,
                                 { _, y, mZero, d ->
-                                    birthMonth = "%02d".format(mZero + 1)
                                     birthDay = "%02d".format(d)
+                                    birthMonth = "%02d".format(mZero + 1)
                                     birthYear = "%04d".format(y)
                                 },
                                 initYear,
@@ -186,17 +186,6 @@ fun EditProfileScreen(
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
-                        value = birthMonth,
-                        onValueChange = { birthMonth = it.filter { c -> c.isDigit() }.take(2) },
-                        label = { Text("Month") },
-                        placeholder = { Text("MM", color = palette.textMuted) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f).testTag("edit_dob_month"),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = textFieldColors
-                    )
-                    OutlinedTextField(
                         value = birthDay,
                         onValueChange = { birthDay = it.filter { c -> c.isDigit() }.take(2) },
                         label = { Text("Day") },
@@ -204,6 +193,17 @@ fun EditProfileScreen(
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f).testTag("edit_dob_day"),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = textFieldColors
+                    )
+                    OutlinedTextField(
+                        value = birthMonth,
+                        onValueChange = { birthMonth = it.filter { c -> c.isDigit() }.take(2) },
+                        label = { Text("Month") },
+                        placeholder = { Text("MM", color = palette.textMuted) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f).testTag("edit_dob_month"),
                         shape = RoundedCornerShape(16.dp),
                         colors = textFieldColors
                     )
@@ -418,9 +418,9 @@ fun EditProfileScreen(
                             Toast.makeText(context, "Please select your gender", Toast.LENGTH_SHORT).show()
                             return@PrimaryButton
                         }
-                        val hasAnyDobInput = birthMonth.isNotBlank() || birthDay.isNotBlank() || birthYear.isNotBlank()
+                        val hasAnyDobInput = birthDay.isNotBlank() || birthMonth.isNotBlank() || birthYear.isNotBlank()
                         val (resolvedDob, resolvedAge) = if (hasAnyDobInput) {
-                            when (val dobCheck = DobValidator.validate(birthMonth, birthDay, birthYear)) {
+                            when (val dobCheck = DobValidator.validate(birthDay, birthMonth, birthYear)) {
                                 is DobValidationResult.Valid -> dobCheck.parsed.toStorageString() to dobCheck.parsed.age
                                 is DobValidationResult.Invalid -> {
                                     Toast.makeText(context, dobCheck.errorMessage, Toast.LENGTH_SHORT).show()
@@ -428,7 +428,7 @@ fun EditProfileScreen(
                                 }
                             }
                         } else if (base.dob.isNotBlank()) {
-                            Toast.makeText(context, "Please enter a valid date of birth (MM / DD / YYYY).", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Please enter a valid date of birth (DD / MM / YYYY).", Toast.LENGTH_SHORT).show()
                             return@PrimaryButton
                         } else {
                             base.dob to base.age

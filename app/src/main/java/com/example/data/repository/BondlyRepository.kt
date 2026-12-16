@@ -33,6 +33,7 @@ import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import com.google.firebase.functions.FirebaseFunctions
 import com.google.firebase.functions.FirebaseFunctionsException
+import com.google.firebase.messaging.FirebaseMessaging
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
@@ -44,6 +45,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -405,16 +407,25 @@ class BondlyRepository(
     }
 
     /**
-     * Updates user presence status in Firestore (/users & /public_profiles) without disturbing profile fields.
+     * Updates user presence status and foreground/background context in Firestore
+     * (/users & /public_profiles) without disturbing profile fields or exposing internal app state publicly.
      */
-    suspend fun setUserOnline(isOnline: Boolean): Result<Unit> {
+    suspend fun updatePresenceState(
+        isOnline: Boolean,
+        appState: String,
+        activeChatMatchId: String = ""
+    ): Result<Unit> {
         val uid = currentUid
         if (uid.isEmpty()) return Result.success(Unit)
         return try {
+            val normalizedState = if (appState == "foreground") "foreground" else "background"
+            val cleanChatId = if (normalizedState == "foreground") activeChatMatchId.trim().take(128) else ""
             val nowTs = Timestamp.now()
             val updates = mapOf(
                 "userId" to uid,
                 "isOnline" to isOnline,
+                "appState" to normalizedState,
+                "activeChatMatchId" to cleanChatId,
                 "lastActiveAt" to nowTs
             )
             firestore.collection("users").document(uid).set(updates, SetOptions.merge()).await()
@@ -431,6 +442,17 @@ class BondlyRepository(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    /**
+     * Backward-compatible wrapper updating online presence in Firestore.
+     */
+    suspend fun setUserOnline(isOnline: Boolean): Result<Unit> {
+        return updatePresenceState(
+            isOnline = isOnline,
+            appState = if (isOnline) "foreground" else "background",
+            activeChatMatchId = ""
+        )
     }
 
     /**
@@ -3011,7 +3033,8 @@ class BondlyRepository(
                         type = "chat",
                         targetId = cleanMatchId,
                         senderName = senderName.take(100),
-                        senderPhotoUrl = senderPhoto.take(1000)
+                        senderPhotoUrl = senderPhoto.take(1000),
+                        customId = "chat_${msgRef.id}"
                     )
                 } catch (notifErr: Exception) {
                     Log.w("BondlyRepo", "Non-fatal chat notification error: ${notifErr.message}")
@@ -3278,14 +3301,22 @@ class BondlyRepository(
         senderName: String = "",
         senderPhotoUrl: String = "",
         actionStatus: String? = null,
-        throwOnFailure: Boolean = false
+        throwOnFailure: Boolean = false,
+        customId: String = ""
     ): String {
         if (!NetworkConnectivityManager.isConnected()) {
             if (throwOnFailure) throw NoInternetException("No internet connection.")
             return ""
         }
         return try {
-            val docRef = firestore.collection("users").document(targetUid).collection("notifications").document()
+            val notificationsRef = firestore.collection("users").document(targetUid).collection("notifications")
+            val sanitizedCustomId = customId.trim()
+                .takeIf { it.length in 1..128 && !it.contains('/') && !it.contains('\\') && it != "." && it != ".." }
+            val docRef = if (sanitizedCustomId != null) {
+                notificationsRef.document(sanitizedCustomId)
+            } else {
+                notificationsRef.document()
+            }
             val resolvedActionStatus = actionStatus?.takeIf { it.isNotBlank() }
                 ?: if (type == "match_request") "pending" else null
 
@@ -3360,6 +3391,34 @@ class BondlyRepository(
                     ).await()
             }
         } catch (_: Exception) {}
+    }
+
+    /**
+     * Fetches unread, undelivered, non-expired notifications directly from the server
+     * when connectivity resumes or app returns to foreground so offline notifications recover cleanly.
+     */
+    suspend fun syncUndeliveredNotificationsOnReconnect(myUid: String = currentUid): List<NotificationItem> {
+        if (myUid.isEmpty() || !NetworkConnectivityManager.isConnected()) return emptyList()
+        return try {
+            val snap = firestore.collection("users").document(myUid)
+                .collection("notifications")
+                .whereEqualTo("read", false)
+                .limit(50)
+                .get(Source.SERVER)
+                .await()
+            snap.documents.mapNotNull { doc ->
+                try {
+                    NotificationParser.fromSnapshot(doc)
+                } catch (_: Exception) {
+                    null
+                }
+            }.filter { item ->
+                !NotificationExpirationPolicy.isExpired(item) && !item.isDelivered && !item.read
+            }.sortedBy { it.createdAt?.toDate()?.time ?: 0L }
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "syncUndeliveredNotificationsOnReconnect note: ${e.message}")
+            emptyList()
+        }
     }
 
     /**
@@ -3613,7 +3672,7 @@ class BondlyRepository(
             )
             docRef.set(session).await()
 
-            // Create notification for receiver
+            // Create notification for receiver (idempotent per callId)
             createNotification(
                 targetUid = targetUid,
                 title = if (isVideo) "Incoming Video Call" else "Incoming Voice Call",
@@ -3621,12 +3680,29 @@ class BondlyRepository(
                 type = if (isVideo) "video_call" else "voice_call",
                 targetId = docRef.id,
                 senderName = myProfile?.displayName ?: "Caller",
-                senderPhotoUrl = myProfile?.profilePhotoUrls?.firstOrNull() ?: ""
+                senderPhotoUrl = myProfile?.profilePhotoUrls?.firstOrNull() ?: "",
+                customId = "call_${docRef.id}"
             )
 
             Result.success(session)
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    suspend fun getCallSession(callId: String): CallSession? {
+        val cleanId = callId.trim()
+        if (cleanId.isEmpty()) return null
+        return try {
+            val snap = if (NetworkConnectivityManager.isConnected()) {
+                firestore.collection("calls").document(cleanId).get(Source.SERVER).await()
+            } else {
+                firestore.collection("calls").document(cleanId).get(Source.DEFAULT).await()
+            }
+            if (!snap.exists()) null else snap.toObject(CallSession::class.java)
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "getCallSession($cleanId) note: ${e.message}")
+            null
         }
     }
 
@@ -4027,6 +4103,7 @@ class BondlyRepository(
                 mapOf(
                     "userId" to uid,
                     "fcmTokens" to FieldValue.arrayUnion(token),
+                    "fcmTokenUpdatedAt" to nowTs,
                     "lastActiveAt" to nowTs
                 ),
                 SetOptions.merge()
@@ -4042,6 +4119,51 @@ class BondlyRepository(
                     SetOptions.merge()
                 ).await()
         } catch (_: Exception) {}
+    }
+
+    suspend fun unregisterCurrentFcmToken(tokenOverride: String = "") {
+        val uid = currentUid
+        if (uid.isEmpty() || !NetworkConnectivityManager.isConnected()) return
+        try {
+            val token = tokenOverride.trim().ifBlank {
+                withTimeoutOrNull(1_500L) {
+                    FirebaseMessaging.getInstance().token.await()
+                }?.trim().orEmpty()
+            }
+            if (token.isEmpty()) return
+            val nowTs = Timestamp.now()
+            try {
+                firestore.collection("users").document(uid).update(
+                    mapOf(
+                        "fcmTokens" to FieldValue.arrayRemove(token),
+                        "isOnline" to false,
+                        "appState" to "background",
+                        "activeChatMatchId" to "",
+                        "lastActiveAt" to nowTs
+                    )
+                ).await()
+            } catch (_: Exception) {}
+            try {
+                firestore.collection("users").document(uid)
+                    .collection("private").document("account")
+                    .update(
+                        mapOf(
+                            "fcmTokens" to FieldValue.arrayRemove(token),
+                            "updatedAt" to nowTs
+                        )
+                    ).await()
+            } catch (_: Exception) {}
+            try {
+                firestore.collection("public_profiles").document(uid).update(
+                    mapOf(
+                        "isOnline" to false,
+                        "lastActiveAt" to nowTs
+                    )
+                ).await()
+            } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "unregisterCurrentFcmToken note: ${e.message}")
+        }
     }
 
     // =========================================================================

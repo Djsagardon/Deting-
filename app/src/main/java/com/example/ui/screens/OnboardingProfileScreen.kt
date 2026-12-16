@@ -260,13 +260,13 @@ fun OnboardingProfileScreen(
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                "Date of Birth (MM / DD / YYYY)",
+                                                "Date of Birth (DD / MM / YYYY)",
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = BondlyPink
                                             )
                                             Text(
-                                                "Enter Month / Day / Year (Must be 18+)",
+                                                "Enter Day / Month / Year (Must be 18+)",
                                                 fontSize = 11.sp,
                                                 color = TextMuted
                                             )
@@ -284,8 +284,8 @@ fun OnboardingProfileScreen(
                                                     context,
                                                     { _, y, mZero, d ->
                                                         onboardingViewModel.updateBirthDate(
-                                                            month = "%02d".format(mZero + 1),
                                                             day = "%02d".format(d),
+                                                            month = "%02d".format(mZero + 1),
                                                             year = "%04d".format(y)
                                                         )
                                                     },
@@ -311,13 +311,13 @@ fun OnboardingProfileScreen(
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         OutlinedTextField(
-                                            value = birthMonth,
-                                            onValueChange = { onboardingViewModel.updateBirthMonth(it) },
-                                            label = { Text("Month", color = TextMuted, fontSize = 11.sp) },
-                                            placeholder = { Text("MM", color = TextMuted) },
+                                            value = birthDay,
+                                            onValueChange = { onboardingViewModel.updateBirthDay(it) },
+                                            label = { Text("Day", color = TextMuted, fontSize = 11.sp) },
+                                            placeholder = { Text("DD", color = TextMuted) },
                                             singleLine = true,
                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                            modifier = Modifier.weight(1f).testTag("onboarding_dob_month"),
+                                            modifier = Modifier.weight(1f).testTag("onboarding_dob_day"),
                                             shape = RoundedCornerShape(14.dp),
                                             colors = OutlinedTextFieldDefaults.colors(
                                                 focusedContainerColor = CharcoalCard,
@@ -329,13 +329,13 @@ fun OnboardingProfileScreen(
                                             )
                                         )
                                         OutlinedTextField(
-                                            value = birthDay,
-                                            onValueChange = { onboardingViewModel.updateBirthDay(it) },
-                                            label = { Text("Day", color = TextMuted, fontSize = 11.sp) },
-                                            placeholder = { Text("DD", color = TextMuted) },
+                                            value = birthMonth,
+                                            onValueChange = { onboardingViewModel.updateBirthMonth(it) },
+                                            label = { Text("Month", color = TextMuted, fontSize = 11.sp) },
+                                            placeholder = { Text("MM", color = TextMuted) },
                                             singleLine = true,
                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                            modifier = Modifier.weight(1f).testTag("onboarding_dob_day"),
+                                            modifier = Modifier.weight(1f).testTag("onboarding_dob_month"),
                                             shape = RoundedCornerShape(14.dp),
                                             colors = OutlinedTextFieldDefaults.colors(
                                                 focusedContainerColor = CharcoalCard,
@@ -365,9 +365,9 @@ fun OnboardingProfileScreen(
                                             )
                                         )
                                     }
-                                    val liveDobCheck = remember(birthMonth, birthDay, birthYear) {
-                                        if (birthMonth.isNotEmpty() && birthDay.isNotEmpty() && birthYear.length == 4) {
-                                            DobValidator.validate(birthMonth, birthDay, birthYear)
+                                    val liveDobCheck = remember(birthDay, birthMonth, birthYear) {
+                                        if (birthDay.isNotEmpty() && birthMonth.isNotEmpty() && birthYear.length == 4) {
+                                            DobValidator.validate(birthDay, birthMonth, birthYear)
                                         } else {
                                             null
                                         }
@@ -1235,7 +1235,7 @@ fun OnboardingProfileScreen(
                                             return@PrimaryButton
                                         }
 
-                                        when (val dobCheck = DobValidator.validate(birthMonth, birthDay, birthYear)) {
+                                        when (val dobCheck = DobValidator.validate(birthDay, birthMonth, birthYear)) {
                                             is DobValidationResult.Invalid -> {
                                                 onboardingViewModel.setErrorMessage(dobCheck.errorMessage)
                                                 return@PrimaryButton
@@ -1357,7 +1357,7 @@ fun OnboardingProfileScreen(
                                                     return@launch
                                                 }
 
-                                                val dobValidation = DobValidator.validate(birthMonth, birthDay, birthYear)
+                                                val dobValidation = DobValidator.validate(birthDay, birthMonth, birthYear)
                                                 val baseProfile = uiState.baseProfile ?: initialProfile ?: UserProfile()
                                                 val (finalDob, ageInt) = when (dobValidation) {
                                                     is DobValidationResult.Valid -> {

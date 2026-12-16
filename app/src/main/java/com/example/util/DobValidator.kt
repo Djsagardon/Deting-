@@ -4,23 +4,23 @@ import java.util.Calendar
 import java.util.GregorianCalendar
 
 /**
- * Validated Date of Birth components using explicit MM / DD / YYYY input order
+ * Validated Date of Birth components using standard Indian DD / MM / YYYY input order
  * and unambiguous ISO-8601 (`YYYY-MM-DD`) persistence format.
  */
 data class ParsedDob(
-    val month: Int,
     val day: Int,
+    val month: Int,
     val year: Int,
     val age: Int
 ) {
     /** Canonical Firestore persistence format (`YYYY-MM-DD`). */
     fun toStorageString(): String = "%04d-%02d-%02d".format(year, month, day)
 
-    /** User-facing display format (`MM / DD / YYYY`). */
-    fun toDisplayString(): String = "%02d / %02d / %04d".format(month, day, year)
+    /** User-facing Indian display format (`DD / MM / YYYY`). */
+    fun toDisplayString(): String = "%02d / %02d / %04d".format(day, month, year)
 
-    fun monthPadded(): String = "%02d".format(month)
     fun dayPadded(): String = "%02d".format(day)
+    fun monthPadded(): String = "%02d".format(month)
     fun yearPadded(): String = "%04d".format(year)
 }
 
@@ -30,7 +30,7 @@ sealed class DobValidationResult {
 }
 
 /**
- * Strict calendar and age validator for Date of Birth input (`MM / DD / YYYY`).
+ * Strict calendar and age validator for Date of Birth input (`DD / MM / YYYY`).
  *
  * Guarantees:
  * - Rejects blank or partial inputs
@@ -46,29 +46,29 @@ object DobValidator {
     const val MIN_BIRTH_YEAR = 1900
 
     fun validate(
-        monthRaw: String,
         dayRaw: String,
+        monthRaw: String,
         yearRaw: String,
         today: Calendar = Calendar.getInstance()
     ): DobValidationResult {
-        val mStr = monthRaw.trim()
         val dStr = dayRaw.trim()
+        val mStr = monthRaw.trim()
         val yStr = yearRaw.trim()
 
-        if (mStr.isEmpty() && dStr.isEmpty() && yStr.isEmpty()) {
-            return DobValidationResult.Invalid("Please enter your date of birth (MM / DD / YYYY).")
+        if (dStr.isEmpty() && mStr.isEmpty() && yStr.isEmpty()) {
+            return DobValidationResult.Invalid("Please enter your date of birth (DD / MM / YYYY).")
         }
-        if (mStr.isEmpty() || dStr.isEmpty() || yStr.isEmpty()) {
-            return DobValidationResult.Invalid("Please enter Month, Day, and Year (MM / DD / YYYY).")
+        if (dStr.isEmpty() || mStr.isEmpty() || yStr.isEmpty()) {
+            return DobValidationResult.Invalid("Please enter Day, Month, and Year (DD / MM / YYYY).")
         }
         if (yStr.length != 4) {
             return DobValidationResult.Invalid("Please enter a 4-digit birth year (YYYY).")
         }
 
-        val month = mStr.toIntOrNull()
-            ?: return DobValidationResult.Invalid("Month must be a number between 01 and 12.")
         val day = dStr.toIntOrNull()
             ?: return DobValidationResult.Invalid("Day must be a valid calendar day.")
+        val month = mStr.toIntOrNull()
+            ?: return DobValidationResult.Invalid("Month must be a number between 01 and 12.")
         val year = yStr.toIntOrNull()
             ?: return DobValidationResult.Invalid("Year must be a valid 4-digit year.")
 
@@ -132,8 +132,8 @@ object DobValidator {
 
         return DobValidationResult.Valid(
             ParsedDob(
-                month = month,
                 day = day,
+                month = month,
                 year = year,
                 age = exactAge
             )
@@ -141,14 +141,14 @@ object DobValidator {
     }
 
     /**
-     * Parses a previously stored Firestore `dob` string into `(month, day, year)` padded strings.
+     * Parses a previously stored Firestore `dob` string into Indian `(day, month, year)` padded strings.
      * Returns `Triple("", "", "")` if blank or malformed — NEVER fabricates a default date.
      *
      * Supported stored formats:
      * - Canonical ISO `YYYY-MM-DD` (or `YYYY/MM/DD`)
      * - Legacy Bondly `DD/MM/YYYY` (or `DD-MM-YYYY`)
      */
-    fun parseStoredDobToMdyStrings(rawDob: String?): Triple<String, String, String> {
+    fun parseStoredDobToDmyStrings(rawDob: String?): Triple<String, String, String> {
         val trimmed = rawDob?.trim().orEmpty()
         if (trimmed.isEmpty()) return Triple("", "", "")
 
@@ -185,8 +185,8 @@ object DobValidator {
         if (dayInt !in 1..maxDay) return Triple("", "", "")
 
         return Triple(
-            "%02d".format(monthInt),
             "%02d".format(dayInt),
+            "%02d".format(monthInt),
             "%04d".format(yearInt)
         )
     }
@@ -195,10 +195,10 @@ object DobValidator {
         rawDob: String?,
         today: Calendar = Calendar.getInstance()
     ): Int {
-        val (monthStr, dayStr, yearStr) = parseStoredDobToMdyStrings(rawDob)
-        if (monthStr.isEmpty() || dayStr.isEmpty() || yearStr.isEmpty()) return 0
-        val month = monthStr.toIntOrNull() ?: return 0
+        val (dayStr, monthStr, yearStr) = parseStoredDobToDmyStrings(rawDob)
+        if (dayStr.isEmpty() || monthStr.isEmpty() || yearStr.isEmpty()) return 0
         val day = dayStr.toIntOrNull() ?: return 0
+        val month = monthStr.toIntOrNull() ?: return 0
         val year = yearStr.toIntOrNull() ?: return 0
         return calculateExactAge(year, month, day, today).coerceAtLeast(0)
     }

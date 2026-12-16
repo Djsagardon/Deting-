@@ -9,6 +9,7 @@ import com.example.data.repository.BondlyRepository
 import com.example.ui.viewmodel.OnboardingUiState
 import com.example.util.DobValidationResult
 import com.example.util.DobValidator
+import com.example.util.ForegroundNotificationPolicy
 import com.example.util.NotificationExpirationPolicy
 import com.google.firebase.Timestamp
 import org.junit.Assert.assertEquals
@@ -166,14 +167,14 @@ class FourUpdatesRegressionTest {
     }
 
     // =========================================================================
-    // UPDATE 3: DATE OF BIRTH BLANK DEFAULT & STRICT MM / DD / YYYY VALIDATION
+    // UPDATE 3: DATE OF BIRTH BLANK DEFAULT & STRICT DD / MM / YYYY VALIDATION
     // =========================================================================
 
     @Test
     fun testF_OnboardingUiStateStartsCompletelyBlankForDob() {
         val state = OnboardingUiState()
-        assertEquals("", state.birthMonth)
         assertEquals("", state.birthDay)
+        assertEquals("", state.birthMonth)
         assertEquals("", state.birthYear)
     }
 
@@ -186,49 +187,51 @@ class FourUpdatesRegressionTest {
 
         // Blank
         assertTrue(DobValidator.validate("", "", "", fixedToday) is DobValidationResult.Invalid)
-        assertTrue(DobValidator.validate("05", "", "2000", fixedToday) is DobValidationResult.Invalid)
+        assertTrue(DobValidator.validate("", "05", "2000", fixedToday) is DobValidationResult.Invalid)
 
-        // Invalid month / day
-        assertTrue(DobValidator.validate("13", "10", "1998", fixedToday) is DobValidationResult.Invalid)
-        assertTrue(DobValidator.validate("00", "10", "1998", fixedToday) is DobValidationResult.Invalid)
+        // Invalid day / month (DD / MM / YYYY order)
+        assertTrue(DobValidator.validate("10", "13", "1998", fixedToday) is DobValidationResult.Invalid)
+        assertTrue(DobValidator.validate("00", "05", "1998", fixedToday) is DobValidationResult.Invalid)
+        assertTrue(DobValidator.validate("10", "00", "1998", fixedToday) is DobValidationResult.Invalid)
 
         // Impossible calendar dates (Feb 30, Apr 31, non-leap Feb 29)
-        assertTrue(DobValidator.validate("02", "30", "1999", fixedToday) is DobValidationResult.Invalid)
-        assertTrue(DobValidator.validate("04", "31", "2000", fixedToday) is DobValidationResult.Invalid)
-        assertTrue(DobValidator.validate("02", "29", "2001", fixedToday) is DobValidationResult.Invalid)
+        assertTrue(DobValidator.validate("30", "02", "1999", fixedToday) is DobValidationResult.Invalid)
+        assertTrue(DobValidator.validate("31", "04", "2000", fixedToday) is DobValidationResult.Invalid)
+        assertTrue(DobValidator.validate("29", "02", "2001", fixedToday) is DobValidationResult.Invalid)
 
-        // Future date
-        assertTrue(DobValidator.validate("05", "16", "2026", fixedToday) is DobValidationResult.Invalid)
+        // Future date (16 / 05 / 2026 when today is 15 / 05 / 2026)
+        assertTrue(DobValidator.validate("16", "05", "2026", fixedToday) is DobValidationResult.Invalid)
         assertTrue(DobValidator.validate("01", "01", "2030", fixedToday) is DobValidationResult.Invalid)
 
-        // Underage by 1 day (May 16, 2008 is 17 on May 15, 2026)
-        val underage = DobValidator.validate("05", "16", "2008", fixedToday)
+        // Underage by 1 day (16 / 05 / 2008 is 17 on 15 / 05 / 2026)
+        val underage = DobValidator.validate("16", "05", "2008", fixedToday)
         assertTrue(underage is DobValidationResult.Invalid)
         assertTrue((underage as DobValidationResult.Invalid).errorMessage.contains("18"))
 
-        // Exactly 18 today (May 15, 2008 on May 15, 2026)
-        val exact18 = DobValidator.validate("05", "15", "2008", fixedToday)
+        // Exactly 18 today (15 / 05 / 2008 on 15 / 05 / 2026)
+        val exact18 = DobValidator.validate("15", "05", "2008", fixedToday)
         assertTrue(exact18 is DobValidationResult.Valid)
         assertEquals(18, (exact18 as DobValidationResult.Valid).parsed.age)
         assertEquals("2008-05-15", exact18.parsed.toStorageString())
-        assertEquals("05 / 15 / 2008", exact18.parsed.toDisplayString())
+        assertEquals("15 / 05 / 2008", exact18.parsed.toDisplayString())
 
-        // Valid leap year (Feb 29, 2000)
-        val leapValid = DobValidator.validate("02", "29", "2000", fixedToday)
+        // Valid leap year (29 / 02 / 2000)
+        val leapValid = DobValidator.validate("29", "02", "2000", fixedToday)
         assertTrue(leapValid is DobValidationResult.Valid)
         assertEquals(26, (leapValid as DobValidationResult.Valid).parsed.age)
         assertEquals("2000-02-29", leapValid.parsed.toStorageString())
+        assertEquals("29 / 02 / 2000", leapValid.parsed.toDisplayString())
     }
 
     @Test
     fun testF_DobStoredFormatBackwardCompatibilityAndNoDefaultFabrication() {
-        // Canonical ISO YYYY-MM-DD
-        assertEquals(Triple("08", "24", "1997"), DobValidator.parseStoredDobToMdyStrings("1997-08-24"))
-        // Legacy Bondly DD/MM/YYYY
-        assertEquals(Triple("08", "24", "1997"), DobValidator.parseStoredDobToMdyStrings("24/08/1997"))
+        // Canonical ISO YYYY-MM-DD -> (day, month, year)
+        assertEquals(Triple("24", "08", "1997"), DobValidator.parseStoredDobToDmyStrings("1997-08-24"))
+        // Legacy Bondly DD/MM/YYYY -> (day, month, year)
+        assertEquals(Triple("24", "08", "1997"), DobValidator.parseStoredDobToDmyStrings("24/08/1997"))
         // Blank stays blank (never fabricates 01/01/2000 or 15/08/2000)
-        assertEquals(Triple("", "", ""), DobValidator.parseStoredDobToMdyStrings(""))
-        assertEquals(Triple("", "", ""), DobValidator.parseStoredDobToMdyStrings(null))
+        assertEquals(Triple("", "", ""), DobValidator.parseStoredDobToDmyStrings(""))
+        assertEquals(Triple("", "", ""), DobValidator.parseStoredDobToDmyStrings(null))
     }
 
     // =========================================================================
@@ -335,5 +338,77 @@ class FourUpdatesRegressionTest {
         val rejectedReq = pendingReq.copy(id = "req_rejected", actionStatus = "rejected")
         assertTrue(NotificationExpirationPolicy.isExpired(rejectedReq, after10Days))
         assertTrue(NotificationExpirationPolicy.shouldAutoCleanup(rejectedReq, after10Days))
+    }
+
+    // =========================================================================
+    // FOREGROUND / BACKGROUND NOTIFICATION SUPPRESSION POLICY
+    // =========================================================================
+
+    @Test
+    fun testJ_ForegroundNotificationPolicySuppressesInForegroundAndPostsInBackground() {
+        val ordinaryTypes = listOf("chat", "match_request", "match_accepted", "admin_announcement", "welcome")
+        for (type in ordinaryTypes) {
+            assertFalse(
+                "Ordinary type $type must NOT post tray notification while app is foreground",
+                ForegroundNotificationPolicy.shouldPostSystemNotification(
+                    isAppInForeground = true,
+                    type = type,
+                    targetId = "target_1"
+                )
+            )
+            assertTrue(
+                "Ordinary type $type must post tray notification while app is background",
+                ForegroundNotificationPolicy.shouldPostSystemNotification(
+                    isAppInForeground = false,
+                    type = type,
+                    targetId = "target_1"
+                )
+            )
+        }
+
+        // call_cancel never posts a tray notification
+        assertFalse(
+            ForegroundNotificationPolicy.shouldPostSystemNotification(
+                isAppInForeground = false,
+                type = "call_cancel",
+                targetId = "call_123"
+            )
+        )
+        assertFalse(
+            ForegroundNotificationPolicy.shouldPostSystemNotification(
+                isAppInForeground = true,
+                type = "call_cancel",
+                targetId = "call_123"
+            )
+        )
+
+        // Incoming voice/video calls post in background, but suppress in foreground / active CallScreen
+        for (callType in listOf("voice_call", "video_call")) {
+            assertTrue(
+                ForegroundNotificationPolicy.shouldPostSystemNotification(
+                    isAppInForeground = false,
+                    type = callType,
+                    targetId = "call_123",
+                    isOnCallScreen = false
+                )
+            )
+            assertFalse(
+                ForegroundNotificationPolicy.shouldPostSystemNotification(
+                    isAppInForeground = true,
+                    type = callType,
+                    targetId = "call_123",
+                    isOnCallScreen = true,
+                    activeCallId = "call_123"
+                )
+            )
+            assertFalse(
+                ForegroundNotificationPolicy.shouldPostSystemNotification(
+                    isAppInForeground = true,
+                    type = callType,
+                    targetId = "call_123",
+                    isOnCallScreen = false
+                )
+            )
+        }
     }
 }

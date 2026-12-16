@@ -132,7 +132,7 @@ service cloud.firestore {
     // =========================================================================
 
     function isValidUserProfile(data, userId) {
-      return data.keys().size() <= 46 &&
+      return data.keys().size() <= 50 &&
         (!('userId' in data) || data.userId == userId) &&
         optionalString(data, 'memberId', 40) &&
         optionalString(data, 'publicUserId', 40) &&
@@ -145,6 +145,10 @@ service cloud.firestore {
         optionalIntRange(data, 'totalPhotoCount', 0, 5) &&
         optionalBool(data, 'welcomeNotificationSent') &&
         optionalStringList(data, 'fcmTokens', 20) &&
+        optionalTimestamp(data, 'fcmTokenUpdatedAt') &&
+        (!('appState' in data) || data.appState == null ||
+          data.appState in ['foreground', 'background']) &&
+        optionalString(data, 'activeChatMatchId', 128) &&
         (!('role' in data) || data.role == null || data.role in ['user', 'admin']) &&
         (!('accountStatus' in data) || data.accountStatus == null ||
           data.accountStatus in ['active', 'suspended', 'banned']) &&
@@ -157,7 +161,8 @@ service cloud.firestore {
     function hasNoPrivateFields(data) {
       return !data.keys().hasAny([
         'maskedMobileNumber', 'mobileNumber', 'phoneNumber', 'phone',
-        'fcmTokens', 'email', 'dob'
+        'fcmTokens', 'fcmTokenUpdatedAt', 'appState', 'activeChatMatchId',
+        'email', 'dob'
       ]);
     }
 
@@ -208,6 +213,7 @@ service cloud.firestore {
         optionalString(data, 'senderPhotoUrl', 1000) &&
         optionalBool(data, 'read') &&
         optionalBool(data, 'delivered') &&
+        optionalBool(data, 'pushDispatched') &&
         optionalBool(data, 'neverExpires') &&
         optionalTimestamp(data, 'expiresAt') &&
         (!(data.type in ['match', 'match_accepted']) || !('expiresAt' in data) || data.expiresAt == null) &&
@@ -331,6 +337,7 @@ service cloud.firestore {
         optionalBool(data, 'quotaConsumed') &&
         optionalString(data, 'quotaConsumedDateKey', 16) &&
         optionalBool(data, 'callConnected') &&
+        optionalBool(data, 'callPushDispatched') &&
         optionalTimestamp(data, 'connectedAt') &&
         optionalTimestamp(data, 'createdAt') &&
         optionalTimestamp(data, 'acceptedAt') &&

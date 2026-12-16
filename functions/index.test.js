@@ -8,6 +8,7 @@ Module._load = function (request, parent, isMain) {
   if (request === "firebase-functions/v2/firestore") {
     return {
       onDocumentCreated: (opts, fn) => fn,
+      onDocumentUpdated: (opts, fn) => fn,
       onDocumentWritten: (opts, fn) => fn,
     };
   }
@@ -171,4 +172,86 @@ test("selectDiscoverBatch enforces daily limit, mixes fresh + unseen + older, an
 test("sortedMatchId produces deterministic pair key regardless of order", () => {
   assert.strictEqual(_helpers.sortedMatchId("uidB", "uidA"), "uidA_uidB");
   assert.strictEqual(_helpers.sortedMatchId("uidA", "uidB"), "uidA_uidB");
+});
+
+test("resolveChannelId aligns admin_announcement, calls, messages, and matches with Android channels", () => {
+  assert.strictEqual(_helpers.resolveChannelId("admin_announcement"), "bondly_announcements_channel");
+  assert.strictEqual(_helpers.resolveChannelId("voice_call"), "bondly_calls_channel");
+  assert.strictEqual(_helpers.resolveChannelId("video_call"), "bondly_calls_channel");
+  assert.strictEqual(_helpers.resolveChannelId("call_cancel"), "bondly_calls_channel");
+  assert.strictEqual(_helpers.resolveChannelId("chat"), "bondly_messages_channel");
+  assert.strictEqual(_helpers.resolveChannelId("match_request"), "bondly_matches_channel");
+  assert.strictEqual(_helpers.resolveChannelId("welcome"), "bondly_general_channel");
+});
+
+test("foreground active-chat push suppression respects fresh foreground state and never suppresses calls", () => {
+  const nowMs = Date.UTC(2026, 4, 15, 12, 0, 0);
+  const freshForegroundInChat = {
+    appState: "foreground",
+    isOnline: true,
+    activeChatMatchId: "match_123",
+    lastActiveAt: nowMs - 10_000,
+  };
+  const staleForegroundInChat = {
+    appState: "foreground",
+    isOnline: true,
+    activeChatMatchId: "match_123",
+    lastActiveAt: nowMs - 90_000,
+  };
+
+  assert.strictEqual(_helpers.isUserActivelyInForeground(freshForegroundInChat, nowMs), true);
+  assert.strictEqual(_helpers.isUserActivelyInForeground(staleForegroundInChat, nowMs), false);
+
+  // Suppress chat push ONLY when viewing that exact chat while freshly foregrounded
+  assert.strictEqual(
+    _helpers.shouldSuppressPushForForegroundUser(freshForegroundInChat, { type: "chat", targetId: "match_123" }, nowMs),
+    true
+  );
+  assert.strictEqual(
+    _helpers.shouldSuppressPushForForegroundUser(freshForegroundInChat, { type: "chat", targetId: "match_other" }, nowMs),
+    false
+  );
+  // Stale foreground timestamp (killed without onStop) must NOT suppress push
+  assert.strictEqual(
+    _helpers.shouldSuppressPushForForegroundUser(staleForegroundInChat, { type: "chat", targetId: "match_123" }, nowMs),
+    false
+  );
+  // Never suppress incoming calls or cancel signals
+  assert.strictEqual(
+    _helpers.shouldSuppressPushForForegroundUser(freshForegroundInChat, { type: "voice_call", targetId: "call_1" }, nowMs),
+    false
+  );
+  assert.strictEqual(
+    _helpers.shouldSuppressPushForForegroundUser(freshForegroundInChat, { type: "call_cancel", targetId: "call_1" }, nowMs),
+    false
+  );
+});
+
+test("buildOrdinaryAndroidPushConfig assigns unique per-notification tag and aligned channelId", () => {
+  const cfg = _helpers.buildOrdinaryAndroidPushConfig({
+    type: "admin_announcement",
+    notificationId: "notif_unique_99",
+  });
+  assert.strictEqual(cfg.priority, "high");
+  assert.strictEqual(cfg.notification.channelId, "bondly_announcements_channel");
+  assert.strictEqual(cfg.notification.tag, "notif_unique_99");
+});
+
+test("buildCallDataOnlyMulticastMessage produces high-priority data-only FCM payload with no notification block", () => {
+  const msg = _helpers.buildCallDataOnlyMulticastMessage(["tok_1"], {
+    type: "video_call",
+    title: "Incoming Video Call",
+    body: "Aarav is calling you...",
+    callId: "call_abc",
+    callerUid: "uid_a",
+    callerName: "Aarav",
+    recipientUid: "uid_b",
+    notificationId: "call_call_abc",
+  });
+  assert.strictEqual("notification" in msg, false);
+  assert.strictEqual(msg.android.priority, "high");
+  assert.strictEqual(msg.android.ttl, 45_000);
+  assert.strictEqual(msg.data.type, "video_call");
+  assert.strictEqual(msg.data.callId, "call_abc");
+  assert.strictEqual(msg.data.recipientUid, "uid_b");
 });

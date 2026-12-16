@@ -20,6 +20,10 @@ data class NotificationPayload(
     val type: String = "",
     val targetId: String = "",
     val senderName: String = "",
+    val callAction: String = "",
+    val callType: String = "",
+    val callerUid: String = "",
+    val notificationDocId: String = "",
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -59,13 +63,29 @@ class MainActivity : ComponentActivity() {
     private fun extractNotificationPayload(intent: Intent?) {
         if (intent == null) return
         val type = intent.getStringExtra("notification_type") ?: intent.getStringExtra("type") ?: ""
-        val targetId = intent.getStringExtra("target_id") ?: intent.getStringExtra("targetId") ?: ""
-        val senderName = intent.getStringExtra("sender_name") ?: intent.getStringExtra("senderName") ?: ""
+        val targetId = intent.getStringExtra("target_id")
+            ?: intent.getStringExtra("targetId")
+            ?: intent.getStringExtra("callId")
+            ?: ""
+        val senderName = intent.getStringExtra("sender_name")
+            ?: intent.getStringExtra("senderName")
+            ?: intent.getStringExtra("callerName")
+            ?: ""
+        val callAction = intent.getStringExtra("call_action") ?: ""
+        val callType = intent.getStringExtra("call_type") ?: intent.getStringExtra("callType") ?: ""
+        val callerUid = intent.getStringExtra("caller_uid") ?: intent.getStringExtra("callerUid") ?: ""
+        val notificationDocId = intent.getStringExtra("notification_doc_id")
+            ?: intent.getStringExtra("notificationId")
+            ?: ""
         if (type.isNotBlank() || targetId.isNotBlank()) {
             activeNotificationPayload = NotificationPayload(
                 type = type,
                 targetId = targetId,
-                senderName = senderName
+                senderName = senderName,
+                callAction = callAction,
+                callType = callType,
+                callerUid = callerUid,
+                notificationDocId = notificationDocId
             )
         }
     }

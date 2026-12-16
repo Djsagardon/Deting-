@@ -205,9 +205,7 @@ object UserProfileParser {
     fun extractDobParts(profile: UserProfile?, currentYear: Int = Calendar.getInstance().get(Calendar.YEAR)): Triple<String, String, String> {
         val rawDob = profile?.dob?.trim().orEmpty()
         if (rawDob.isEmpty()) return Triple("", "", "")
-        val (month, day, year) = DobValidator.parseStoredDobToMdyStrings(rawDob)
-        if (month.isEmpty() || day.isEmpty() || year.isEmpty()) return Triple("", "", "")
-        return Triple(day, month, year)
+        return DobValidator.parseStoredDobToDmyStrings(rawDob)
     }
 
     /**

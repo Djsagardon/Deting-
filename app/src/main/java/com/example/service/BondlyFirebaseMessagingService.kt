@@ -2,7 +2,12 @@ package com.example.service
 
 import android.util.Log
 import com.example.data.repository.BondlyRepository
+import com.example.util.AppLifecycleStateTracker
+import com.example.util.ForegroundNotificationPolicy
 import com.example.util.NetworkConnectivityManager
+import com.example.util.NotificationDeduplicator
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -33,8 +38,10 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
         super.onNewToken(token)
         if (token.isBlank()) return
         NetworkConnectivityManager.initialize(applicationContext)
-        serviceScope.launch {
-            repository.registerFcmToken(token)
+        if (Firebase.auth.currentUser != null) {
+            serviceScope.launch {
+                repository.registerFcmToken(token)
+            }
         }
     }
 
@@ -43,6 +50,45 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
 
         val data = remoteMessage.data
         val notification = remoteMessage.notification
+        val type = data["type"]?.trim()?.takeIf { it.isNotBlank() } ?: "system"
+        val normalizedType = type.lowercase()
+
+        if (normalizedType == "call_cancel") {
+            val callId = data["callId"]?.takeIf { it.isNotBlank() } ?: data["targetId"].orEmpty()
+            BondlyNotificationManager.cancelCallNotification(applicationContext, callId)
+            return
+        }
+
+        val signedInUid = Firebase.auth.currentUser?.uid.orEmpty()
+        if (signedInUid.isEmpty()) {
+            Log.d(TAG, "Ignoring FCM message because no user is currently signed in on this device.")
+            return
+        }
+
+        val recipientUid = data["recipientUid"]?.trim().orEmpty()
+            .ifBlank { data["userId"]?.trim().orEmpty() }
+        if (recipientUid.isNotEmpty() && recipientUid != signedInUid) {
+            Log.d(TAG, "Ignoring FCM message addressed to different uid ($recipientUid != $signedInUid).")
+            return
+        }
+
+        val senderId = data["senderId"]?.trim().orEmpty()
+            .ifBlank { data["callerUid"]?.trim().orEmpty() }
+        if (senderId.isNotEmpty() && senderId == signedInUid) {
+            return
+        }
+
+        val targetId = data["callId"]?.takeIf { it.isNotBlank() }
+            ?: data["targetId"].orEmpty()
+        val senderName = data["senderName"]?.takeIf { it.isNotBlank() }
+            ?: data["callerName"].orEmpty()
+        val callType = data["callType"].orEmpty()
+        val callerUid = data["callerUid"].orEmpty()
+        val notificationDocId = data["notificationId"]?.trim().orEmpty()
+        val dedupKey = notificationDocId.ifBlank {
+            remoteMessage.messageId?.takeIf { it.isNotBlank() }
+                ?: "${normalizedType}_${targetId}_${data["createdAtMs"].orEmpty()}"
+        }
 
         val title = data["title"]?.takeIf { it.isNotBlank() }
             ?: notification?.title?.takeIf { it.isNotBlank() }
@@ -51,21 +97,83 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
             ?: data["message"]?.takeIf { it.isNotBlank() }
             ?: notification?.body?.takeIf { it.isNotBlank() }
             ?: "You have a new notification."
-        val type = data["type"]?.takeIf { it.isNotBlank() } ?: "system"
-        val targetId = data["targetId"].orEmpty()
-        val senderName = data["senderName"].orEmpty()
-        val notificationIdKey = data["notificationId"]?.takeIf { it.isNotBlank() }
-            ?: remoteMessage.messageId.orEmpty()
 
-        BondlyNotificationManager.showSystemNotification(
-            context = applicationContext,
-            title = title,
-            message = body,
-            type = type,
+        val isForeground = AppLifecycleStateTracker.isAppInForeground.value
+        val activeChatMatchId = AppLifecycleStateTracker.activeChatMatchId.value
+        val isOnCallScreen = AppLifecycleStateTracker.isOnCallScreen.value
+        val activeCallId = AppLifecycleStateTracker.activeCallId.value
+
+        if (normalizedType in setOf("call", "voice_call", "video_call")) {
+            val shouldPost = ForegroundNotificationPolicy.shouldPostSystemNotification(
+                isAppInForeground = isForeground,
+                type = normalizedType,
+                targetId = targetId,
+                activeChatMatchId = activeChatMatchId,
+                isOnCallScreen = isOnCallScreen,
+                activeCallId = activeCallId
+            )
+            serviceScope.launch {
+                if (targetId.isNotBlank()) {
+                    val liveSession = repository.getCallSession(targetId)
+                    if (liveSession != null) {
+                        val ageMs = liveSession.createdAt?.toDate()?.time?.let { System.currentTimeMillis() - it } ?: 0L
+                        val stillValid = liveSession.receiverUid == signedInUid &&
+                            liveSession.status == "ringing" &&
+                            ageMs <= 75_000L
+                        if (!stillValid) {
+                            BondlyNotificationManager.cancelCallNotification(applicationContext, targetId)
+                            return@launch
+                        }
+                    }
+                }
+                if (shouldPost && NotificationDeduplicator.markIfNew(applicationContext, signedInUid, dedupKey)) {
+                    BondlyNotificationManager.showSystemNotification(
+                        context = applicationContext,
+                        title = title,
+                        message = body,
+                        type = normalizedType,
+                        targetId = targetId,
+                        senderName = senderName,
+                        notificationIdKey = dedupKey,
+                        callType = callType,
+                        callerUid = callerUid,
+                        notificationDocId = notificationDocId
+                    )
+                }
+                if (notificationDocId.isNotBlank()) {
+                    repository.markNotificationAsDelivered(notificationDocId, signedInUid)
+                }
+            }
+            return
+        }
+
+        val shouldPost = ForegroundNotificationPolicy.shouldPostSystemNotification(
+            isAppInForeground = isForeground,
+            type = normalizedType,
             targetId = targetId,
-            senderName = senderName,
-            notificationIdKey = notificationIdKey
+            activeChatMatchId = activeChatMatchId,
+            isOnCallScreen = isOnCallScreen,
+            activeCallId = activeCallId
         )
+
+        if (shouldPost && NotificationDeduplicator.markIfNew(applicationContext, signedInUid, dedupKey)) {
+            BondlyNotificationManager.showSystemNotification(
+                context = applicationContext,
+                title = title,
+                message = body,
+                type = normalizedType,
+                targetId = targetId,
+                senderName = senderName,
+                notificationIdKey = dedupKey,
+                notificationDocId = notificationDocId
+            )
+        }
+
+        if (notificationDocId.isNotBlank()) {
+            serviceScope.launch {
+                repository.markNotificationAsDelivered(notificationDocId, signedInUid)
+            }
+        }
     }
 
     override fun onDestroy() {

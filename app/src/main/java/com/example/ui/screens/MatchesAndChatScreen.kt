@@ -72,7 +72,8 @@ fun MatchesAndChatScreen(
     onNavigateToPublicProfile: (String) -> Unit,
     initialPartnerUid: String? = null,
     onClearInitialPartner: () -> Unit = {},
-    onChatActiveChanged: (Boolean) -> Unit = {}
+    onChatActiveChanged: (Boolean) -> Unit = {},
+    onActiveMatchChanged: (String?) -> Unit = {}
 ) {
     val palette = BondlyTheme.colors
     val coroutineScope = rememberCoroutineScope()
@@ -87,11 +88,15 @@ fun MatchesAndChatScreen(
     var isTrustedAdmin by remember(currentUserId) { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
 
-    LaunchedEffect(selectedMatch != null) {
+    LaunchedEffect(selectedMatch?.id) {
         onChatActiveChanged(selectedMatch != null)
+        onActiveMatchChanged(selectedMatch?.id)
     }
     DisposableEffect(Unit) {
-        onDispose { onChatActiveChanged(false) }
+        onDispose {
+            onChatActiveChanged(false)
+            onActiveMatchChanged(null)
+        }
     }
 
     LaunchedEffect(currentUserId) {

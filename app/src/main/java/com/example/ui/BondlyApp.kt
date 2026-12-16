@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.Manifest
+import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,10 +28,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.NotificationPayload
+import com.example.data.model.CallSession
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
+import com.example.service.BondlyNotificationManager
 import com.example.ui.components.IncomingCallDialog
 import com.example.ui.components.NoInternetScreen
 import com.example.ui.components.PrimaryButton
@@ -40,9 +44,14 @@ import com.example.ui.viewmodel.AppAuthState
 import com.example.ui.viewmodel.AuthViewModel
 import com.example.ui.viewmodel.BondlySessionUiViewModel
 import com.example.ui.viewmodel.OnboardingViewModel
+import com.example.util.AppLifecycleStateTracker
+import com.example.util.ForegroundNotificationPolicy
 import com.example.util.NetworkConnectivityManager
+import com.example.util.NotificationDeduplicator
 import com.example.util.UserLevelManager
+import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 
 @Composable
 fun BondlyApp(
@@ -162,6 +171,16 @@ fun BondlyApp(
                 else -> ""
             }
             val onboardingInitialProfile = (state as? AppAuthState.AuthenticatedProfileIncomplete)?.profile
+            LaunchedEffect(onboardingUserId, isOnline) {
+                if (onboardingUserId.isNotBlank() && isOnline) {
+                    try {
+                        val token = FirebaseMessaging.getInstance().token.await()
+                        if (!token.isNullOrBlank()) {
+                            repository.registerFcmToken(token)
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
             key(onboardingUserId) {
                 OnboardingProfileScreen(
                     currentUserId = onboardingUserId,
@@ -248,36 +267,89 @@ private fun AuthenticatedAppContent(
         }
     }
 
-    // Sync FCM Token
-    LaunchedEffect(currentUserId) {
-        try {
-            com.google.firebase.messaging.FirebaseMessaging.getInstance().token
-                .addOnSuccessListener { token ->
-                    coroutineScope.launch {
-                        repository.registerFcmToken(token)
-                    }
+    // Sync FCM Token on session start and reconnect
+    LaunchedEffect(currentUserId, isOnline) {
+        if (currentUserId.isNotEmpty() && isOnline) {
+            try {
+                val token = FirebaseMessaging.getInstance().token.await()
+                if (!token.isNullOrBlank()) {
+                    repository.registerFcmToken(token)
                 }
-        } catch (_: Exception) {}
+            } catch (_: Exception) {}
+        }
     }
 
-    // Real-time live incoming notification listener for system tray alerts
+    val isAppInForeground by AppLifecycleStateTracker.isAppInForeground.collectAsState()
+    val currentScreen by sessionUiViewModel.currentScreen.collectAsState()
+    val selectedTab by sessionUiViewModel.selectedTab.collectAsState()
+    val pendingChatPartnerUid by sessionUiViewModel.pendingChatPartnerUid.collectAsState()
+    var isInActiveChat by remember(currentUserId) { mutableStateOf(false) }
+    var activeChatMatchId by remember(currentUserId) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(currentScreen, selectedTab) {
+        if (currentScreen != Screen.Main || selectedTab != 1) {
+            isInActiveChat = false
+            activeChatMatchId = null
+        }
+    }
+
+    LaunchedEffect(activeChatMatchId) {
+        AppLifecycleStateTracker.setActiveChat(activeChatMatchId)
+    }
+
+    LaunchedEffect(currentScreen, selectedTab) {
+        val callScreen = currentScreen as? Screen.Call
+        AppLifecycleStateTracker.setCallScreenState(callScreen != null, callScreen?.callId)
+        AppLifecycleStateTracker.setInAlertsScreen(currentScreen == Screen.Main && selectedTab == 2)
+        if (callScreen != null && callScreen.callId.isNotBlank()) {
+            BondlyNotificationManager.cancelCallNotification(context, callScreen.callId)
+        }
+    }
+
+    // Helper for deduplicated, foreground-aware notification processing
+    fun handleIncomingNotificationItem(
+        notif: com.example.data.model.NotificationItem,
+        markDeliveredAction: () -> Unit
+    ) {
+        val notifId = notif.id.trim()
+        val dedupKey = notifId.ifBlank { "${notif.type}_${notif.targetId}" }
+        val isNew = NotificationDeduplicator.markIfNew(context, currentUserId, dedupKey)
+        val shouldPost = ForegroundNotificationPolicy.shouldPostSystemNotification(
+            isAppInForeground = AppLifecycleStateTracker.isAppInForeground.value,
+            type = notif.type,
+            targetId = notif.targetId,
+            activeChatMatchId = AppLifecycleStateTracker.activeChatMatchId.value,
+            isOnCallScreen = AppLifecycleStateTracker.isOnCallScreen.value,
+            activeCallId = AppLifecycleStateTracker.activeCallId.value
+        )
+        if (isNew && shouldPost) {
+            BondlyNotificationManager.showSystemNotification(
+                context = context,
+                title = notif.title,
+                message = notif.message,
+                type = notif.type,
+                targetId = notif.targetId,
+                senderName = notif.senderName,
+                notificationIdKey = dedupKey,
+                notificationDocId = notifId
+            )
+        }
+        if (notifId.isNotBlank()) {
+            markDeliveredAction()
+        }
+    }
+
+    // Real-time live incoming notification listener (suppresses tray duplicates while active in foreground)
     LaunchedEffect(currentUserId) {
         if (currentUserId.isNotEmpty()) {
-            com.example.service.BondlyNotificationManager.createNotificationChannels(context)
+            BondlyNotificationManager.createNotificationChannels(context)
             try {
                 repository.observeLiveIncomingNotifications(currentUserId).collect { notif ->
                     try {
-                        com.example.service.BondlyNotificationManager.showSystemNotification(
-                            context = context,
-                            title = notif.title,
-                            message = notif.message,
-                            type = notif.type,
-                            targetId = notif.targetId,
-                            senderName = notif.senderName,
-                            notificationIdKey = notif.id
-                        )
-                        if (notif.id.isNotBlank()) {
-                            repository.markNotificationAsDelivered(notif.id, currentUserId)
+                        handleIncomingNotificationItem(notif) {
+                            coroutineScope.launch {
+                                repository.markNotificationAsDelivered(notif.id, currentUserId)
+                            }
                         }
                     } catch (itemErr: Exception) {
                         android.util.Log.e(
@@ -289,6 +361,20 @@ private fun AuthenticatedAppContent(
                 }
             } catch (e: Exception) {
                 android.util.Log.e("BondlyApp", "Live notification listener error: ${e.message}", e)
+            }
+        }
+    }
+
+    // Offline recovery sync when connectivity returns or app resumes to foreground
+    LaunchedEffect(currentUserId, isOnline, isAppInForeground) {
+        if (currentUserId.isNotEmpty() && isOnline) {
+            val missed = repository.syncUndeliveredNotificationsOnReconnect(currentUserId)
+            for (item in missed) {
+                handleIncomingNotificationItem(item) {
+                    coroutineScope.launch {
+                        repository.markNotificationAsDelivered(item.id, currentUserId)
+                    }
+                }
             }
         }
     }
@@ -316,6 +402,16 @@ private fun AuthenticatedAppContent(
         pendingRequestsForBadges.distinctBy { it.senderId.ifBlank { it.id } }.size
     }
 
+    var previousRingingCallId by remember(currentUserId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(incomingCall?.callId) {
+        val prev = previousRingingCallId
+        val next = incomingCall?.callId
+        if (!prev.isNullOrBlank() && prev != next) {
+            BondlyNotificationManager.cancelCallNotification(context, prev)
+        }
+        previousRingingCallId = next
+    }
+
     var isCurrentAdmin by remember(currentUserId) { mutableStateOf(false) }
     LaunchedEffect(currentUserId) {
         if (currentUserId.isNotEmpty()) {
@@ -323,41 +419,134 @@ private fun AuthenticatedAppContent(
         }
     }
 
-    // Real-time online presence
-    DisposableEffect(currentUserId, isOnline) {
-        if (isOnline && currentUserId.isNotEmpty()) {
-            coroutineScope.launch {
-                repository.setUserOnline(true)
-            }
-        }
+    // Real-time lifecycle-driven online & foreground/background presence
+    LaunchedEffect(currentUserId, isOnline, isAppInForeground, activeChatMatchId) {
+        if (currentUserId.isEmpty() || !isOnline) return@LaunchedEffect
+        repository.updatePresenceState(
+            isOnline = isAppInForeground,
+            appState = if (isAppInForeground) "foreground" else "background",
+            activeChatMatchId = if (isAppInForeground) activeChatMatchId.orEmpty() else ""
+        )
+    }
+
+    DisposableEffect(currentUserId) {
         onDispose {
+            AppLifecycleStateTracker.setActiveChat(null)
+            AppLifecycleStateTracker.setCallScreenState(false, null)
             if (currentUserId.isNotEmpty()) {
                 coroutineScope.launch {
-                    repository.setUserOnline(false)
+                    repository.updatePresenceState(
+                        isOnline = false,
+                        appState = "background",
+                        activeChatMatchId = ""
+                    )
                 }
             }
         }
     }
 
-    LaunchedEffect(currentUserId, isOnline) {
-        while (isOnline && currentUserId.isNotEmpty()) {
+    LaunchedEffect(currentUserId, isOnline, isAppInForeground) {
+        while (isOnline && isAppInForeground && currentUserId.isNotEmpty()) {
             kotlinx.coroutines.delay(45_000L)
-            repository.setUserOnline(true)
+            repository.updatePresenceState(
+                isOnline = true,
+                appState = "foreground",
+                activeChatMatchId = activeChatMatchId.orEmpty()
+            )
         }
     }
-
-    val currentScreen by sessionUiViewModel.currentScreen.collectAsState()
-    val selectedTab by sessionUiViewModel.selectedTab.collectAsState()
-    val pendingChatPartnerUid by sessionUiViewModel.pendingChatPartnerUid.collectAsState()
 
     fun navigateTo(screen: Screen) {
         sessionUiViewModel.navigateTo(screen)
     }
 
+    var pendingIncomingAcceptCall by remember { mutableStateOf<CallSession?>(null) }
+    val incomingAnswerPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val session = pendingIncomingAcceptCall
+        pendingIncomingAcceptCall = null
+        val audioOk = permissions[Manifest.permission.RECORD_AUDIO] == true
+        val videoOk = if (session?.callType == "video") permissions[Manifest.permission.CAMERA] == true else true
+        if (audioOk && videoOk && session != null) {
+            coroutineScope.launch {
+                repository.updateCallStatus(session.callId, "active")
+                navigateTo(
+                    Screen.Call(
+                        callId = session.callId,
+                        targetUid = session.callerUid,
+                        targetName = session.callerName,
+                        isVideo = session.callType == "video",
+                        isIncoming = true,
+                        targetPhoto = session.callerPhotoUrl
+                    )
+                )
+            }
+        } else {
+            Toast.makeText(context, "Microphone/camera permissions are required to answer this call.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     // Automatic Notification Tap Navigation handler
     LaunchedEffect(incomingNotification) {
         val payload = incomingNotification ?: return@LaunchedEffect
-        when (payload.type) {
+        if (payload.notificationDocId.isNotBlank()) {
+            coroutineScope.launch {
+                repository.markNotificationAsRead(payload.notificationDocId)
+            }
+        }
+        when (payload.type.lowercase()) {
+            "voice_call", "video_call", "call" -> {
+                if (payload.targetId.isNotBlank()) {
+                    BondlyNotificationManager.cancelCallNotification(context, payload.targetId)
+                    val session = repository.getCallSession(payload.targetId)
+                    if (session == null || session.status !in listOf("ringing", "active", "accepted")) {
+                        Toast.makeText(context, "This call has already ended.", Toast.LENGTH_SHORT).show()
+                    } else if (payload.callAction == "accept") {
+                        val isVideo = session.callType == "video" || payload.callType == "video"
+                        val hasAudio = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        val hasCam = !isVideo || ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.CAMERA
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasAudio && hasCam) {
+                            repository.updateCallStatus(session.callId, "active")
+                            navigateTo(
+                                Screen.Call(
+                                    callId = session.callId,
+                                    targetUid = session.callerUid,
+                                    targetName = session.callerName.ifBlank { payload.senderName },
+                                    isVideo = isVideo,
+                                    isIncoming = true,
+                                    targetPhoto = session.callerPhotoUrl
+                                )
+                            )
+                        } else {
+                            pendingIncomingAcceptCall = session
+                            val perms = if (isVideo) {
+                                arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+                            } else {
+                                arrayOf(Manifest.permission.RECORD_AUDIO)
+                            }
+                            incomingAnswerPermissionLauncher.launch(perms)
+                        }
+                    } else if (session.status in listOf("active", "accepted")) {
+                        navigateTo(
+                            Screen.Call(
+                                callId = session.callId,
+                                targetUid = session.callerUid,
+                                targetName = session.callerName.ifBlank { payload.senderName },
+                                isVideo = session.callType == "video",
+                                isIncoming = true,
+                                targetPhoto = session.callerPhotoUrl
+                            )
+                        )
+                    }
+                }
+            }
             "match_request", "profile" -> {
                 if (payload.targetId.isNotBlank()) {
                     navigateTo(Screen.PublicProfile(payload.targetId))
@@ -376,6 +565,9 @@ private fun AuthenticatedAppContent(
                     sessionUiViewModel.setPendingChatPartner(payload.targetId)
                 }
                 sessionUiViewModel.resetToMainTab(1)
+            }
+            "welcome" -> {
+                sessionUiViewModel.resetToMainTab(0)
             }
             "admin_announcement", "announcement", "system", "match_rejected" -> {
                 sessionUiViewModel.resetToMainTab(2)
@@ -475,6 +667,7 @@ private fun AuthenticatedAppContent(
         IncomingCallDialog(
             call = call,
             onAccept = {
+                BondlyNotificationManager.cancelCallNotification(context, call.callId)
                 coroutineScope.launch {
                     repository.updateCallStatus(call.callId, "active")
                     navigateTo(
@@ -490,18 +683,12 @@ private fun AuthenticatedAppContent(
                 }
             },
             onDecline = {
+                BondlyNotificationManager.cancelCallNotification(context, call.callId)
                 coroutineScope.launch {
                     repository.updateCallStatus(call.callId, "rejected")
                 }
             }
         )
-    }
-
-    var isInActiveChat by remember(currentUserId) { mutableStateOf(false) }
-    LaunchedEffect(currentScreen, selectedTab) {
-        if (currentScreen != Screen.Main || selectedTab != 1) {
-            isInActiveChat = false
-        }
     }
 
     val showBottomBar = currentScreen == Screen.Main && !isInActiveChat
@@ -681,7 +868,8 @@ private fun AuthenticatedAppContent(
                             },
                             initialPartnerUid = pendingChatPartnerUid,
                             onClearInitialPartner = { sessionUiViewModel.setPendingChatPartner(null) },
-                            onChatActiveChanged = { active -> isInActiveChat = active }
+                            onChatActiveChanged = { active -> isInActiveChat = active },
+                            onActiveMatchChanged = { matchId -> activeChatMatchId = matchId }
                         )
                         2 -> NotificationsScreen(
                             currentUserId = currentUserId,

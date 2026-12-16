@@ -9,8 +9,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.model.ProfileResolutionResult
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
+import com.example.service.BondlyNotificationManager
+import com.example.util.AppLifecycleStateTracker
 import com.example.util.BondlyErrorClassifier
 import com.example.util.NetworkConnectivityManager
+import com.example.util.NotificationDeduplicator
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
@@ -66,6 +69,8 @@ class AuthViewModel(
     private var resolvingUid: String? = null
     private var resolvedUid: String? = null
     private var isProfileAlreadyCompleted: Boolean = false
+    @Volatile
+    private var isSigningOut: Boolean = false
 
     init {
         listenToAuthChanges()
@@ -73,6 +78,7 @@ class AuthViewModel(
 
     private fun listenToAuthChanges() {
         val listener = FirebaseAuth.AuthStateListener { auth ->
+            if (isSigningOut) return@AuthStateListener
             val user = auth.currentUser
             currentFirebaseUser = user
             if (user == null) {
@@ -266,21 +272,43 @@ class AuthViewModel(
     }
 
     fun signOut(context: Context? = null) {
+        val signingOutUid = currentFirebaseUser?.uid ?: Firebase.auth.currentUser?.uid ?: ""
+        isSigningOut = true
         isProfileAlreadyCompleted = false
         resolvingUid = null
         resolvedUid = null
         cleanupResolution()
-        repository.signOut()
+        AppLifecycleStateTracker.setActiveChat(null)
+        AppLifecycleStateTracker.setCallScreenState(false, null)
         currentFirebaseUser = null
         _authState.value = AppAuthState.Unauthenticated
 
-        if (context != null) {
-            val appCtx = context.applicationContext
-            viewModelScope.launch {
-                try {
-                    CredentialManager.create(appCtx).clearCredentialState(ClearCredentialStateRequest())
-                } catch (e: Exception) {
-                    Log.w(TAG, "Credential state clear skipped: ${e.message}")
+        viewModelScope.launch {
+            try {
+                withTimeoutOrNull(2_000L) {
+                    repository.unregisterCurrentFcmToken()
+                    repository.updatePresenceState(
+                        isOnline = false,
+                        appState = "background",
+                        activeChatMatchId = ""
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Pre-signout token/presence cleanup failed cleanly: ${e.message}")
+            } finally {
+                repository.signOut()
+                isSigningOut = false
+                if (context != null) {
+                    val appCtx = context.applicationContext ?: context
+                    if (signingOutUid.isNotEmpty()) {
+                        NotificationDeduplicator.clearForUser(appCtx, signingOutUid)
+                    }
+                    BondlyNotificationManager.cancelAllNotifications(appCtx)
+                    try {
+                        CredentialManager.create(appCtx).clearCredentialState(ClearCredentialStateRequest())
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Credential state clear skipped: ${e.message}")
+                    }
                 }
             }
         }

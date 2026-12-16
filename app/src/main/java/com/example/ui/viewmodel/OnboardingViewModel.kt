@@ -413,11 +413,11 @@ class OnboardingViewModel(
         mutateAndPersist { it.copy(birthYear = digits, errorMessage = null) }
     }
 
-    fun updateBirthDate(month: String, day: String, year: String) {
+    fun updateBirthDate(day: String, month: String, year: String) {
         mutateAndPersist {
             it.copy(
-                birthMonth = month.filter { c -> c.isDigit() }.take(2),
                 birthDay = day.filter { c -> c.isDigit() }.take(2),
+                birthMonth = month.filter { c -> c.isDigit() }.take(2),
                 birthYear = year.filter { c -> c.isDigit() }.take(4),
                 errorMessage = null
             )

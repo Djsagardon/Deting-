@@ -14,7 +14,7 @@
  * 8. FCM Push Dispatch Triggers (onNotificationCreated, onChatMessageCreated, onAdminBroadcastCreated)
  */
 
-const { onDocumentCreated, onDocumentWritten } = require("firebase-functions/v2/firestore");
+const { onDocumentCreated, onDocumentUpdated, onDocumentWritten } = require("firebase-functions/v2/firestore");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { logger } = require("firebase-functions");
 const admin = require("firebase-admin");
@@ -1930,10 +1930,11 @@ exports.onUserDocumentWritten = onDocumentWritten("users/{userId}", async (event
 // =============================================================================
 
 function resolveChannelId(type) {
-  switch (type) {
+  switch (String(type || "").trim().toLowerCase()) {
     case "call":
     case "voice_call":
     case "video_call":
+    case "call_cancel":
       return "bondly_calls_channel";
     case "match":
     case "match_request":
@@ -1944,15 +1945,113 @@ function resolveChannelId(type) {
     case "message":
       return "bondly_messages_channel";
     case "admin_announcement":
+      return "bondly_announcements_channel";
     case "system":
     case "safety":
+    case "welcome":
     default:
       return "bondly_general_channel";
   }
 }
 
-async function sendPushToUser(userId, payload) {
-  const userRef = db.collection("users").doc(userId);
+const FOREGROUND_STALE_WINDOW_MS = 75 * 1000;
+
+function isCallNotificationType(type) {
+  return ["call", "voice_call", "video_call"].includes(String(type || "").trim().toLowerCase());
+}
+
+function isUserActivelyInForeground(userData = {}, nowMs = Date.now()) {
+  if (!userData || userData.appState !== "foreground" || userData.isOnline !== true) {
+    return false;
+  }
+  const lastActiveMs = toEpochMillis(userData.lastActiveAt);
+  if (!lastActiveMs) return false;
+  return nowMs - lastActiveMs >= 0 && nowMs - lastActiveMs < FOREGROUND_STALE_WINDOW_MS;
+}
+
+function shouldSuppressPushForForegroundUser(userData = {}, payload = {}, nowMs = Date.now()) {
+  const normType = String(payload.type || "").trim().toLowerCase();
+  if (isCallNotificationType(normType) || normType === "call_cancel") {
+    return false;
+  }
+  if (!isUserActivelyInForeground(userData, nowMs)) {
+    return false;
+  }
+  if ((normType === "chat" || normType === "message") && payload.targetId) {
+    return String(userData.activeChatMatchId || "").trim() === String(payload.targetId || "").trim();
+  }
+  return false;
+}
+
+function buildOrdinaryAndroidPushConfig(payload = {}) {
+  const channelId = resolveChannelId(payload.type);
+  const notificationConfig = {
+    channelId,
+    sound: "default",
+    priority: ["match_request", "admin_announcement", "chat", "message"].includes(
+      String(payload.type || "").trim().toLowerCase()
+    )
+      ? "high"
+      : "default",
+  };
+  if (payload.notificationId) {
+    notificationConfig.tag = String(payload.notificationId).slice(0, 128);
+  }
+  return {
+    priority: "high",
+    ttl: 86_400_000,
+    notification: notificationConfig,
+  };
+}
+
+function buildCallDataOnlyMulticastMessage(tokens, payload = {}) {
+  return {
+    tokens,
+    data: {
+      type: String(payload.type || "voice_call"),
+      title: String(payload.title || "Incoming Call").slice(0, 160),
+      body: String(payload.body || payload.message || "Incoming call on Bondly").slice(0, 500),
+      targetId: String(payload.targetId || payload.callId || ""),
+      callId: String(payload.callId || payload.targetId || ""),
+      callerUid: String(payload.callerUid || ""),
+      callerName: String(payload.callerName || payload.senderName || "Caller").slice(0, 100),
+      callerPhotoUrl: String(payload.callerPhotoUrl || "").slice(0, 1000),
+      callType: String(payload.callType || (payload.type === "video_call" ? "video" : "voice")),
+      senderName: String(payload.senderName || payload.callerName || "Caller").slice(0, 100),
+      senderId: String(payload.senderId || payload.callerUid || ""),
+      recipientUid: String(payload.recipientUid || ""),
+      notificationId: String(payload.notificationId || ""),
+      createdAtMs: String(payload.createdAtMs || Date.now()),
+    },
+    android: {
+      priority: "high",
+      ttl: 45_000,
+    },
+  };
+}
+
+async function pruneInvalidTokens(userRef, tokens, response) {
+  const staleTokens = [];
+  response.responses.forEach((res, idx) => {
+    if (!res.success) {
+      const code = res.error?.code || "";
+      if (
+        code === "messaging/registration-token-not-registered" ||
+        code === "messaging/invalid-registration-token"
+      ) {
+        staleTokens.push(tokens[idx]);
+      }
+    }
+  });
+  if (staleTokens.length > 0) {
+    await userRef.update({
+      fcmTokens: admin.firestore.FieldValue.arrayRemove(...staleTokens),
+    }).catch(() => {});
+  }
+}
+
+async function sendCallDataPush(recipientUid, payload) {
+  const userRef = db.collection("users").doc(recipientUid);
   const userSnap = await userRef.get();
   if (!userSnap.exists) return { successCount: 0, failureCount: 0 };
 
@@ -1965,8 +2064,47 @@ async function sendPushToUser(userId, payload) {
   const tokens = [...new Set(rawTokens.filter((t) => typeof t === "string" && t.trim().length > 0))];
   if (tokens.length === 0) return { successCount: 0, failureCount: 0 };
 
-  const channelId = resolveChannelId(payload.type);
-  const isCall = ["call", "voice_call", "video_call"].includes(payload.type);
+  const multicastMessage = buildCallDataOnlyMulticastMessage(tokens, {
+    ...payload,
+    recipientUid,
+  });
+
+  const response = await messaging.sendEachForMulticast(multicastMessage);
+  await pruneInvalidTokens(userRef, tokens, response);
+
+  return {
+    successCount: response.successCount,
+    failureCount: response.failureCount,
+  };
+}
+
+async function sendPushToUser(userId, payload) {
+  const userRef = db.collection("users").doc(userId);
+  const userSnap = await userRef.get();
+  if (!userSnap.exists) return { successCount: 0, failureCount: 0, suppressedForeground: false };
+
+  const userData = userSnap.data() || {};
+  if (userData.accountStatus && userData.accountStatus !== "active") {
+    return { successCount: 0, failureCount: 0, suppressedForeground: false };
+  }
+
+  if (shouldSuppressPushForForegroundUser(userData, payload)) {
+    return { successCount: 0, failureCount: 0, suppressedForeground: true };
+  }
+
+  const rawTokens = Array.isArray(userData.fcmTokens) ? userData.fcmTokens : [];
+  const tokens = [...new Set(rawTokens.filter((t) => typeof t === "string" && t.trim().length > 0))];
+  if (tokens.length === 0) return { successCount: 0, failureCount: 0, suppressedForeground: false };
+
+  if (isCallNotificationType(payload.type)) {
+    const callRes = await sendCallDataPush(userId, {
+      ...payload,
+      callId: payload.callId || payload.targetId,
+      callType: payload.type === "video_call" ? "video" : "voice",
+      callerName: payload.senderName,
+    });
+    return { ...callRes, suppressedForeground: false };
+  }
 
   const multicastMessage = {
     tokens,
@@ -1981,44 +2119,150 @@ async function sendPushToUser(userId, payload) {
       targetId: String(payload.targetId || ""),
       notificationId: String(payload.notificationId || ""),
       senderName: String(payload.senderName || ""),
+      senderId: String(payload.senderId || ""),
+      recipientUid: String(userId),
     },
-    android: {
-      priority: "high",
-      ttl: isCall ? 45_000 : 86_400_000,
-      notification: {
-        channelId,
-        sound: "default",
-        priority: isCall ? "max" : "high",
-      },
-    },
+    android: buildOrdinaryAndroidPushConfig(payload),
   };
 
   const response = await messaging.sendEachForMulticast(multicastMessage);
-
-  const staleTokens = [];
-  response.responses.forEach((res, idx) => {
-    if (!res.success) {
-      const code = res.error?.code || "";
-      if (
-        code === "messaging/registration-token-not-registered" ||
-        code === "messaging/invalid-registration-token"
-      ) {
-        staleTokens.push(tokens[idx]);
-      }
-    }
-  });
-
-  if (staleTokens.length > 0) {
-    await userRef.update({
-      fcmTokens: admin.firestore.FieldValue.arrayRemove(...staleTokens),
-    });
-  }
+  await pruneInvalidTokens(userRef, tokens, response);
 
   return {
     successCount: response.successCount,
     failureCount: response.failureCount,
+    suppressedForeground: false,
   };
 }
+
+exports.onCallSessionCreated = onDocumentCreated(
+  "calls/{callId}",
+  async (event) => {
+    const snap = event.data;
+    if (!snap) return;
+
+    const { callId } = event.params;
+    const callData = snap.data() || {};
+    const callerUid = String(callData.callerUid || "").trim();
+    const receiverUid = String(callData.receiverUid || "").trim();
+    if (!callerUid || !receiverUid || callerUid === receiverUid) return;
+    if (callData.status && callData.status !== "ringing") return;
+    if (await isBlockedPair(callerUid, receiverUid)) return;
+
+    try {
+      const shouldDispatch = await db.runTransaction(async (tx) => {
+        const freshSnap = await tx.get(snap.ref);
+        if (!freshSnap.exists) return false;
+        const fresh = freshSnap.data() || {};
+        if (fresh.callPushDispatched === true || fresh.status !== "ringing") {
+          return false;
+        }
+        tx.update(snap.ref, { callPushDispatched: true });
+        return true;
+      });
+      if (!shouldDispatch) return;
+
+      const isVideo = callData.callType === "video";
+      const notifId = `call_${callId}`;
+      const callerName = String(callData.callerName || "Someone").trim() || "Someone";
+      const title = isVideo ? "Incoming Video Call" : "Incoming Voice Call";
+      const body = `${callerName} is calling you...`;
+      const notifType = isVideo ? "video_call" : "voice_call";
+
+      const notifRef = db.collection("users").doc(receiverUid).collection("notifications").doc(notifId);
+      const pushRes = await sendCallDataPush(receiverUid, {
+        type: notifType,
+        title,
+        body,
+        targetId: callId,
+        callId,
+        callerUid,
+        callerName,
+        callerPhotoUrl: String(callData.callerPhotoUrl || ""),
+        callType: isVideo ? "video" : "voice",
+        notificationId: notifId,
+      });
+
+      await db.runTransaction(async (tx) => {
+        const existingNotif = await tx.get(notifRef);
+        if (!existingNotif.exists) {
+          tx.set(notifRef, {
+            id: notifId,
+            userId: receiverUid,
+            title,
+            message: body,
+            type: notifType,
+            targetId: callId,
+            senderName: callerName,
+            senderPhotoUrl: String(callData.callerPhotoUrl || ""),
+            read: false,
+            delivered: false,
+            deliveryStatus: pushRes.successCount > 0 ? "queued" : "saved",
+            pushDispatched: true,
+            ...buildNotificationLifecycleFields(notifType),
+            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+        } else {
+          tx.set(
+            notifRef,
+            {
+              pushDispatched: true,
+              deliveryStatus: pushRes.successCount > 0 ? "queued" : (existingNotif.data()?.deliveryStatus || "saved"),
+            },
+            { merge: true }
+          );
+        }
+      });
+    } catch (err) {
+      logger.error("onCallSessionCreated failed", { callId, err: err.message });
+    }
+  }
+);
+
+exports.onCallSessionUpdated = onDocumentUpdated(
+  "calls/{callId}",
+  async (event) => {
+    const before = event.data?.before?.data();
+    const after = event.data?.after?.data();
+    if (!before || !after) return;
+
+    const { callId } = event.params;
+    if (before.status === "ringing" && after.status !== "ringing") {
+      const receiverUid = String(after.receiverUid || "").trim();
+      const callerUid = String(after.callerUid || "").trim();
+      if (!receiverUid) return;
+
+      try {
+        await sendCallDataPush(receiverUid, {
+          type: "call_cancel",
+          title: "Call Ended",
+          body: "Call status changed",
+          targetId: callId,
+          callId,
+          callerUid,
+          callType: after.callType === "video" ? "video" : "voice",
+          notificationId: `cancel_${callId}`,
+        });
+
+        const notifRef = db.collection("users").doc(receiverUid).collection("notifications").doc(`call_${callId}`);
+        const notifSnap = await notifRef.get();
+        if (notifSnap.exists) {
+          await notifRef.set(
+            {
+              read: true,
+              delivered: true,
+              deliveryStatus: "read",
+              readAt: admin.firestore.FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+      } catch (err) {
+        logger.error("onCallSessionUpdated cancel push failed", { callId, err: err.message });
+      }
+    }
+  }
+);
 
 exports.onNotificationCreated = onDocumentCreated(
   "users/{userId}/notifications/{notificationId}",
@@ -2031,6 +2275,15 @@ exports.onNotificationCreated = onDocumentCreated(
     if (data.pushDispatched === true) return;
 
     try {
+      // Avoid double call push if onCallSessionCreated already dispatched it
+      if (isCallNotificationType(data.type) && data.targetId) {
+        const callSnap = await db.collection("calls").doc(String(data.targetId)).get();
+        if (callSnap.exists && callSnap.data()?.callPushDispatched === true) {
+          await snap.ref.update({ pushDispatched: true });
+          return;
+        }
+      }
+
       const result = await sendPushToUser(userId, {
         notificationId,
         type: data.type || "system",
@@ -2038,13 +2291,13 @@ exports.onNotificationCreated = onDocumentCreated(
         message: data.message || "",
         targetId: data.targetId || "",
         senderName: data.senderName || "",
+        senderId: data.senderId || "",
       });
 
       const updateFields = {
         deliveryStatus: result.successCount > 0 ? "queued" : "saved",
         pushDispatched: true,
       };
-      // Ensure 48h expiresAt is stamped on ordinary notifications (never on match/match_accepted/pending match_request)
       const lifecycle = buildNotificationLifecycleFields(data.type, data.actionStatus);
       if (lifecycle.neverExpires === true && data.neverExpires !== true) {
         updateFields.neverExpires = true;
@@ -2083,7 +2336,7 @@ exports.onChatMessageCreated = onDocumentCreated(
       if (!users.includes(senderId)) return;
 
       const recipientUid = users.find((u) => u && u !== senderId);
-      if (!recipientUid) return;
+      if (!recipientUid || recipientUid === senderId) return;
 
       if (await isBlockedPair(senderId, recipientUid)) return;
 
@@ -2091,16 +2344,58 @@ exports.onChatMessageCreated = onDocumentCreated(
         match.user1Id === senderId
           ? match.user1Name || "New Message"
           : match.user2Name || "New Message";
+      const senderPhoto =
+        match.user1Id === senderId
+          ? match.user1Photo || ""
+          : match.user2Photo || "";
       const preview = msg.text && msg.text.trim().length > 0 ? msg.text.trim() : "Sent a photo";
 
-      await sendPushToUser(recipientUid, {
-        notificationId: messageId,
+      const notifId = `chat_${messageId}`;
+      const notifRef = db.collection("users").doc(recipientUid).collection("notifications").doc(notifId);
+
+      // Persist durable offline inbox record idempotently (pre-marked pushDispatched so onNotificationCreated won't duplicate)
+      const shouldSendPush = await db.runTransaction(async (tx) => {
+        const existing = await tx.get(notifRef);
+        if (existing.exists) {
+          const exData = existing.data() || {};
+          if (exData.pushDispatched === true) return false;
+          tx.set(notifRef, { pushDispatched: true }, { merge: true });
+          return true;
+        }
+        tx.set(notifRef, {
+          id: notifId,
+          userId: recipientUid,
+          title: String(senderName).slice(0, 120),
+          message: String(preview).slice(0, 240),
+          type: "chat",
+          targetId: matchId,
+          senderName: String(senderName).slice(0, 100),
+          senderPhotoUrl: String(senderPhoto).slice(0, 1000),
+          read: false,
+          delivered: false,
+          deliveryStatus: "saved",
+          pushDispatched: true,
+          ...buildNotificationLifecycleFields("chat"),
+          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        return true;
+      });
+
+      if (!shouldSendPush) return;
+
+      const pushRes = await sendPushToUser(recipientUid, {
+        notificationId: notifId,
         type: "chat",
         title: senderName,
         message: preview,
         targetId: matchId,
         senderName,
+        senderId,
       });
+
+      if (pushRes.successCount > 0) {
+        await notifRef.set({ deliveryStatus: "queued" }, { merge: true }).catch(() => {});
+      }
     } catch (err) {
       logger.error("onChatMessageCreated failed", { matchId, messageId, err: err.message });
     }
@@ -2190,13 +2485,15 @@ async function dispatchBroadcast(broadcastRef, broadcastData) {
         title: String(title).slice(0, 160),
         body: String(message).slice(0, 500),
         targetId: broadcastRef.id,
+        notificationId: String(broadcastRef.id),
         senderName: String(adminName),
       },
       android: {
         priority: "high",
         notification: {
-          channelId: "bondly_general_channel",
+          channelId: "bondly_announcements_channel",
           sound: "default",
+          tag: String(broadcastRef.id).slice(0, 128),
         },
       },
     });
@@ -2333,6 +2630,7 @@ exports._helpers = {
   DAILY_DISCOVER_IMPRESSION_LIMIT,
   REJECTION_COOLDOWN_MS,
   NEW_USER_BOOST_WINDOW_MS,
+  FOREGROUND_STALE_WINDOW_MS,
   DECLINED_REQUEST_MESSAGE,
   getAsiaKolkataDateKey,
   normalizeGenderCategory,
@@ -2343,4 +2641,10 @@ exports._helpers = {
   normalizeMemberIdCandidates,
   selectDiscoverBatch,
   sortedMatchId,
+  resolveChannelId,
+  isCallNotificationType,
+  isUserActivelyInForeground,
+  shouldSuppressPushForForegroundUser,
+  buildOrdinaryAndroidPushConfig,
+  buildCallDataOnlyMulticastMessage,
 };
