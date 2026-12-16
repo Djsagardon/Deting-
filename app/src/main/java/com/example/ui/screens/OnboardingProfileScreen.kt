@@ -37,6 +37,7 @@ import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.data.upload.PhotoSlotState
 import com.example.data.upload.ProfilePhotoUploadManager
+import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.SecondaryButton
 import com.example.ui.theme.*
@@ -171,7 +172,7 @@ fun OnboardingProfileScreen(
                         .fillMaxWidth()
                         .background(CharcoalDark)
                         .statusBarsPadding()
-                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                        .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 10.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -205,13 +206,17 @@ fun OnboardingProfileScreen(
             },
             containerColor = CharcoalDark
         ) { innerPadding ->
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.SpaceBetween
+            BondlyScreenContainer(
+                innerPadding = innerPadding,
+                maxWidth = 640.dp,
+                imeAware = true
             ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
                 Box(modifier = Modifier.weight(1f)) {
                     when (currentStep) {
                         1 -> {
@@ -1417,6 +1422,7 @@ fun OnboardingProfileScreen(
                         )
                     }
                 }
+            }
             }
         }
 

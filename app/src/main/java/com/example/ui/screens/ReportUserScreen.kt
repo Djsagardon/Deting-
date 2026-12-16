@@ -19,6 +19,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.repository.BondlyRepository
+import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.components.PrimaryButton
 import com.example.ui.theme.*
 import kotlinx.coroutines.launch
@@ -77,16 +78,16 @@ fun ReportUserScreen(
         },
         containerColor = palette.background
     ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .imePadding()
-                .widthIn(max = 640.dp)
-                .padding(horizontal = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            contentPadding = PaddingValues(vertical = 12.dp)
+        BondlyScreenContainer(
+            innerPadding = innerPadding,
+            maxWidth = 640.dp,
+            imeAware = true
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 24.dp)
+            ) {
             item {
                 Text(
                     text = "Report $targetName",
@@ -297,8 +298,9 @@ fun ReportUserScreen(
                         .fillMaxWidth()
                         .testTag("submit_report_button")
                 )
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(8.dp))
             }
+        }
         }
     }
 }

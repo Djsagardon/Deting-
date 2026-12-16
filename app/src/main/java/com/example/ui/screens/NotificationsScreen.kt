@@ -8,8 +8,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.*
@@ -113,14 +115,18 @@ fun NotificationsScreen(
         }
     }
 
-    Scaffold(
-        topBar = {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.background)
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(palette.background)
                     .statusBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                    .padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -142,38 +148,41 @@ fun NotificationsScreen(
                     )
                 }
             }
-        },
-        containerColor = palette.background
-    ) { innerPadding ->
-        if (pendingNotificationItems.isEmpty() && historyNotifications.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center
-            ) {
-                EmptyState(
-                    title = "All Caught Up",
-                    description = "You'll see new likes, match requests, message alerts, and community announcements here.",
-                    icon = {
-                        Icon(
-                            imageVector = Icons.Filled.NotificationsNone,
-                            contentDescription = null,
-                            tint = palette.brandPrimary,
-                            modifier = Modifier.size(34.dp)
-                        )
-                    }
-                )
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .widthIn(max = 640.dp),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
+
+            if (pendingNotificationItems.isEmpty() && historyNotifications.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    EmptyState(
+                        title = "All Caught Up",
+                        description = "You'll see new likes, match requests, message alerts, and community announcements here.",
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Filled.NotificationsNone,
+                                contentDescription = null,
+                                tint = palette.brandPrimary,
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .widthIn(max = 640.dp)
+                            .fillMaxSize(),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
                 if (pendingNotificationItems.isNotEmpty()) {
                     item(key = "header_pending_requests") {
                         Text(
@@ -335,7 +344,9 @@ fun NotificationsScreen(
                         )
                     }
                 }
+                }
             }
+        }
         }
 
         // Announcement Dialog
@@ -353,6 +364,7 @@ fun NotificationsScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
                             .padding(22.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {

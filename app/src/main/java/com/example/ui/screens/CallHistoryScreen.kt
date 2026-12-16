@@ -21,6 +21,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.repository.BondlyRepository
+import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.components.EmptyState
 import com.example.ui.theme.*
 import java.text.SimpleDateFormat
@@ -63,11 +64,9 @@ fun CallHistoryScreen(
         },
         containerColor = palette.background
     ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            contentAlignment = Alignment.TopCenter
+        BondlyScreenContainer(
+            innerPadding = innerPadding,
+            maxWidth = 640.dp
         ) {
             if (calls.isEmpty()) {
                 Box(
@@ -97,10 +96,8 @@ fun CallHistoryScreen(
                 }
             } else {
                 LazyColumn(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .widthIn(max = 640.dp),
-                    contentPadding = PaddingValues(16.dp),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(calls, key = { it.callId }) { call ->

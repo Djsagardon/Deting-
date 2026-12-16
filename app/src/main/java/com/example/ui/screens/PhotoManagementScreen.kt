@@ -36,6 +36,7 @@ import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.data.upload.PhotoSlotState
 import com.example.data.upload.ProfilePhotoUploadManager
+import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.components.PrimaryButton
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.BondlySessionUiViewModel
@@ -122,12 +123,15 @@ fun PhotoManagementScreen(
         },
         containerColor = palette.background
     ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+        BondlyScreenContainer(
+            innerPadding = innerPadding,
+            maxWidth = 640.dp
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp)
+            ) {
             if (failedSlots.isNotEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -210,6 +214,7 @@ fun PhotoManagementScreen(
                 columns = GridCells.Fixed(2),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
@@ -242,6 +247,7 @@ fun PhotoManagementScreen(
                         onRetryClick = { uploadManager.retrySlot(context, slotIndex, currentUserId) }
                     )
                 }
+            }
             }
         }
     }

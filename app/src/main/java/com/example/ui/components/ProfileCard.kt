@@ -94,19 +94,20 @@ fun ProfileCard(
     ) {
         Card(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .testTag("profile_card_${profile.userId}"),
             shape = RoundedCornerShape(28.dp),
             colors = CardDefaults.cardColors(containerColor = palette.card),
             border = BorderStroke(1.dp, palette.border),
             elevation = CardDefaults.cardElevation(defaultElevation = if (palette.isDark) 2.dp else 6.dp)
         ) {
-            Column {
-                // PHOTO HERO
+            Column(modifier = Modifier.fillMaxSize()) {
+                // PHOTO HERO — expands naturally to utilize available vertical space
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 310.dp, max = 390.dp)
+                        .weight(1f)
+                        .heightIn(min = 220.dp)
                         .clickable {
                             if (photos.size > 1) {
                                 photoIndex = (photoIndex + 1) % photos.size

@@ -71,7 +71,8 @@ fun MatchesAndChatScreen(
     onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit,
     onNavigateToPublicProfile: (String) -> Unit,
     initialPartnerUid: String? = null,
-    onClearInitialPartner: () -> Unit = {}
+    onClearInitialPartner: () -> Unit = {},
+    onChatActiveChanged: (Boolean) -> Unit = {}
 ) {
     val palette = BondlyTheme.colors
     val coroutineScope = rememberCoroutineScope()
@@ -85,6 +86,13 @@ fun MatchesAndChatScreen(
     var actionSheetMatch by remember { mutableStateOf<Match?>(null) }
     var isTrustedAdmin by remember(currentUserId) { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+
+    LaunchedEffect(selectedMatch != null) {
+        onChatActiveChanged(selectedMatch != null)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onChatActiveChanged(false) }
+    }
 
     LaunchedEffect(currentUserId) {
         isTrustedAdmin = repository.checkIsAdmin(currentUserId)
@@ -184,7 +192,7 @@ fun MatchesAndChatScreen(
                 .fillMaxWidth()
                 .statusBarsPadding()
         ) {
-            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
+            Column(modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -265,7 +273,7 @@ fun MatchesAndChatScreen(
                 color = palette.brandPrimary,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(start = 20.dp, top = 4.dp, bottom = 10.dp)
+                modifier = Modifier.padding(start = 20.dp, top = 2.dp, bottom = 8.dp)
             )
 
             LazyRow(
@@ -283,7 +291,7 @@ fun MatchesAndChatScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
             HorizontalDivider(color = palette.border.copy(alpha = 0.7f), thickness = 0.8.dp)
         }
 
@@ -789,8 +797,9 @@ private fun MatchedProfileActionSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(horizontal = 24.dp)
-                .padding(bottom = 28.dp),
+                .padding(bottom = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             MemberCircleAvatar(
@@ -1019,6 +1028,7 @@ fun ActiveChatView(
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = {
@@ -1087,7 +1097,6 @@ fun ActiveChatView(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(inner)
-                .imePadding()
         ) {
             HorizontalDivider(color = palette.border.copy(alpha = 0.7f), thickness = 0.6.dp)
 
@@ -1336,18 +1345,17 @@ fun ActiveChatView(
                 }
             }
 
-            // Message Input Bar
+            // Message Input Bar — respects navigationBars and smoothly lifts with IME without double gap
             Surface(
                 color = palette.surface,
                 shadowElevation = if (palette.isDark) 0.dp else 4.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
                     modifier = Modifier
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .fillMaxWidth(),
+                        .fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedTextField(

@@ -84,7 +84,9 @@ fun BondlyApp(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(palette.background),
+                    .background(palette.background)
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -121,6 +123,8 @@ fun BondlyApp(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(palette.background)
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
                     .padding(24.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -493,9 +497,19 @@ private fun AuthenticatedAppContent(
         )
     }
 
+    var isInActiveChat by remember(currentUserId) { mutableStateOf(false) }
+    LaunchedEffect(currentScreen, selectedTab) {
+        if (currentScreen != Screen.Main || selectedTab != 1) {
+            isInActiveChat = false
+        }
+    }
+
+    val showBottomBar = currentScreen == Screen.Main && !isInActiveChat
+
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
-            if (currentScreen == Screen.Main) {
+            if (showBottomBar) {
                 Column {
                     HorizontalDivider(color = palette.border.copy(alpha = 0.7f), thickness = 0.6.dp)
                     NavigationBar(
@@ -627,8 +641,16 @@ private fun AuthenticatedAppContent(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(if (currentScreen == Screen.Main) innerPadding else PaddingValues(0.dp))
                 .background(palette.background)
+                .then(
+                    if (showBottomBar) {
+                        Modifier
+                            .padding(innerPadding)
+                            .consumeWindowInsets(innerPadding)
+                    } else {
+                        Modifier
+                    }
+                )
         ) {
             when (val screen = currentScreen) {
                 is Screen.Main -> {
@@ -658,7 +680,8 @@ private fun AuthenticatedAppContent(
                                 navigateTo(Screen.PublicProfile(uid))
                             },
                             initialPartnerUid = pendingChatPartnerUid,
-                            onClearInitialPartner = { sessionUiViewModel.setPendingChatPartner(null) }
+                            onClearInitialPartner = { sessionUiViewModel.setPendingChatPartner(null) },
+                            onChatActiveChanged = { active -> isInActiveChat = active }
                         )
                         2 -> NotificationsScreen(
                             currentUserId = currentUserId,

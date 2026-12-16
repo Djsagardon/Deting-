@@ -130,64 +130,63 @@ fun PublicProfileScreen(
         },
         containerColor = palette.background
     ) { innerPadding ->
-        val profile = targetProfile
-        if (profile == null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center
-            ) {
-                if (profileLoadTimedOut) {
-                    EmptyState(
-                        title = "Profile unavailable",
-                        description = "This member profile could not be loaded or is no longer active.",
-                        icon = {
-                            Icon(
-                                imageVector = Icons.Filled.PersonOff,
-                                contentDescription = null,
-                                tint = palette.brandPrimary,
-                                modifier = Modifier.size(34.dp)
-                            )
-                        },
-                        actionButton = {
-                            SecondaryButton(
-                                text = "Go Back",
-                                onClick = onBack,
-                                modifier = Modifier.widthIn(min = 160.dp)
-                            )
-                        }
-                    )
-                } else {
-                    LoadingState(message = "Loading profile...")
+        BondlyScreenContainer(
+            innerPadding = innerPadding,
+            maxWidth = 640.dp
+        ) {
+            val profile = targetProfile
+            if (profile == null) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (profileLoadTimedOut) {
+                        EmptyState(
+                            title = "Profile unavailable",
+                            description = "This member profile could not be loaded or is no longer active.",
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Filled.PersonOff,
+                                    contentDescription = null,
+                                    tint = palette.brandPrimary,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            },
+                            actionButton = {
+                                SecondaryButton(
+                                    text = "Go Back",
+                                    onClick = onBack,
+                                    modifier = Modifier.widthIn(min = 160.dp)
+                                )
+                            }
+                        )
+                    } else {
+                        LoadingState(message = "Loading profile...")
+                    }
                 }
-            }
-        } else {
-            val photos = remember(profile.profilePhotoUrls) {
-                profile.profilePhotoUrls.filter { it.isNotBlank() }
-            }
-            val isGenuineVerified = remember(profile.verificationStatus, profile.isAdmin) {
-                profile.verificationStatus.equals("verified", ignoreCase = true) || profile.isAdmin
-            }
-            var selectedPhotoIndex by remember { mutableIntStateOf(0) }
-            var showFullScreenViewer by remember { mutableStateOf(false) }
+            } else {
+                val photos = remember(profile.profilePhotoUrls) {
+                    profile.profilePhotoUrls.filter { it.isNotBlank() }
+                }
+                val isGenuineVerified = remember(profile.verificationStatus, profile.isAdmin) {
+                    profile.verificationStatus.equals("verified", ignoreCase = true) || profile.isAdmin
+                }
+                var selectedPhotoIndex by remember { mutableIntStateOf(0) }
+                var showFullScreenViewer by remember { mutableStateOf(false) }
 
-            if (showFullScreenViewer && photos.isNotEmpty()) {
-                FullScreenImageViewer(
-                    photoUrls = photos,
-                    initialIndex = selectedPhotoIndex,
-                    onDismiss = { showFullScreenViewer = false }
-                )
-            }
+                if (showFullScreenViewer && photos.isNotEmpty()) {
+                    FullScreenImageViewer(
+                        photoUrls = photos,
+                        initialIndex = selectedPhotoIndex,
+                        onDismiss = { showFullScreenViewer = false }
+                    )
+                }
 
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .widthIn(max = 640.dp),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
                 // Hero Swipeable Photo Gallery
                 item {
                     if (photos.isEmpty()) {
@@ -800,6 +799,7 @@ fun PublicProfileScreen(
                 }
 
                 item { Spacer(modifier = Modifier.height(16.dp)) }
+            }
             }
         }
     }

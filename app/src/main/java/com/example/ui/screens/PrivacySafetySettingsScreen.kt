@@ -3,7 +3,9 @@ package com.example.ui.screens
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
@@ -14,6 +16,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.repository.BondlyRepository
+import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.theme.*
 import kotlinx.coroutines.launch
 
@@ -61,14 +64,17 @@ fun PrivacySafetySettingsScreen(
         },
         containerColor = palette.background
     ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .widthIn(max = 640.dp)
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+        BondlyScreenContainer(
+            innerPadding = innerPadding,
+            maxWidth = 640.dp
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
             Card(
                 shape = RoundedCornerShape(22.dp),
                 colors = CardDefaults.cardColors(containerColor = palette.card),
@@ -175,6 +181,7 @@ fun PrivacySafetySettingsScreen(
                     )
                 }
             }
+        }
         }
     }
 }

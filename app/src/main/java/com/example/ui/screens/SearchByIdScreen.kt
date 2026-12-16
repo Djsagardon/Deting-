@@ -93,14 +93,16 @@ fun SearchByIdScreen(
         },
         containerColor = palette.background
     ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .widthIn(max = 640.dp)
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+        BondlyScreenContainer(
+            innerPadding = innerPadding,
+            maxWidth = 640.dp,
+            imeAware = true
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
             item {
                 Text(
                     text = "Enter an exact Bondly Member ID (e.g. BD979241) to view their public profile and send a match request.",
@@ -524,6 +526,7 @@ fun SearchByIdScreen(
                     }
                 }
             }
+        }
         }
     }
 

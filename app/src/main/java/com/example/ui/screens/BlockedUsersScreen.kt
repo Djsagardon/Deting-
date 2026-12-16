@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.repository.BondlyRepository
+import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.components.EmptyState
 import com.example.ui.theme.*
 import kotlinx.coroutines.launch
@@ -58,30 +59,29 @@ fun BlockedUsersScreen(
         },
         containerColor = palette.background
     ) { innerPadding ->
-        if (blockedIds.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center
-            ) {
-                EmptyState(
-                    title = "No Blocked Members",
-                    description = "When you block accounts, they will appear here and cannot view your profile or contact you.",
-                    icon = {
-                        Icon(Icons.Filled.Block, contentDescription = null, tint = palette.brandPrimary, modifier = Modifier.size(34.dp))
-                    }
-                )
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .widthIn(max = 640.dp),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+        BondlyScreenContainer(
+            innerPadding = innerPadding,
+            maxWidth = 640.dp
+        ) {
+            if (blockedIds.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    EmptyState(
+                        title = "No Blocked Members",
+                        description = "When you block accounts, they will appear here and cannot view your profile or contact you.",
+                        icon = {
+                            Icon(Icons.Filled.Block, contentDescription = null, tint = palette.brandPrimary, modifier = Modifier.size(34.dp))
+                        }
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                 items(blockedIds, key = { it }) { uid ->
                     Card(
                         shape = RoundedCornerShape(18.dp),
@@ -125,6 +125,7 @@ fun BlockedUsersScreen(
                             }
                         }
                     }
+                }
                 }
             }
         }

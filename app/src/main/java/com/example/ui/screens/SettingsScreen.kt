@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
+import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.theme.*
 import com.example.util.BondlyThemeMode
 import com.example.util.ThemePreferenceManager
@@ -82,14 +83,15 @@ fun SettingsScreen(
         },
         containerColor = palette.background
     ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .widthIn(max = 640.dp),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+        BondlyScreenContainer(
+            innerPadding = innerPadding,
+            maxWidth = 640.dp
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
             // Appearance Section (Dark / Light / System Theme Switcher)
             item {
                 SectionHeader("Appearance")
@@ -320,7 +322,8 @@ fun SettingsScreen(
                 }
             }
 
-            item { Spacer(modifier = Modifier.height(16.dp)) }
+            item { Spacer(modifier = Modifier.height(8.dp)) }
+        }
         }
     }
 

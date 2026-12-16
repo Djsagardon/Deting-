@@ -84,7 +84,8 @@ fun AuthScreen(
                 )
             )
             .statusBarsPadding()
-            .navigationBarsPadding(),
+            .navigationBarsPadding()
+            .imePadding(),
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -92,15 +93,15 @@ fun AuthScreen(
                 .widthIn(max = 460.dp)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp, vertical = 28.dp),
+                .padding(horizontal = 24.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
             Box(
                 modifier = Modifier
-                    .size(104.dp)
-                    .clip(RoundedCornerShape(28.dp))
-                    .border(2.dp, BondlyGradient, RoundedCornerShape(28.dp)),
+                    .size(96.dp)
+                    .clip(RoundedCornerShape(26.dp))
+                    .border(2.dp, BondlyGradient, RoundedCornerShape(26.dp)),
                 contentAlignment = Alignment.Center
             ) {
                 Image(
@@ -110,7 +111,7 @@ fun AuthScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             Text(
                 text = "Bondly",
@@ -128,7 +129,7 @@ fun AuthScreen(
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(28.dp))
+            Spacer(modifier = Modifier.height(22.dp))
 
             Card(
                 modifier = Modifier.fillMaxWidth(),

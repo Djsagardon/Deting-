@@ -6,8 +6,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -25,6 +27,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -33,6 +36,37 @@ import com.example.data.model.CallSession
 import com.example.ui.theme.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/**
+ * Shared responsive container for secondary Scaffold content.
+ * Properly applies and consumes Scaffold innerPadding (preventing double navigation bar insets),
+ * optionally adds imePadding() for keyboard-aware forms, and centers content on wide screens.
+ */
+@Composable
+fun BondlyScreenContainer(
+    innerPadding: PaddingValues,
+    modifier: Modifier = Modifier,
+    maxWidth: Dp = 640.dp,
+    imeAware: Boolean = false,
+    contentAlignment: Alignment = Alignment.TopCenter,
+    content: @Composable BoxScope.() -> Unit
+) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(innerPadding)
+            .consumeWindowInsets(innerPadding)
+            .then(if (imeAware) Modifier.imePadding() else Modifier),
+        contentAlignment = contentAlignment
+    ) {
+        Box(
+            modifier = Modifier
+                .widthIn(max = maxWidth)
+                .fillMaxSize(),
+            content = content
+        )
+    }
+}
 
 @Composable
 fun PrimaryButton(
@@ -440,6 +474,7 @@ fun IncomingCallDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {

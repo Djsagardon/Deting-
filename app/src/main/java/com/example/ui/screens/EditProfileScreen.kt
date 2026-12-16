@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.data.repository.BondlyRepository
+import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.components.PrimaryButton
 import com.example.ui.theme.*
 import com.example.util.AllIndianStatesAndUTs
@@ -113,15 +114,16 @@ fun EditProfileScreen(
         },
         containerColor = palette.background
     ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .imePadding()
-                .widthIn(max = 640.dp),
-            contentPadding = PaddingValues(20.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+        BondlyScreenContainer(
+            innerPadding = innerPadding,
+            maxWidth = 640.dp,
+            imeAware = true
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
             item {
                 Text("Full Name", style = MaterialTheme.typography.labelLarge, color = palette.brandPrimary)
                 Spacer(modifier = Modifier.height(6.dp))
@@ -466,6 +468,7 @@ fun EditProfileScreen(
                 )
                 Spacer(modifier = Modifier.height(16.dp))
             }
+        }
         }
     }
 }

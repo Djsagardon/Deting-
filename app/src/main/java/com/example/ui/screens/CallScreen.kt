@@ -273,7 +273,8 @@ fun CallScreen(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(top = 90.dp, end = 20.dp)
+                        .statusBarsPadding()
+                        .padding(top = 76.dp, end = 16.dp)
                         .size(width = 110.dp, height = 150.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .background(CharcoalCard)
@@ -323,13 +324,13 @@ fun CallScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(160.dp)
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(Color.Black.copy(alpha = 0.85f), Color.Transparent)
                         )
                     )
-                    .padding(20.dp)
+                    .statusBarsPadding()
+                    .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 28.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -390,7 +391,9 @@ fun CallScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 24.dp),
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(start = 24.dp, end = 24.dp, bottom = 112.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
@@ -514,7 +517,8 @@ fun CallScreen(
                         startY = 0f
                     )
                 )
-                .padding(bottom = 36.dp, top = 20.dp)
+                .navigationBarsPadding()
+                .padding(bottom = 20.dp, top = 16.dp)
         ) {
             Row(
                 modifier = Modifier

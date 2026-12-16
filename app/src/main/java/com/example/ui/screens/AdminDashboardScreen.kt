@@ -4,11 +4,14 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -28,6 +31,7 @@ import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
 import com.example.data.model.*
 import com.example.data.repository.BondlyRepository
+import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.components.EmptyState
 import com.example.ui.components.ExclusiveAccountBadge
 import com.example.ui.components.PrimaryButton
@@ -98,7 +102,9 @@ fun AdminDashboardScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(CharcoalDark),
+                .background(CharcoalDark)
+                .statusBarsPadding()
+                .navigationBarsPadding(),
             contentAlignment = Alignment.Center
         ) {
             Column(
@@ -156,11 +162,14 @@ fun AdminDashboardScreen(
         },
         containerColor = CharcoalDark
     ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
+        BondlyScreenContainer(
+            innerPadding = innerPadding,
+            maxWidth = 960.dp,
+            imeAware = true
         ) {
+            Column(
+                modifier = Modifier.fillMaxSize()
+            ) {
             val totalUsersDisplay = adminStats?.totalUsers ?: paginatedUsers.size.toLong()
             // Tab Row
             ScrollableTabRow(
@@ -196,8 +205,6 @@ fun AdminDashboardScreen(
                     text = { Text("Reports & Logs", fontWeight = if (selectedTab == 4) FontWeight.Bold else FontWeight.Normal) }
                 )
             }
-
-            Spacer(modifier = Modifier.height(8.dp))
 
             when (selectedTab) {
                 0 -> AdminOverviewTab(
@@ -320,6 +327,7 @@ fun AdminDashboardScreen(
                     }
                 )
             }
+            }
         }
     }
 }
@@ -349,9 +357,8 @@ private fun AdminOverviewTab(
     val activeCalls = stats?.activeCallsCount ?: liveActiveCallsCount.toLong()
 
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
@@ -531,7 +538,11 @@ private fun AdminUserManagementTab(
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(start = 16.dp, end = 16.dp, top = 10.dp)
+    ) {
         // Search Input (Firestore-backed across Member ID, UID, and Display Name)
         OutlinedTextField(
             value = searchQuery,
@@ -574,7 +585,12 @@ private fun AdminUserManagementTab(
         Spacer(modifier = Modifier.height(8.dp))
 
         // Filter chips
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             listOf("All", "active", "suspended", "banned").forEach { status ->
                 FilterChip(
                     selected = statusFilter == status,
@@ -590,10 +606,11 @@ private fun AdminUserManagementTab(
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         LazyColumn(
             modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             items(filteredUsers, key = { it.userId }) { user ->
@@ -741,7 +758,11 @@ private fun AdminUserManagementTab(
                 colors = CardDefaults.cardColors(containerColor = CharcoalCard),
                 border = androidx.compose.foundation.BorderStroke(1.dp, if (actionType == "banned") ErrorRed else Color(0xFFFF9100))
             ) {
-                Column(modifier = Modifier.padding(20.dp)) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(20.dp)
+                ) {
                     Text(
                         text = if (actionType == "banned") "Ban User Account" else "Suspend User Account",
                         fontSize = 17.sp,
@@ -838,7 +859,8 @@ private fun AdminCustomMessageTab(
     }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
@@ -1067,7 +1089,8 @@ private fun AdminTimeAnalyticsTab(
     val mau = sessions.filter { (nowSeconds - (it.endedAt?.seconds ?: 0L)) <= 86400L * 30L }.map { it.userId }.distinct().size
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
@@ -1145,7 +1168,8 @@ private fun AdminReportsAndAuditTab(
     }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
@@ -1158,7 +1182,9 @@ private fun AdminReportsAndAuditTab(
         item {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
             ) {
                 listOf("All", "pending", "under_review", "resolved", "dismissed").forEach { status ->
                     val isSelected = statusFilter == status
