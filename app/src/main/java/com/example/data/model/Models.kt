@@ -22,11 +22,19 @@ data class UserProfile(
     val isMobileVerified: Boolean = false,
     val mobileConfirmationStatus: String = "unconfirmed", // "unconfirmed", "in_app_confirmed", "verified"
     val profilePhotoUrls: List<String> = emptyList(),
+    val primaryPhotoUrl: String = "",
+    val primaryPhotoIndex: Int = 0,
     val totalPhotoCount: Int = 0,
     val datingPreference: String = "Anyone",
     val rulesAccepted: Boolean = false,
     val profileCompleted: Boolean = false,
     val verificationStatus: String = "unverified",
+    val faceVerificationStatus: String = "not_started", // "not_started", "consent_given", "selfie_checked_client", "failed_retryable", "manual_review_requested", "verified"
+    val faceVerificationMethod: String = "",
+    val faceVerificationReason: String = "",
+    val faceVerificationAttempts: Int = 0,
+    val faceVerificationConsentAt: Timestamp? = null,
+    val faceVerificationUpdatedAt: Timestamp? = null,
     val accountStatus: String = "active", // "active", "suspended", "banned"
     val allowCallsFrom: String = "matches",
     val showOnlineStatus: Boolean = true,
@@ -53,6 +61,11 @@ data class UserProfile(
     fun isVisibleOnlineTo(viewerIsAdmin: Boolean = false): Boolean {
         if (!viewerIsAdmin && !showOnlineStatus) return false
         return isCurrentlyOnline
+    }
+    @get:Exclude val effectivePrimaryPhotoUrl: String get() = when {
+        primaryPhotoUrl.isNotBlank() && (profilePhotoUrls.isEmpty() || profilePhotoUrls.contains(primaryPhotoUrl)) -> primaryPhotoUrl
+        profilePhotoUrls.isNotEmpty() -> profilePhotoUrls.first()
+        else -> ""
     }
     @get:Exclude val mobileNumber: String get() = maskedMobileNumber
 }
@@ -100,6 +113,10 @@ data class CallSession(
     val callConnected: Boolean = false,
     val quotaConsumed: Boolean = false,
     val quotaConsumedDateKey: String = "",
+    val callerMicEnabled: Boolean = true,
+    val callerCameraEnabled: Boolean = true,
+    val receiverMicEnabled: Boolean = true,
+    val receiverCameraEnabled: Boolean = true,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val acceptedAt: Timestamp? = null,
     @ServerTimestamp val connectedAt: Timestamp? = null,

@@ -28,10 +28,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.data.model.UserProfile
 import com.example.ui.components.*
 import com.example.ui.theme.*
+import com.example.util.BondlyImageCache
+import com.example.util.BondlyImageTier
+import com.example.util.ShareMessageFormatter
 import com.example.util.UserLevelManager
 
 private data class ProfileCompletionSummary(
@@ -248,6 +250,17 @@ fun ProfileScreen(
                     }
                 } else {
                     val pagerState = rememberPagerState(pageCount = { photos.size })
+                    LaunchedEffect(pagerState.currentPage, photos) {
+                        val nextIdx = pagerState.currentPage + 1
+                        if (nextIdx in photos.indices) {
+                            BondlyImageCache.preloadThumbnails(
+                                context = context,
+                                urls = listOf(photos[nextIdx]),
+                                tier = BondlyImageTier.PROFILE_HERO,
+                                maxCount = 1
+                            )
+                        }
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -267,10 +280,12 @@ fun ProfileScreen(
                                         showFullScreenViewer = true
                                     }
                             ) {
-                                AsyncImage(
+                                BondlyNetworkImage(
                                     model = photos[page],
                                     contentDescription = "Profile photo ${page + 1} of ${photos.size}",
+                                    tier = BondlyImageTier.PROFILE_HERO,
                                     contentScale = ContentScale.Crop,
+                                    showRetryOnError = true,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
@@ -458,7 +473,7 @@ fun ProfileScreen(
                                     if (memberId.isNotEmpty()) {
                                         val shareIntent = Intent().apply {
                                             action = Intent.ACTION_SEND
-                                            putExtra(Intent.EXTRA_TEXT, "Connect with me on Bondly! My Member ID is $memberId.")
+                                            putExtra(Intent.EXTRA_TEXT, ShareMessageFormatter.formatMemberIdInvite(memberId))
                                             type = "text/plain"
                                         }
                                         context.startActivity(Intent.createChooser(shareIntent, "Share Member ID"))

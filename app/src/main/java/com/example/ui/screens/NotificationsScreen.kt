@@ -28,12 +28,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
-import coil.compose.AsyncImage
 import com.example.data.model.NotificationItem
 import com.example.data.repository.BondlyRepository
+import com.example.ui.components.BondlyNetworkImage
 import com.example.ui.components.EmptyState
 import com.example.ui.components.PrimaryButton
 import com.example.ui.theme.*
+import com.example.util.BondlyImageTier
 import com.example.util.NotificationExpirationPolicy
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -462,32 +463,34 @@ private fun NotificationCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (item.senderPhotoUrl.isNotEmpty()) {
-                    AsyncImage(
-                        model = item.senderPhotoUrl,
-                        contentDescription = item.senderName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .border(1.5.dp, palette.brandPrimary, CircleShape)
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(iconColor.copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = null,
-                            tint = iconColor,
-                            modifier = Modifier.size(24.dp)
+                BondlyNetworkImage(
+                    model = item.senderPhotoUrl,
+                    contentDescription = item.senderName,
+                    tier = BondlyImageTier.AVATAR_SMALL,
+                    contentScale = ContentScale.Crop,
+                    fallbackContent = {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(iconColor.copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                tint = iconColor,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .then(
+                            if (item.senderPhotoUrl.isNotEmpty()) Modifier.border(1.5.dp, palette.brandPrimary, CircleShape)
+                            else Modifier
                         )
-                    }
-                }
+                )
 
                 Spacer(modifier = Modifier.width(14.dp))
 

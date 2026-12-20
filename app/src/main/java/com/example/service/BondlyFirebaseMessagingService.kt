@@ -47,6 +47,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         super.onMessageReceived(remoteMessage)
+        NetworkConnectivityManager.initialize(applicationContext)
 
         val data = remoteMessage.data
         val notification = remoteMessage.notification
@@ -55,6 +56,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
 
         if (normalizedType == "call_cancel") {
             val callId = data["callId"]?.takeIf { it.isNotBlank() } ?: data["targetId"].orEmpty()
+            IncomingCallRingtoneController.stop(callId)
             BondlyNotificationManager.cancelCallNotification(applicationContext, callId)
             return
         }
@@ -104,6 +106,13 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
         val activeCallId = AppLifecycleStateTracker.activeCallId.value
 
         if (normalizedType in setOf("call", "voice_call", "video_call")) {
+            val createdAtMs = data["createdAtMs"]?.toLongOrNull() ?: 0L
+            if (createdAtMs > 0L && (System.currentTimeMillis() - createdAtMs) > 65_000L) {
+                Log.d(TAG, "Ignoring expired incoming call FCM push for callId=$targetId")
+                BondlyNotificationManager.cancelCallNotification(applicationContext, targetId)
+                return
+            }
+
             val shouldPost = ForegroundNotificationPolicy.shouldPostSystemNotification(
                 isAppInForeground = isForeground,
                 type = normalizedType,
@@ -119,7 +128,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                         val ageMs = liveSession.createdAt?.toDate()?.time?.let { System.currentTimeMillis() - it } ?: 0L
                         val stillValid = liveSession.receiverUid == signedInUid &&
                             liveSession.status == "ringing" &&
-                            ageMs <= 75_000L
+                            ageMs <= 65_000L
                         if (!stillValid) {
                             BondlyNotificationManager.cancelCallNotification(applicationContext, targetId)
                             return@launch
@@ -137,7 +146,8 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                         notificationIdKey = dedupKey,
                         callType = callType,
                         callerUid = callerUid,
-                        notificationDocId = notificationDocId
+                        notificationDocId = notificationDocId,
+                        recipientUid = signedInUid
                     )
                 }
                 if (notificationDocId.isNotBlank()) {
@@ -165,7 +175,8 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                 targetId = targetId,
                 senderName = senderName,
                 notificationIdKey = dedupKey,
-                notificationDocId = notificationDocId
+                notificationDocId = notificationDocId,
+                recipientUid = signedInUid
             )
         }
 

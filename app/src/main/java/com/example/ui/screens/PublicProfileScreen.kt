@@ -29,11 +29,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.ui.components.*
 import com.example.ui.theme.*
+import com.example.util.BondlyImageCache
+import com.example.util.BondlyImageTier
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -216,6 +217,17 @@ fun PublicProfileScreen(
                         }
                     } else {
                         val pagerState = rememberPagerState(pageCount = { photos.size })
+                        LaunchedEffect(pagerState.currentPage, photos) {
+                            val nextIdx = pagerState.currentPage + 1
+                            if (nextIdx in photos.indices) {
+                                BondlyImageCache.preloadThumbnails(
+                                    context = context,
+                                    urls = listOf(photos[nextIdx]),
+                                    tier = BondlyImageTier.PROFILE_HERO,
+                                    maxCount = 1
+                                )
+                            }
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -235,10 +247,12 @@ fun PublicProfileScreen(
                                             showFullScreenViewer = true
                                         }
                                 ) {
-                                    AsyncImage(
+                                    BondlyNetworkImage(
                                         model = photos[page],
                                         contentDescription = "Photo ${page + 1}",
+                                        tier = BondlyImageTier.PROFILE_HERO,
                                         contentScale = ContentScale.Crop,
+                                        showRetryOnError = true,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }

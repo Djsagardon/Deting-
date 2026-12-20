@@ -6,6 +6,7 @@ import android.util.Log
 import com.example.data.repository.BondlyRepository
 import com.example.data.repository.ImageUploadRepository
 import com.example.util.BondlyErrorClassifier
+import com.example.util.BondlyImageCache
 import com.example.util.NetworkConnectivityManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -80,6 +81,10 @@ class ProfilePhotoUploadManager(
     private val slotVersions = IntArray(MAX_SLOTS) { 0 }
     // Tracks the original picker URI string per slot to prevent duplicate uploads of the same image
     private val slotSourceKeys = arrayOfNulls<String>(MAX_SLOTS)
+    // Tracks previously persisted remote URL per slot so replacements/removals invalidate stale cache entries
+    private val previousRemoteUrls = arrayOfNulls<String>(MAX_SLOTS)
+    @Volatile
+    private var cachedAppContext: Context? = null
 
     private val _slots = MutableStateFlow<List<PhotoSlotState>>(
         List(MAX_SLOTS) { PhotoSlotState.Empty }
@@ -105,6 +110,7 @@ class ProfilePhotoUploadManager(
                 if (!existingUrl.isNullOrBlank() && current[i] is PhotoSlotState.Empty) {
                     current[i] = PhotoSlotState.Success(null, existingUrl)
                     slotSourceKeys[i] = existingUrl
+                    previousRemoteUrls[i] = existingUrl
                     updated = true
                 }
             }
@@ -275,14 +281,23 @@ class ProfilePhotoUploadManager(
      * for this slot cannot overwrite the removal. Only removes from Firestore immediately
      * when persistToProfileImmediately is true.
      */
-    fun clearSlot(slotIndex: Int, userId: String = "") {
+    fun clearSlot(slotIndex: Int, userId: String = "", context: Context? = null) {
         if (slotIndex !in 0 until MAX_SLOTS) return
+        val removedRemoteUrl: String?
         synchronized(stateLock) {
+            val prevSlot = _slots.value.getOrNull(slotIndex)
+            removedRemoteUrl = (prevSlot as? PhotoSlotState.Success)?.remoteUrl ?: previousRemoteUrls[slotIndex]
             slotVersions[slotIndex]++
             slotSourceKeys[slotIndex] = null
+            previousRemoteUrls[slotIndex] = null
             val current = _slots.value.toMutableList()
             current[slotIndex] = PhotoSlotState.Empty
             _slots.value = current
+        }
+
+        val ctx = context?.applicationContext ?: cachedAppContext
+        if (ctx != null && !removedRemoteUrl.isNullOrBlank()) {
+            BondlyImageCache.invalidateUrl(ctx, removedRemoteUrl)
         }
 
         if (persistToProfileImmediately && userId.isNotEmpty()) {
@@ -300,6 +315,62 @@ class ProfilePhotoUploadManager(
                     Log.w(TAG, "Remote slot removal note for slot $slotIndex: ${e.message}")
                 }
             }
+        }
+    }
+
+    /**
+     * Moves an existing uploaded photo slot to index 0 (Primary Profile Photo) without
+     * deleting or re-uploading any photo, keeping all 5 slots intact.
+     */
+    fun promoteSlotToPrimary(
+        slotIndex: Int,
+        userId: String = "",
+        onComplete: (Result<Unit>) -> Unit = {}
+    ) {
+        if (slotIndex <= 0 || slotIndex >= MAX_SLOTS) return
+        val previousSlots: List<PhotoSlotState>
+        val previousKeys: Array<String?>
+        synchronized(stateLock) {
+            val current = _slots.value.toMutableList()
+            if (current[slotIndex] !is PhotoSlotState.Success) return
+            previousSlots = current.toList()
+            previousKeys = slotSourceKeys.copyOf()
+
+            val chosenSlot = current.removeAt(slotIndex)
+            current.add(0, chosenSlot)
+
+            val chosenKey = slotSourceKeys[slotIndex]
+            for (i in slotIndex downTo 1) {
+                slotSourceKeys[i] = slotSourceKeys[i - 1]
+                slotVersions[i]++
+            }
+            slotSourceKeys[0] = chosenKey
+            slotVersions[0]++
+            _slots.value = current
+        }
+
+        if (persistToProfileImmediately && userId.isNotEmpty()) {
+            scope.launch(ioDispatcher) {
+                val res = resolvedRepository.setPrimaryPhoto(userId, slotIndex)
+                if (res.isFailure) {
+                    synchronized(stateLock) {
+                        _slots.value = previousSlots
+                        for (i in 0 until MAX_SLOTS) {
+                            slotSourceKeys[i] = previousKeys[i]
+                            slotVersions[i]++
+                        }
+                    }
+                    withContext(Dispatchers.Main) {
+                        onComplete(Result.failure(res.exceptionOrNull() ?: Exception("Could not update primary photo.")))
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        onComplete(Result.success(Unit))
+                    }
+                }
+            }
+        } else {
+            onComplete(Result.success(Unit))
         }
     }
 
@@ -377,6 +448,7 @@ class ProfilePhotoUploadManager(
      * Never blocks UI navigation.
      */
     private fun triggerSequentialUpload(appContext: Context, userId: String) {
+        cachedAppContext = appContext.applicationContext ?: appContext
         if (activeUploadJob?.isActive == true) {
             return
         }
@@ -495,6 +567,14 @@ class ProfilePhotoUploadManager(
                                 }
 
                                 if (saveResult.isSuccess) {
+                                    val oldUrl = synchronized(stateLock) {
+                                        val prev = previousRemoteUrls[nextIndex]
+                                        previousRemoteUrls[nextIndex] = remoteUrl
+                                        prev
+                                    }
+                                    if (!oldUrl.isNullOrBlank() && oldUrl != remoteUrl) {
+                                        BondlyImageCache.invalidateUrl(appContext, oldUrl)
+                                    }
                                     updateSlotStateIfVersionMatches(
                                         nextIndex,
                                         capturedVersion,
@@ -514,6 +594,14 @@ class ProfilePhotoUploadManager(
                                     )
                                 }
                             } else {
+                                val oldUrl = synchronized(stateLock) {
+                                    val prev = previousRemoteUrls[nextIndex]
+                                    previousRemoteUrls[nextIndex] = remoteUrl
+                                    prev
+                                }
+                                if (!oldUrl.isNullOrBlank() && oldUrl != remoteUrl) {
+                                    BondlyImageCache.invalidateUrl(appContext, oldUrl)
+                                }
                                 updateSlotStateIfVersionMatches(
                                     nextIndex,
                                     capturedVersion,

@@ -37,7 +37,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.data.model.ChatMessage
 import com.example.data.model.ChatMessageParser
 import com.example.data.model.ChatMessagesState
@@ -46,6 +45,7 @@ import com.example.data.model.Match
 import com.example.data.model.MatchesUiState
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
+import com.example.ui.components.BondlyNetworkImage
 import com.example.ui.components.EmptyState
 import com.example.ui.components.ErrorState
 import com.example.ui.components.FullScreenImageViewer
@@ -53,6 +53,8 @@ import com.example.ui.components.LoadingState
 import com.example.ui.theme.*
 import com.example.util.AsiaKolkataTime
 import com.example.util.BondlyErrorClassifier
+import com.example.util.BondlyImageCache
+import com.example.util.BondlyImageTier
 import com.example.util.ContactSharingFilter
 import com.example.util.NetworkConnectivityManager
 import kotlinx.coroutines.launch
@@ -76,6 +78,7 @@ fun MatchesAndChatScreen(
     onActiveMatchChanged: (String?) -> Unit = {}
 ) {
     val palette = BondlyTheme.colors
+    val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     var refreshKey by remember { mutableIntStateOf(0) }
     val matchesStateFlow = remember(currentUserId, refreshKey) { repository.observeMatchesState() }
@@ -87,6 +90,20 @@ fun MatchesAndChatScreen(
     var actionSheetMatch by remember { mutableStateOf<Match?>(null) }
     var isTrustedAdmin by remember(currentUserId) { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+
+    val topAvatarUrls = remember(matches, currentUserId) {
+        matches.take(5).map { it.partnerPhoto(currentUserId) }.filter { it.isNotBlank() }
+    }
+    LaunchedEffect(topAvatarUrls) {
+        if (topAvatarUrls.isNotEmpty()) {
+            BondlyImageCache.preloadThumbnails(
+                context = context,
+                urls = topAvatarUrls,
+                tier = BondlyImageTier.AVATAR_SMALL,
+                maxCount = 3
+            )
+        }
+    }
 
     LaunchedEffect(selectedMatch?.id) {
         onChatActiveChanged(selectedMatch != null)
@@ -449,16 +466,11 @@ private fun MemberCircleAvatar(
             .clip(CircleShape)
             .let { if (withGradientBorder) it.border(2.2.dp, BondlyGradient, CircleShape) else it }
 
-        if (photoUrl.isNotBlank()) {
-            AsyncImage(
-                model = photoUrl,
-                contentDescription = displayName,
-                contentScale = ContentScale.Crop,
-                modifier = imageModifier
-            )
-        } else {
+        val initialFallback: @Composable () -> Unit = {
             Box(
-                modifier = imageModifier.background(palette.brandPrimarySoft),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(palette.brandPrimarySoft),
                 contentAlignment = Alignment.Center
             ) {
                 val initial = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
@@ -470,6 +482,15 @@ private fun MemberCircleAvatar(
                 )
             }
         }
+
+        BondlyNetworkImage(
+            model = photoUrl,
+            contentDescription = displayName,
+            tier = BondlyImageTier.AVATAR_SMALL,
+            contentScale = ContentScale.Crop,
+            fallbackContent = initialFallback,
+            modifier = imageModifier
+        )
 
         if (showOnlineDot) {
             Box(
@@ -499,7 +520,7 @@ private fun MatchCarouselAvatar(
     val partnerProfile by repository.observePublicProfile(partnerUid).collectAsState(initial = null)
 
     val displayName = partnerProfile?.displayName?.ifBlank { fallbackName } ?: fallbackName
-    val photoUrl = partnerProfile?.profilePhotoUrls?.firstOrNull()?.ifBlank { fallbackPhoto } ?: fallbackPhoto
+    val photoUrl = partnerProfile?.effectivePrimaryPhotoUrl?.ifBlank { fallbackPhoto } ?: fallbackPhoto
     val isOnline = partnerProfile?.isVisibleOnlineTo(viewerIsAdmin) == true
 
     Column(
@@ -548,7 +569,7 @@ private fun MatchConversationRow(
     val partnerProfile by repository.observePublicProfile(partnerUid).collectAsState(initial = null)
 
     val displayName = partnerProfile?.displayName?.ifBlank { fallbackName }?.ifBlank { "Bondly Member" } ?: fallbackName.ifBlank { "Bondly Member" }
-    val photoUrl = partnerProfile?.profilePhotoUrls?.firstOrNull()?.ifBlank { fallbackPhoto } ?: fallbackPhoto
+    val photoUrl = partnerProfile?.effectivePrimaryPhotoUrl?.ifBlank { fallbackPhoto } ?: fallbackPhoto
     val memberId = partnerProfile?.effectiveMemberId?.ifBlank { fallbackMemberId } ?: fallbackMemberId
     val partnerAge = partnerProfile?.age ?: 0
     val partnerCity = partnerProfile?.city?.trim().orEmpty()
@@ -788,7 +809,7 @@ private fun MatchedProfileActionSheet(
     val partnerProfile by repository.observePublicProfile(partnerUid).collectAsState(initial = null)
 
     val displayName = partnerProfile?.displayName?.ifBlank { fallbackName }?.ifBlank { "Bondly Member" } ?: fallbackName.ifBlank { "Bondly Member" }
-    val photoUrl = partnerProfile?.profilePhotoUrls?.firstOrNull()?.ifBlank { fallbackPhoto } ?: fallbackPhoto
+    val photoUrl = partnerProfile?.effectivePrimaryPhotoUrl?.ifBlank { fallbackPhoto } ?: fallbackPhoto
     val memberId = partnerProfile?.effectiveMemberId?.ifBlank { fallbackMemberId } ?: fallbackMemberId
     val partnerAge = partnerProfile?.age ?: 0
     val partnerCity = partnerProfile?.city?.trim().orEmpty()
@@ -939,7 +960,7 @@ fun ActiveChatView(
     )
 
     val resolvedPartnerName = partnerProfile?.displayName?.ifBlank { partnerName } ?: partnerName
-    val resolvedPartnerPhoto = partnerProfile?.profilePhotoUrls?.firstOrNull()?.ifBlank { partnerPhoto } ?: partnerPhoto
+    val resolvedPartnerPhoto = partnerProfile?.effectivePrimaryPhotoUrl?.ifBlank { partnerPhoto } ?: partnerPhoto
     val isPartnerOnline = partnerProfile?.isVisibleOnlineTo(isAdmin) == true
 
     var inputText by remember(match.id) { mutableStateOf("") }
@@ -1260,10 +1281,12 @@ fun ActiveChatView(
                                         ) {
                                             Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                                                 if (msg.imageUrl.isNotBlank()) {
-                                                    AsyncImage(
+                                                    BondlyNetworkImage(
                                                         model = msg.imageUrl,
                                                         contentDescription = "Shared photo",
+                                                        tier = BondlyImageTier.CARD_THUMB,
                                                         contentScale = ContentScale.Crop,
+                                                        showRetryOnError = true,
                                                         modifier = Modifier
                                                             .fillMaxWidth()
                                                             .heightIn(max = 220.dp)

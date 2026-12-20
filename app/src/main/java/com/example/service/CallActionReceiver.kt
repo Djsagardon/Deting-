@@ -33,6 +33,7 @@ class CallActionReceiver : BroadcastReceiver() {
         val notifDocId = intent.getStringExtra(EXTRA_NOTIFICATION_DOC_ID)?.trim().orEmpty()
         if (callId.isEmpty()) return
 
+        IncomingCallRingtoneController.stop(callId)
         BondlyNotificationManager.cancelCallNotification(context, callId)
         val pendingResult = goAsync()
         NetworkConnectivityManager.initialize(context.applicationContext)
@@ -42,7 +43,7 @@ class CallActionReceiver : BroadcastReceiver() {
                 if (Firebase.auth.currentUser != null) {
                     val repository = BondlyRepository()
                     withTimeoutOrNull(4500L) {
-                        repository.updateCallStatus(callId, "rejected")
+                        repository.updateCallStatus(callId, "rejected", bypassConnectivityCheck = true)
                         if (notifDocId.isNotEmpty()) {
                             repository.markNotificationAsRead(notifDocId)
                         }

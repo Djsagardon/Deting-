@@ -31,9 +31,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import coil.compose.AsyncImage
 import com.example.data.model.CallSession
 import com.example.ui.theme.*
+import com.example.util.BondlyImageTier
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -495,33 +495,31 @@ fun IncomingCallDialog(
                             .clip(CircleShape)
                             .background(BondlyPurple.copy(alpha = 0.28f))
                     )
-                    if (call.callerPhotoUrl.isNotBlank()) {
-                        AsyncImage(
-                            model = call.callerPhotoUrl,
-                            contentDescription = call.callerName,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(76.dp)
-                                .clip(CircleShape)
-                                .border(2.dp, BondlyPink, CircleShape)
-                        )
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .size(76.dp)
-                                .clip(CircleShape)
-                                .background(Brush.linearGradient(listOf(BondlyPink, BondlyPurple)))
-                                .border(2.dp, BondlyPink, CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Person,
-                                contentDescription = call.callerName,
-                                tint = TextWhite,
-                                modifier = Modifier.size(34.dp)
-                            )
-                        }
-                    }
+                    BondlyNetworkImage(
+                        model = call.callerPhotoUrl,
+                        contentDescription = call.callerName,
+                        tier = BondlyImageTier.AVATAR_SMALL,
+                        contentScale = ContentScale.Crop,
+                        fallbackContent = {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Brush.linearGradient(listOf(BondlyPink, BondlyPurple))),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Person,
+                                    contentDescription = call.callerName,
+                                    tint = TextWhite,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .size(76.dp)
+                            .clip(CircleShape)
+                            .border(2.dp, BondlyPink, CircleShape)
+                    )
                     Surface(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)

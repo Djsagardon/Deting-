@@ -24,6 +24,7 @@ data class NotificationPayload(
     val callType: String = "",
     val callerUid: String = "",
     val notificationDocId: String = "",
+    val recipientUid: String = "",
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -36,7 +37,9 @@ class MainActivity : ComponentActivity() {
         NetworkConnectivityManager.initialize(applicationContext)
         ThemePreferenceManager.initialize(applicationContext)
         enableEdgeToEdge()
-        extractNotificationPayload(intent)
+        if (savedInstanceState == null) {
+            extractNotificationPayload(intent)
+        }
         setContent {
             val themeMode by ThemePreferenceManager.themeMode.collectAsState()
             val systemDark = isSystemInDarkTheme()
@@ -77,6 +80,9 @@ class MainActivity : ComponentActivity() {
         val notificationDocId = intent.getStringExtra("notification_doc_id")
             ?: intent.getStringExtra("notificationId")
             ?: ""
+        val recipientUid = intent.getStringExtra("recipient_uid")
+            ?: intent.getStringExtra("recipientUid")
+            ?: ""
         if (type.isNotBlank() || targetId.isNotBlank()) {
             activeNotificationPayload = NotificationPayload(
                 type = type,
@@ -85,7 +91,8 @@ class MainActivity : ComponentActivity() {
                 callAction = callAction,
                 callType = callType,
                 callerUid = callerUid,
-                notificationDocId = notificationDocId
+                notificationDocId = notificationDocId,
+                recipientUid = recipientUid
             )
         }
     }

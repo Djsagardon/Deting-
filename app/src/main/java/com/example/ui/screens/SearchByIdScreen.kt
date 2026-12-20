@@ -23,12 +23,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.data.model.MemberSearchResult
 import com.example.data.repository.BondlyRepository
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import com.example.util.BondlyErrorClassifier
+import com.example.util.BondlyImageTier
 import com.example.util.NetworkConnectivityManager
 import com.example.util.NoInternetException
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -248,34 +248,32 @@ fun SearchByIdScreen(
                         Column(modifier = Modifier.padding(18.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 val photo = result.profilePhotoUrls.firstOrNull() ?: ""
-                                if (photo.isNotBlank()) {
-                                    AsyncImage(
-                                        model = photo,
-                                        contentDescription = result.displayName,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(68.dp)
-                                            .clip(CircleShape)
-                                            .border(2.dp, palette.brandPrimary, CircleShape)
-                                            .clickable { showFullImageViewer = true }
-                                    )
-                                } else {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(68.dp)
-                                            .clip(CircleShape)
-                                            .background(palette.cardElevated)
-                                            .border(2.dp, palette.brandPrimary, CircleShape),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Person,
-                                            contentDescription = result.displayName,
-                                            tint = palette.textMuted,
-                                            modifier = Modifier.size(34.dp)
-                                        )
-                                    }
-                                }
+                                BondlyNetworkImage(
+                                    model = photo,
+                                    contentDescription = result.displayName,
+                                    tier = BondlyImageTier.AVATAR_SMALL,
+                                    contentScale = ContentScale.Crop,
+                                    fallbackContent = {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(palette.cardElevated),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Person,
+                                                contentDescription = result.displayName,
+                                                tint = palette.textMuted,
+                                                modifier = Modifier.size(34.dp)
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .size(68.dp)
+                                        .clip(CircleShape)
+                                        .border(2.dp, palette.brandPrimary, CircleShape)
+                                        .then(if (photo.isNotBlank()) Modifier.clickable { showFullImageViewer = true } else Modifier)
+                                )
                                 Spacer(modifier = Modifier.width(14.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {

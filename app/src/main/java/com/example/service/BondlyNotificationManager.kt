@@ -1,23 +1,27 @@
 package com.example.service
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import com.example.MainActivity
 import com.example.R
 
 object BondlyNotificationManager {
 
     private const val TAG = "BondlyNotifManager"
+    private const val LEGACY_CHANNEL_CALLS = "bondly_calls_channel"
 
-    const val CHANNEL_CALLS = "bondly_calls_channel"
+    const val CHANNEL_CALLS = "bondly_calls_v2_channel"
     const val CHANNEL_MATCHES = "bondly_matches_channel"
     const val CHANNEL_MESSAGES = "bondly_messages_channel"
     const val CHANNEL_ANNOUNCEMENTS = "bondly_announcements_channel"
@@ -26,6 +30,8 @@ object BondlyNotificationManager {
 
     /**
      * Initializes all Android O+ notification channels idempotently.
+     * Uses a ringtone-configured v2 call channel with USAGE_NOTIFICATION_RINGTONE
+     * so incoming call notifications loop a real ringtone rather than a short chime.
      */
     fun createNotificationChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -33,13 +39,32 @@ object BondlyNotificationManager {
                 context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                     ?: return
 
+            try {
+                notificationManager.deleteNotificationChannel(LEGACY_CHANNEL_CALLS)
+            } catch (_: Exception) {}
+
+            val ringtoneUri = try {
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            } catch (_: Exception) {
+                null
+            }
+            val ringtoneAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+
             val callChannel = NotificationChannel(
                 CHANNEL_CALLS,
-                "Calls & Urgent Alerts",
+                "Incoming Calls",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Incoming voice and video call alerts"
+                description = "Urgent incoming voice and video calls on Bondly"
                 enableVibration(true)
+                vibrationPattern = longArrayOf(0L, 800L, 600L, 800L, 600L)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                if (ringtoneUri != null) {
+                    setSound(ringtoneUri, ringtoneAttrs)
+                }
             }
 
             val matchChannel = NotificationChannel(
@@ -95,7 +120,7 @@ object BondlyNotificationManager {
      */
     fun resolveChannelId(type: String): String {
         return when (type.trim().lowercase()) {
-            "call", "voice_call", "video_call" -> CHANNEL_CALLS
+            "call", "voice_call", "video_call", "call_cancel" -> CHANNEL_CALLS
             "match_request", "match", "match_accepted", "match_rejected" -> CHANNEL_MATCHES
             "chat", "message" -> CHANNEL_MESSAGES
             "admin_announcement" -> CHANNEL_ANNOUNCEMENTS
@@ -111,6 +136,7 @@ object BondlyNotificationManager {
     fun cancelCallNotification(context: Context, callId: String) {
         val cleanId = callId.trim()
         if (cleanId.isEmpty()) return
+        IncomingCallRingtoneController.stop(cleanId)
         try {
             val appContext = context.applicationContext ?: context
             NotificationManagerCompat.from(appContext).cancel(callNotificationId(cleanId))
@@ -120,6 +146,7 @@ object BondlyNotificationManager {
     }
 
     fun cancelAllNotifications(context: Context) {
+        IncomingCallRingtoneController.stop()
         try {
             val appContext = context.applicationContext ?: context
             NotificationManagerCompat.from(appContext).cancelAll()
@@ -141,7 +168,8 @@ object BondlyNotificationManager {
         notificationIdKey: String = "",
         callType: String = "",
         callerUid: String = "",
-        notificationDocId: String = ""
+        notificationDocId: String = "",
+        recipientUid: String = ""
     ) {
         try {
             val appContext = context.applicationContext ?: context
@@ -164,16 +192,6 @@ object BondlyNotificationManager {
                 if (safeType.equals("video_call", ignoreCase = true)) "video" else "voice"
             }
 
-            val intent = Intent(appContext, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                putExtra("notification_type", safeType)
-                putExtra("target_id", safeTargetId)
-                putExtra("sender_name", safeSenderName)
-                putExtra("call_type", resolvedCallType)
-                putExtra("caller_uid", callerUid.trim())
-                putExtra("notification_doc_id", notificationDocId.trim())
-            }
-
             val notificationId = if (isCall && safeTargetId.isNotBlank()) {
                 callNotificationId(safeTargetId)
             } else {
@@ -182,11 +200,22 @@ object BondlyNotificationManager {
                 }
                 ((idSeed.hashCode() and 0x7FFFFFFF) % 900_000) + 1_000
             }
-            val requestCode = notificationId
+
+            val intent = Intent(appContext, MainActivity::class.java).apply {
+                action = "com.example.bondly.OPEN_NOTIFICATION_$notificationId"
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra("notification_type", safeType)
+                putExtra("target_id", safeTargetId)
+                putExtra("sender_name", safeSenderName)
+                putExtra("call_type", resolvedCallType)
+                putExtra("caller_uid", callerUid.trim())
+                putExtra("notification_doc_id", notificationDocId.trim())
+                putExtra("recipient_uid", recipientUid.trim())
+            }
 
             val pendingIntent = PendingIntent.getActivity(
                 appContext,
-                requestCode,
+                notificationId,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
@@ -204,9 +233,9 @@ object BondlyNotificationManager {
                 .setSmallIcon(R.drawable.ic_bondly_notification)
                 .setContentTitle(safeTitle)
                 .setContentText(safeMessage)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(safeMessage))
                 .setAutoCancel(!isCall)
                 .setContentIntent(pendingIntent)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setPriority(
                     when {
                         isCall -> NotificationCompat.PRIORITY_MAX
@@ -223,10 +252,11 @@ object BondlyNotificationManager {
             if (isCall) {
                 builder.setCategory(NotificationCompat.CATEGORY_CALL)
                 builder.setOngoing(true)
-                builder.setTimeoutAfter(50_000L)
+                builder.setTimeoutAfter(45_000L)
 
                 if (safeTargetId.isNotBlank()) {
                     val answerIntent = Intent(appContext, MainActivity::class.java).apply {
+                        action = "com.example.bondly.ANSWER_CALL_$safeTargetId"
                         flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
                         putExtra("notification_type", safeType)
                         putExtra("target_id", safeTargetId)
@@ -235,6 +265,7 @@ object BondlyNotificationManager {
                         putExtra("call_type", resolvedCallType)
                         putExtra("caller_uid", callerUid.trim())
                         putExtra("notification_doc_id", notificationDocId.trim())
+                        putExtra("recipient_uid", recipientUid.trim())
                     }
                     val answerPendingIntent = PendingIntent.getActivity(
                         appContext,
@@ -255,22 +286,34 @@ object BondlyNotificationManager {
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                     )
 
-                    builder.addAction(
-                        android.R.drawable.ic_menu_call,
-                        "Answer",
-                        answerPendingIntent
+                    val callerPerson = Person.Builder()
+                        .setName(safeSenderName.ifBlank { safeTitle })
+                        .setImportant(true)
+                        .build()
+
+                    builder.setStyle(
+                        NotificationCompat.CallStyle.forIncomingCall(
+                            callerPerson,
+                            declinePendingIntent,
+                            answerPendingIntent
+                        )
                     )
-                    builder.addAction(
-                        android.R.drawable.ic_menu_close_clear_cancel,
-                        "Decline",
-                        declinePendingIntent
-                    )
+                } else {
+                    builder.setStyle(NotificationCompat.BigTextStyle().bigText(safeMessage))
                 }
-            } else if (safeType == "admin_announcement" || safeType == "chat" || safeType == "message") {
-                builder.setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            } else {
+                builder.setStyle(NotificationCompat.BigTextStyle().bigText(safeMessage))
+                if (safeType == "admin_announcement" || safeType == "chat" || safeType == "message") {
+                    builder.setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                }
             }
 
-            managerCompat.notify(notificationId, builder.build())
+            val notification = builder.build()
+            if (isCall) {
+                notification.flags = notification.flags or Notification.FLAG_INSISTENT
+            }
+
+            managerCompat.notify(notificationId, notification)
             Log.d(TAG, "System notification posted: '$safeTitle' [ID: $notificationId, Channel: $channelId]")
         } catch (e: SecurityException) {
             Log.w(TAG, "SecurityException posting notification: ${e.message}")

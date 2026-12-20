@@ -28,15 +28,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import coil.compose.AsyncImage
 import com.example.data.model.*
 import com.example.data.repository.BondlyRepository
+import com.example.ui.components.BondlyNetworkImage
 import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.components.EmptyState
 import com.example.ui.components.ExclusiveAccountBadge
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.SecondaryButton
 import com.example.ui.theme.*
+import com.example.util.BondlyImageTier
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -622,29 +623,27 @@ private fun AdminUserManagementTab(
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            val avatarUrl = user.profilePhotoUrls.firstOrNull().orEmpty()
-                            if (avatarUrl.isNotBlank()) {
-                                AsyncImage(
-                                    model = avatarUrl,
-                                    contentDescription = user.displayName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(52.dp)
-                                        .clip(CircleShape)
-                                        .border(1.5.dp, BondlyPink, CircleShape)
-                                )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .size(52.dp)
-                                        .clip(CircleShape)
-                                        .background(CharcoalCardElevated)
-                                        .border(1.5.dp, CharcoalBorder, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Filled.Person, contentDescription = user.displayName, tint = TextMuted)
-                                }
-                            }
+                            val avatarUrl = user.effectivePrimaryPhotoUrl
+                            BondlyNetworkImage(
+                                model = avatarUrl,
+                                contentDescription = user.displayName,
+                                tier = BondlyImageTier.AVATAR_SMALL,
+                                contentScale = ContentScale.Crop,
+                                fallbackContent = {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(CharcoalCardElevated),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Filled.Person, contentDescription = user.displayName, tint = TextMuted)
+                                    }
+                                },
+                                modifier = Modifier
+                                    .size(52.dp)
+                                    .clip(CircleShape)
+                                    .border(1.5.dp, if (avatarUrl.isNotBlank()) BondlyPink else CharcoalBorder, CircleShape)
+                            )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -910,9 +909,11 @@ private fun AdminCustomMessageTab(
                                     .padding(vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                AsyncImage(
-                                    model = candidate.profilePhotoUrls.firstOrNull() ?: "",
-                                    contentDescription = null,
+                                BondlyNetworkImage(
+                                    model = candidate.effectivePrimaryPhotoUrl,
+                                    contentDescription = candidate.displayName,
+                                    tier = BondlyImageTier.AVATAR_SMALL,
+                                    contentScale = ContentScale.Crop,
                                     modifier = Modifier.size(32.dp).clip(CircleShape)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -1240,28 +1241,26 @@ private fun AdminReportsAndAuditTab(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (report.reportedPhotoUrl.isNotBlank()) {
-                                AsyncImage(
-                                    model = report.reportedPhotoUrl,
-                                    contentDescription = report.reportedName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(46.dp)
-                                        .clip(CircleShape)
-                                        .border(1.5.dp, BondlyPink, CircleShape)
-                                )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .size(46.dp)
-                                        .clip(CircleShape)
-                                        .background(CharcoalCardElevated)
-                                        .border(1.5.dp, CharcoalBorder, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Filled.Person, contentDescription = report.reportedName, tint = TextMuted)
-                                }
-                            }
+                            BondlyNetworkImage(
+                                model = report.reportedPhotoUrl,
+                                contentDescription = report.reportedName,
+                                tier = BondlyImageTier.AVATAR_SMALL,
+                                contentScale = ContentScale.Crop,
+                                fallbackContent = {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(CharcoalCardElevated),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Filled.Person, contentDescription = report.reportedName, tint = TextMuted)
+                                    }
+                                },
+                                modifier = Modifier
+                                    .size(46.dp)
+                                    .clip(CircleShape)
+                                    .border(1.5.dp, if (report.reportedPhotoUrl.isNotBlank()) BondlyPink else CharcoalBorder, CircleShape)
+                            )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(

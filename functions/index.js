@@ -1935,7 +1935,7 @@ function resolveChannelId(type) {
     case "voice_call":
     case "video_call":
     case "call_cancel":
-      return "bondly_calls_channel";
+      return "bondly_calls_v2_channel";
     case "match":
     case "match_request":
     case "match_accepted":
@@ -2030,6 +2030,33 @@ function buildCallDataOnlyMulticastMessage(tokens, payload = {}) {
   };
 }
 
+function summarizeFcmErrors(response) {
+  if (!response || !Array.isArray(response.responses)) return [];
+  const codes = new Set();
+  for (const res of response.responses) {
+    if (!res.success && res.error?.code) {
+      codes.add(String(res.error.code));
+    }
+  }
+  return Array.from(codes);
+}
+
+async function removeStaleTokensForUser(userRef, staleTokens) {
+  if (!staleTokens || staleTokens.length === 0) return;
+  await userRef
+    .update({
+      fcmTokens: admin.firestore.FieldValue.arrayRemove(...staleTokens),
+    })
+    .catch(() => {});
+  await userRef
+    .collection("private")
+    .doc("account")
+    .update({
+      fcmTokens: admin.firestore.FieldValue.arrayRemove(...staleTokens),
+    })
+    .catch(() => {});
+}
+
 async function pruneInvalidTokens(userRef, tokens, response) {
   const staleTokens = [];
   response.responses.forEach((res, idx) => {
@@ -2044,9 +2071,8 @@ async function pruneInvalidTokens(userRef, tokens, response) {
     }
   });
   if (staleTokens.length > 0) {
-    await userRef.update({
-      fcmTokens: admin.firestore.FieldValue.arrayRemove(...staleTokens),
-    }).catch(() => {});
+    await removeStaleTokensForUser(userRef, staleTokens);
+    logger.info("Pruned stale FCM tokens", { uid: userRef.id, prunedCount: staleTokens.length });
   }
 }
 
@@ -2062,24 +2088,56 @@ async function sendCallDataPush(recipientUid, payload) {
 
   const rawTokens = Array.isArray(userData.fcmTokens) ? userData.fcmTokens : [];
   const tokens = [...new Set(rawTokens.filter((t) => typeof t === "string" && t.trim().length > 0))];
-  if (tokens.length === 0) return { successCount: 0, failureCount: 0 };
+  if (tokens.length === 0) {
+    logger.info("Call push skipped: recipient has no registered FCM tokens", {
+      recipientUid,
+      callId: payload.callId || payload.targetId || "",
+      type: payload.type || "",
+    });
+    return { successCount: 0, failureCount: 0 };
+  }
 
-  const multicastMessage = buildCallDataOnlyMulticastMessage(tokens, {
-    ...payload,
+  let totalSuccess = 0;
+  let totalFailure = 0;
+  const allErrorCodes = new Set();
+
+  for (let i = 0; i < tokens.length; i += MAX_MULTICAST_TOKENS) {
+    const tokenChunk = tokens.slice(i, i + MAX_MULTICAST_TOKENS);
+    const multicastMessage = buildCallDataOnlyMulticastMessage(tokenChunk, {
+      ...payload,
+      recipientUid,
+    });
+    const response = await messaging.sendEachForMulticast(multicastMessage);
+    totalSuccess += response.successCount;
+    totalFailure += response.failureCount;
+    summarizeFcmErrors(response).forEach((c) => allErrorCodes.add(c));
+    await pruneInvalidTokens(userRef, tokenChunk, response);
+  }
+
+  logger.info("Call FCM dispatch result", {
     recipientUid,
+    callId: payload.callId || payload.targetId || "",
+    type: payload.type || "",
+    tokenCount: tokens.length,
+    successCount: totalSuccess,
+    failureCount: totalFailure,
+    errorCodes: Array.from(allErrorCodes),
   });
 
-  const response = await messaging.sendEachForMulticast(multicastMessage);
-  await pruneInvalidTokens(userRef, tokens, response);
-
   return {
-    successCount: response.successCount,
-    failureCount: response.failureCount,
+    successCount: totalSuccess,
+    failureCount: totalFailure,
   };
 }
 
 async function sendPushToUser(userId, payload) {
-  const userRef = db.collection("users").doc(userId);
+  const cleanRecipientUid = String(userId || "").trim();
+  const cleanSenderId = String(payload.senderId || "").trim();
+  if (!cleanRecipientUid || (cleanSenderId && cleanSenderId === cleanRecipientUid)) {
+    return { successCount: 0, failureCount: 0, suppressedForeground: false };
+  }
+
+  const userRef = db.collection("users").doc(cleanRecipientUid);
   const userSnap = await userRef.get();
   if (!userSnap.exists) return { successCount: 0, failureCount: 0, suppressedForeground: false };
 
@@ -2088,16 +2146,19 @@ async function sendPushToUser(userId, payload) {
     return { successCount: 0, failureCount: 0, suppressedForeground: false };
   }
 
-  if (shouldSuppressPushForForegroundUser(userData, payload)) {
-    return { successCount: 0, failureCount: 0, suppressedForeground: true };
-  }
-
   const rawTokens = Array.isArray(userData.fcmTokens) ? userData.fcmTokens : [];
   const tokens = [...new Set(rawTokens.filter((t) => typeof t === "string" && t.trim().length > 0))];
-  if (tokens.length === 0) return { successCount: 0, failureCount: 0, suppressedForeground: false };
+  if (tokens.length === 0) {
+    logger.info("Ordinary push skipped: recipient has no registered FCM tokens", {
+      recipientUid: cleanRecipientUid,
+      type: payload.type || "general",
+      notificationId: payload.notificationId || "",
+    });
+    return { successCount: 0, failureCount: 0, suppressedForeground: false };
+  }
 
   if (isCallNotificationType(payload.type)) {
-    const callRes = await sendCallDataPush(userId, {
+    const callRes = await sendCallDataPush(cleanRecipientUid, {
       ...payload,
       callId: payload.callId || payload.targetId,
       callType: payload.type === "video_call" ? "video" : "voice",
@@ -2106,31 +2167,54 @@ async function sendPushToUser(userId, payload) {
     return { ...callRes, suppressedForeground: false };
   }
 
-  const multicastMessage = {
-    tokens,
-    notification: {
-      title: String(payload.title || "Bondly").slice(0, 160),
-      body: String(payload.message || "").slice(0, 500),
-    },
-    data: {
-      type: String(payload.type || "general"),
-      title: String(payload.title || "Bondly").slice(0, 160),
-      body: String(payload.message || "").slice(0, 500),
-      targetId: String(payload.targetId || ""),
-      notificationId: String(payload.notificationId || ""),
-      senderName: String(payload.senderName || ""),
-      senderId: String(payload.senderId || ""),
-      recipientUid: String(userId),
-    },
-    android: buildOrdinaryAndroidPushConfig(payload),
-  };
+  // Note: Android automatically routes FCM messages with a `notification` block
+  // to onMessageReceived() when the app is in foreground (where ForegroundNotificationPolicy
+  // suppresses duplicate tray banners), while showing it automatically if backgrounded/swiped away.
+  let totalSuccess = 0;
+  let totalFailure = 0;
+  const allErrorCodes = new Set();
 
-  const response = await messaging.sendEachForMulticast(multicastMessage);
-  await pruneInvalidTokens(userRef, tokens, response);
+  for (let i = 0; i < tokens.length; i += MAX_MULTICAST_TOKENS) {
+    const tokenChunk = tokens.slice(i, i + MAX_MULTICAST_TOKENS);
+    const multicastMessage = {
+      tokens: tokenChunk,
+      notification: {
+        title: String(payload.title || "Bondly").slice(0, 160),
+        body: String(payload.message || "").slice(0, 500),
+      },
+      data: {
+        type: String(payload.type || "general"),
+        title: String(payload.title || "Bondly").slice(0, 160),
+        body: String(payload.message || "").slice(0, 500),
+        targetId: String(payload.targetId || ""),
+        notificationId: String(payload.notificationId || ""),
+        senderName: String(payload.senderName || ""),
+        senderId: cleanSenderId,
+        recipientUid: cleanRecipientUid,
+      },
+      android: buildOrdinaryAndroidPushConfig(payload),
+    };
+
+    const response = await messaging.sendEachForMulticast(multicastMessage);
+    totalSuccess += response.successCount;
+    totalFailure += response.failureCount;
+    summarizeFcmErrors(response).forEach((c) => allErrorCodes.add(c));
+    await pruneInvalidTokens(userRef, tokenChunk, response);
+  }
+
+  logger.info("Ordinary FCM dispatch result", {
+    recipientUid: cleanRecipientUid,
+    type: payload.type || "general",
+    notificationId: payload.notificationId || "",
+    tokenCount: tokens.length,
+    successCount: totalSuccess,
+    failureCount: totalFailure,
+    errorCodes: Array.from(allErrorCodes),
+  });
 
   return {
-    successCount: response.successCount,
-    failureCount: response.failureCount,
+    successCount: totalSuccess,
+    failureCount: totalFailure,
     suppressedForeground: false,
   };
 }
@@ -2272,17 +2356,50 @@ exports.onNotificationCreated = onDocumentCreated(
 
     const { userId, notificationId } = event.params;
     const data = snap.data() || {};
-    if (data.pushDispatched === true) return;
+    const normType = String(data.type || "system").trim().toLowerCase();
+
+    // Prevent self-sender pushes
+    if (
+      (data.senderId && String(data.senderId).trim() === userId) ||
+      (normType === "match_request" && String(data.targetId || "").trim() === userId)
+    ) {
+      await snap.ref.update({ pushDispatched: true }).catch(() => {});
+      return;
+    }
 
     try {
-      // Avoid double call push if onCallSessionCreated already dispatched it
-      if (isCallNotificationType(data.type) && data.targetId) {
-        const callSnap = await db.collection("calls").doc(String(data.targetId)).get();
-        if (callSnap.exists && callSnap.data()?.callPushDispatched === true) {
-          await snap.ref.update({ pushDispatched: true });
+      // Avoid double call push if onCallSessionCreated owns/already claimed this call
+      if (isCallNotificationType(normType) && data.targetId) {
+        const callRef = db.collection("calls").doc(String(data.targetId).trim());
+        const claimedByNotification = await db.runTransaction(async (tx) => {
+          const callSnap = await tx.get(callRef);
+          if (!callSnap.exists) return true;
+          const callData = callSnap.data() || {};
+          if (callData.callPushDispatched === true || callData.status !== "ringing") {
+            return false;
+          }
+          tx.update(callRef, { callPushDispatched: true });
+          return true;
+        });
+        if (!claimedByNotification) {
+          await snap.ref.update({ pushDispatched: true }).catch(() => {});
           return;
         }
       }
+
+      // Atomically claim pushDispatched BEFORE calling Admin SDK so concurrent triggers
+      // (e.g. onChatMessageCreated + onNotificationCreated) never send duplicate pushes.
+      const shouldDispatch = await db.runTransaction(async (tx) => {
+        const freshSnap = await tx.get(snap.ref);
+        if (!freshSnap.exists) return false;
+        const fresh = freshSnap.data() || {};
+        if (fresh.pushDispatched === true) {
+          return false;
+        }
+        tx.update(snap.ref, { pushDispatched: true });
+        return true;
+      });
+      if (!shouldDispatch) return;
 
       const result = await sendPushToUser(userId, {
         notificationId,
@@ -2499,6 +2616,13 @@ async function dispatchBroadcast(broadcastRef, broadcastData) {
     });
 
     pushSuccessCount += response.successCount;
+    logger.info("Broadcast FCM chunk result", {
+      broadcastId: broadcastRef.id,
+      chunkSize: tokenChunk.length,
+      successCount: response.successCount,
+      failureCount: response.failureCount,
+      errorCodes: summarizeFcmErrors(response),
+    });
 
     response.responses.forEach((res, idx) => {
       if (!res.success) {
@@ -2519,13 +2643,7 @@ async function dispatchBroadcast(broadcastRef, broadcastData) {
   }
 
   for (const [uid, badTokens] of staleByUser.entries()) {
-    await db
-      .collection("users")
-      .doc(uid)
-      .update({
-        fcmTokens: admin.firestore.FieldValue.arrayRemove(...badTokens),
-      })
-      .catch(() => {});
+    await removeStaleTokensForUser(db.collection("users").doc(uid), badTokens);
   }
 
   await broadcastRef.update({

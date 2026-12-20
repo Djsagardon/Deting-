@@ -1,11 +1,14 @@
 package com.example.data.webrtc
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.ToneGenerator
 import android.util.Log
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,7 +31,8 @@ class WebRtcCallManager(
     private val onSendOffer: (String) -> Unit,
     private val onSendAnswer: (String) -> Unit,
     private val onSendIceCandidate: (sdpMid: String, sdpMLineIndex: Int, sdp: String) -> Unit,
-    private val onCallEndedCallback: (reason: String, duration: Int) -> Unit
+    private val onCallEndedCallback: (reason: String, duration: Int) -> Unit,
+    private val onLocalMediaStateChanged: (micEnabled: Boolean, cameraEnabled: Boolean) -> Unit = { _, _ -> }
 ) {
     companion object {
         private const val TAG = "WebRtcCallManager"
@@ -82,30 +86,59 @@ class WebRtcCallManager(
     private val _callDurationSeconds = MutableStateFlow(0)
     val callDurationSeconds: StateFlow<Int> = _callDurationSeconds.asStateFlow()
 
+    private val _mediaErrorMessage = MutableStateFlow<String?>(null)
+    val mediaErrorMessage: StateFlow<String?> = _mediaErrorMessage.asStateFlow()
+
+    private var localRendererInitialized = false
+    private var remoteRendererInitialized = false
+
+    fun hasAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun hasCameraPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     fun initWebRtc(isVideo: Boolean, isCaller: Boolean) {
         this.isVideoCall = isVideo
         this.isCaller = isCaller
         _callDurationSeconds.value = 0
-        _isMicMuted.value = false
-        _isCameraEnabled.value = isVideo
+        _mediaErrorMessage.value = null
         _isFrontCamera.value = true
-        _isSpeakerOn.value = isVideo // Default speaker for video, earpiece/speaker for audio
+        _isSpeakerOn.value = isVideo // Default speaker for video, earpiece for voice
         isRemoteDescriptionSet = false
         pendingRemoteCandidates.clear()
+
+        audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
+        audioManager?.isMicrophoneMute = false
+        audioManager?.isSpeakerphoneOn = _isSpeakerOn.value
 
         buildPeerConnectionFactory()
         createLocalTracks(isVideo)
         createPeerConnection()
 
-        audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
-        audioManager?.isSpeakerphoneOn = _isSpeakerOn.value
+        // Ensure UI state reflects ACTUAL created & enabled tracks (never report ON when hardware/permission failed)
+        val actualMicEnabled = localAudioTrack?.enabled() == true
+        val actualCamEnabled = isVideo && (localVideoTrack?.enabled() == true)
+        _isMicMuted.value = !actualMicEnabled
+        _isCameraEnabled.value = actualCamEnabled
+        onLocalMediaStateChanged(actualMicEnabled, actualCamEnabled)
 
         if (isCaller) {
             _connectionState.value = CallConnectionState.OutgoingRinging
             playOutgoingRingback()
         } else {
-            _connectionState.value = CallConnectionState.IncomingRinging
-            playIncomingRingtone()
+            // Receiver has already accepted the call before entering CallScreen;
+            // keep incoming ringtone stopped and transition directly to WebRTC handshake.
+            com.example.service.IncomingCallRingtoneController.stop()
+            _connectionState.value = CallConnectionState.Connecting
         }
     }
 
@@ -137,42 +170,67 @@ class WebRtcCallManager(
 
     private fun createLocalTracks(isVideo: Boolean) {
         val factory = peerConnectionFactory ?: return
+        val errors = mutableListOf<String>()
 
-        // Audio Track
-        val audioConstraints = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-        }
-        audioSource = factory.createAudioSource(audioConstraints)
-        localAudioTrack = factory.createAudioTrack("bondly_audio_track", audioSource).apply {
-            setEnabled(true)
-        }
-
-        // Video Track
-        if (isVideo) {
+        // Audio Track (strictly gated on RECORD_AUDIO permission)
+        if (hasAudioPermission()) {
             try {
-                videoCapturer = createCameraCapturer()
-                if (videoCapturer != null) {
-                    surfaceTextureHelper = SurfaceTextureHelper.create("BondlyCaptureThread", eglBase.eglBaseContext)
-                    videoSource = factory.createVideoSource(videoCapturer!!.isScreencast)
-                    videoCapturer!!.initialize(surfaceTextureHelper, context.applicationContext, videoSource!!.capturerObserver)
-                    videoCapturer!!.startCapture(640, 480, 30)
-
-                    localVideoTrack = factory.createVideoTrack("bondly_video_track", videoSource).apply {
-                        setEnabled(true)
-                    }
-
-                    // Attach to local renderer if already initialized
-                    localRenderer?.let {
-                        localVideoTrack?.addSink(it)
-                    }
+                val audioConstraints = MediaConstraints().apply {
+                    mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                }
+                audioSource = factory.createAudioSource(audioConstraints)
+                localAudioTrack = factory.createAudioTrack("bondly_audio_track", audioSource).apply {
+                    setEnabled(true)
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Error creating video capture: ${e.message}", e)
+                Log.e(TAG, "Error creating audio track: ${e.message}", e)
+                errors.add("Microphone could not be started.")
+                localAudioTrack = null
+            }
+        } else {
+            Log.w(TAG, "RECORD_AUDIO permission not granted; microphone track disabled")
+            errors.add("Microphone permission is not granted.")
+            localAudioTrack = null
+        }
+
+        // Video Track (strictly gated on CAMERA permission)
+        if (isVideo) {
+            if (hasCameraPermission()) {
+                try {
+                    videoCapturer = createCameraCapturer()
+                    if (videoCapturer != null) {
+                        surfaceTextureHelper = SurfaceTextureHelper.create("BondlyCaptureThread", eglBase.eglBaseContext)
+                        videoSource = factory.createVideoSource(videoCapturer!!.isScreencast)
+                        videoCapturer!!.initialize(surfaceTextureHelper, context.applicationContext, videoSource!!.capturerObserver)
+                        videoCapturer!!.startCapture(640, 480, 30)
+
+                        localVideoTrack = factory.createVideoTrack("bondly_video_track", videoSource).apply {
+                            setEnabled(true)
+                        }
+
+                        localRenderer?.let { renderer ->
+                            localVideoTrack?.addSink(renderer)
+                        }
+                    } else {
+                        errors.add("Camera hardware unavailable.")
+                        localVideoTrack = null
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error creating video capture: ${e.message}", e)
+                    errors.add("Camera could not be started.")
+                    localVideoTrack = null
+                }
+            } else {
+                Log.w(TAG, "CAMERA permission not granted; video track disabled")
+                errors.add("Camera permission is not granted.")
+                localVideoTrack = null
             }
         }
+
+        _mediaErrorMessage.value = if (errors.isEmpty()) null else errors.joinToString(" ")
     }
 
     private fun createCameraCapturer(): VideoCapturer? {
@@ -234,6 +292,7 @@ class WebRtcCallManager(
                         PeerConnection.IceConnectionState.COMPLETED -> {
                             stopRingtones()
                             _connectionState.value = CallConnectionState.Connected(isVideoCall)
+                            syncTracksAndNotify()
                             startTimer()
                         }
                         PeerConnection.IceConnectionState.FAILED -> {
@@ -258,6 +317,7 @@ class WebRtcCallManager(
                     if (newState == PeerConnection.PeerConnectionState.CONNECTED) {
                         stopRingtones()
                         _connectionState.value = CallConnectionState.Connected(isVideoCall)
+                        syncTracksAndNotify()
                         startTimer()
                     } else if (newState == PeerConnection.PeerConnectionState.FAILED) {
                         _connectionState.value = CallConnectionState.Failed("Direct connection failed")
@@ -421,41 +481,99 @@ class WebRtcCallManager(
         pendingRemoteCandidates.clear()
     }
 
+    private fun syncTracksAndNotify() {
+        val micOn = localAudioTrack?.enabled() == true && audioManager?.isMicrophoneMute != true
+        val camOn = isVideoCall && (localVideoTrack?.enabled() == true)
+        _isMicMuted.value = !micOn
+        _isCameraEnabled.value = camOn
+        onLocalMediaStateChanged(micOn, camOn)
+    }
+
     fun setLocalRenderer(renderer: SurfaceViewRenderer?) {
-        localRenderer = renderer
+        if (localRenderer !== renderer) {
+            localRenderer?.let { old ->
+                try { localVideoTrack?.removeSink(old) } catch (_: Exception) {}
+                try { old.release() } catch (_: Exception) {}
+            }
+            localRenderer = renderer
+            localRendererInitialized = false
+        }
         if (renderer != null && localVideoTrack != null) {
-            renderer.init(eglBase.eglBaseContext, null)
-            renderer.setEnableHardwareScaler(true)
-            renderer.setMirror(true)
-            localVideoTrack?.addSink(renderer)
+            if (!localRendererInitialized) {
+                try {
+                    renderer.init(eglBase.eglBaseContext, null)
+                    renderer.setEnableHardwareScaler(true)
+                    renderer.setMirror(_isFrontCamera.value)
+                    localRendererInitialized = true
+                } catch (e: Exception) {
+                    Log.w(TAG, "Local renderer init note: ${e.message}")
+                }
+            }
+            try { localVideoTrack?.addSink(renderer) } catch (_: Exception) {}
         }
     }
 
     fun setRemoteRenderer(renderer: SurfaceViewRenderer?) {
-        remoteRenderer = renderer
+        if (remoteRenderer !== renderer) {
+            remoteRenderer?.let { old ->
+                try { remoteVideoTrack?.removeSink(old) } catch (_: Exception) {}
+                try { old.release() } catch (_: Exception) {}
+            }
+            remoteRenderer = renderer
+            remoteRendererInitialized = false
+        }
         if (renderer != null) {
-            renderer.init(eglBase.eglBaseContext, null)
-            renderer.setEnableHardwareScaler(true)
-            renderer.setMirror(false)
-            remoteVideoTrack?.addSink(renderer)
+            if (!remoteRendererInitialized) {
+                try {
+                    renderer.init(eglBase.eglBaseContext, null)
+                    renderer.setEnableHardwareScaler(true)
+                    renderer.setMirror(false)
+                    remoteRendererInitialized = true
+                } catch (e: Exception) {
+                    Log.w(TAG, "Remote renderer init note: ${e.message}")
+                }
+            }
+            try { remoteVideoTrack?.addSink(renderer) } catch (_: Exception) {}
         }
     }
 
     fun toggleMic() {
-        val nextMuted = !_isMicMuted.value
-        _isMicMuted.value = nextMuted
-        localAudioTrack?.setEnabled(!nextMuted)
-        audioManager?.isMicrophoneMute = nextMuted
+        val track = localAudioTrack
+        if (track == null) {
+            _isMicMuted.value = true
+            _mediaErrorMessage.value = "Microphone is unavailable or permission was denied."
+            onLocalMediaStateChanged(false, _isCameraEnabled.value)
+            return
+        }
+        val nextEnabled = !track.enabled()
+        track.setEnabled(nextEnabled)
+        audioManager?.isMicrophoneMute = !nextEnabled
+        _isMicMuted.value = !nextEnabled
+        onLocalMediaStateChanged(nextEnabled, isVideoCall && (localVideoTrack?.enabled() == true))
     }
 
     fun toggleCamera() {
-        val next = !_isCameraEnabled.value
-        _isCameraEnabled.value = next
-        localVideoTrack?.setEnabled(next)
+        val track = localVideoTrack
+        if (track == null) {
+            _isCameraEnabled.value = false
+            if (isVideoCall) {
+                _mediaErrorMessage.value = "Camera is unavailable or permission was denied."
+            }
+            onLocalMediaStateChanged(localAudioTrack?.enabled() == true, false)
+            return
+        }
+        val nextEnabled = !track.enabled()
+        track.setEnabled(nextEnabled)
+        _isCameraEnabled.value = nextEnabled
+        onLocalMediaStateChanged(localAudioTrack?.enabled() == true, nextEnabled)
     }
 
     fun switchCamera() {
-        _isFrontCamera.value = !_isFrontCamera.value
+        val nextFront = !_isFrontCamera.value
+        _isFrontCamera.value = nextFront
+        try {
+            localRenderer?.setMirror(nextFront)
+        } catch (_: Exception) {}
         (videoCapturer as? CameraVideoCapturer)?.switchCamera(null)
     }
 
@@ -493,6 +611,7 @@ class WebRtcCallManager(
     }
 
     fun stopRingtones() {
+        com.example.service.IncomingCallRingtoneController.stop()
         ringbackJob?.cancel()
         ringbackJob = null
         try {
@@ -567,6 +686,7 @@ class WebRtcCallManager(
             Log.w(TAG, "Error cleaning WebRTC: ${e.message}")
         }
 
+        audioManager?.isMicrophoneMute = false
         audioManager?.isSpeakerphoneOn = false
         audioManager?.mode = AudioManager.MODE_NORMAL
     }

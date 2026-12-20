@@ -32,10 +32,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.SubcomposeAsyncImage
-import coil.request.ImageRequest
 import com.example.ui.theme.BondlyPink
 import com.example.ui.theme.CharcoalDark
 import com.example.ui.theme.TextWhite
+import com.example.util.BondlyImageCache
+import com.example.util.BondlyImageTier
 
 /**
  * Full-screen image viewer with pinch-to-zoom, pan, swiping between photos (1 to 5),
@@ -164,11 +165,14 @@ private fun ZoomableImagePage(url: String) {
         contentAlignment = Alignment.Center
     ) {
         val context = LocalContext.current
-        val imageRequest = remember(url, retryTrigger) {
-            ImageRequest.Builder(context)
-                .data(url)
-                .crossfade(true)
-                .build()
+        val imageRequest = remember(context, url, retryTrigger) {
+            BondlyImageCache.buildRequest(
+                context = context,
+                model = url,
+                tier = BondlyImageTier.FULL_SCREEN,
+                cacheVersion = retryTrigger,
+                allowCrossfade = true
+            )
         }
 
         SubcomposeAsyncImage(
@@ -188,6 +192,7 @@ private fun ZoomableImagePage(url: String) {
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
+                    BondlyShimmerBox(modifier = Modifier.fillMaxSize())
                     CircularProgressIndicator(
                         color = BondlyPink,
                         strokeWidth = 3.dp,

@@ -25,12 +25,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
-import coil.compose.AsyncImage
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import com.example.util.BondlyErrorClassifier
+import com.example.util.BondlyImageCache
+import com.example.util.BondlyImageTier
 import kotlinx.coroutines.launch
 
 @Composable
@@ -116,6 +117,20 @@ fun DiscoverScreen(
                 it.userId !in actedIds &&
                 it.profileCompleted &&
                 it.profilePhotoUrls.isNotEmpty()
+        }
+    }
+
+    val nextCandidateUrls = remember(candidates) {
+        candidates.drop(1).take(3).map { it.effectivePrimaryPhotoUrl }.filter { it.isNotBlank() }
+    }
+    LaunchedEffect(nextCandidateUrls) {
+        if (nextCandidateUrls.isNotEmpty()) {
+            BondlyImageCache.preloadThumbnails(
+                context = context,
+                urls = nextCandidateUrls,
+                tier = BondlyImageTier.PROFILE_HERO,
+                maxCount = 3
+            )
         }
     }
 
@@ -418,12 +433,13 @@ fun DiscoverScreen(
                             horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val myPhoto = currentUserProfile?.profilePhotoUrls?.firstOrNull() ?: ""
-                            val matchPhoto = match.profilePhotoUrls.firstOrNull() ?: ""
+                            val myPhoto = currentUserProfile?.effectivePrimaryPhotoUrl ?: ""
+                            val matchPhoto = match.effectivePrimaryPhotoUrl
 
-                            AsyncImage(
+                            BondlyNetworkImage(
                                 model = myPhoto,
                                 contentDescription = "You",
+                                tier = BondlyImageTier.AVATAR_SMALL,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .size(82.dp)
@@ -446,9 +462,10 @@ fun DiscoverScreen(
                                 )
                             }
                             Spacer(modifier = Modifier.width(14.dp))
-                            AsyncImage(
+                            BondlyNetworkImage(
                                 model = matchPhoto,
                                 contentDescription = match.displayName,
+                                tier = BondlyImageTier.AVATAR_SMALL,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .size(82.dp)

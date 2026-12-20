@@ -31,15 +31,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import coil.compose.AsyncImage
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.data.upload.PhotoSlotState
 import com.example.data.upload.ProfilePhotoUploadManager
+import com.example.ui.components.BondlyNetworkImage
 import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.components.PrimaryButton
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.BondlySessionUiViewModel
+import com.example.util.BondlyImageTier
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -203,7 +204,7 @@ fun PhotoManagementScreen(
             Spacer(modifier = Modifier.height(12.dp))
 
             Text(
-                text = "Bondly requires 5 photos. Slot 1 is your primary profile cover. Uploads run safely in the background.",
+                text = "Tap \"Set Primary\" on any uploaded photo to make it your main profile cover shown across Discover, Matches, and Chat. All 5 photos stay saved.",
                 color = palette.textMuted,
                 style = MaterialTheme.typography.bodySmall
             )
@@ -244,7 +245,24 @@ fun PhotoManagementScreen(
                             }
                         },
                         onDeleteClick = { uploadManager.clearSlot(slotIndex, currentUserId) },
-                        onRetryClick = { uploadManager.retrySlot(context, slotIndex, currentUserId) }
+                        onRetryClick = { uploadManager.retrySlot(context, slotIndex, currentUserId) },
+                        onSetPrimaryClick = {
+                            uploadManager.promoteSlotToPrimary(slotIndex, currentUserId) { result ->
+                                if (result.isSuccess) {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Primary profile photo updated!",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        result.exceptionOrNull()?.localizedMessage ?: "Failed to update primary photo.",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
                     )
                 }
             }
@@ -261,7 +279,8 @@ private fun PhotoSlotCard(
     isUploadingThis: Boolean,
     onSlotClick: () -> Unit,
     onDeleteClick: () -> Unit,
-    onRetryClick: () -> Unit
+    onRetryClick: () -> Unit,
+    onSetPrimaryClick: () -> Unit
 ) {
     val palette = BondlyTheme.colors
     val borderColor = when {
@@ -287,10 +306,12 @@ private fun PhotoSlotCard(
         val displayUrl = slotState.displayUrl
 
         if (!displayUrl.isNullOrEmpty() && (slotState is PhotoSlotState.Success || slotState is PhotoSlotState.Selected || slotState is PhotoSlotState.Uploading)) {
-            AsyncImage(
+            BondlyNetworkImage(
                 model = displayUrl,
                 contentDescription = "Photo Slot ${slotIndex + 1}",
+                tier = BondlyImageTier.CARD_THUMB,
                 contentScale = ContentScale.Crop,
+                showRetryOnError = true,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -302,32 +323,76 @@ private fun PhotoSlotCard(
                         .align(Alignment.TopStart)
                         .padding(8.dp)
                 ) {
-                    Text(
-                        text = "Primary Cover",
-                        color = TextWhite,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Star,
+                            contentDescription = null,
+                            tint = TextWhite,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = "Primary Photo",
+                            color = TextWhite,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
 
             if (slotState is PhotoSlotState.Success) {
-                Surface(
-                    shape = CircleShape,
-                    color = OnlineGreen,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(8.dp)
-                        .size(24.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Uploaded",
-                            tint = TextWhite,
-                            modifier = Modifier.size(14.dp)
-                        )
+                if (isPrimary) {
+                    Surface(
+                        shape = CircleShape,
+                        color = OnlineGreen,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(8.dp)
+                            .size(24.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = "Uploaded",
+                                tint = TextWhite,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        onClick = onSetPrimaryClick,
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color.Black.copy(alpha = 0.78f),
+                        border = BorderStroke(1.dp, BondlyPink.copy(alpha = 0.85f)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(8.dp)
+                            .minimumInteractiveComponentSize()
+                            .testTag("set_primary_photo_$slotIndex")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.StarOutline,
+                                contentDescription = "Set as primary photo",
+                                tint = BondlyPink,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Set Primary",
+                                color = TextWhite,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }

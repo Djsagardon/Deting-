@@ -176,9 +176,9 @@ test("sortedMatchId produces deterministic pair key regardless of order", () => 
 
 test("resolveChannelId aligns admin_announcement, calls, messages, and matches with Android channels", () => {
   assert.strictEqual(_helpers.resolveChannelId("admin_announcement"), "bondly_announcements_channel");
-  assert.strictEqual(_helpers.resolveChannelId("voice_call"), "bondly_calls_channel");
-  assert.strictEqual(_helpers.resolveChannelId("video_call"), "bondly_calls_channel");
-  assert.strictEqual(_helpers.resolveChannelId("call_cancel"), "bondly_calls_channel");
+  assert.strictEqual(_helpers.resolveChannelId("voice_call"), "bondly_calls_v2_channel");
+  assert.strictEqual(_helpers.resolveChannelId("video_call"), "bondly_calls_v2_channel");
+  assert.strictEqual(_helpers.resolveChannelId("call_cancel"), "bondly_calls_v2_channel");
   assert.strictEqual(_helpers.resolveChannelId("chat"), "bondly_messages_channel");
   assert.strictEqual(_helpers.resolveChannelId("match_request"), "bondly_matches_channel");
   assert.strictEqual(_helpers.resolveChannelId("welcome"), "bondly_general_channel");

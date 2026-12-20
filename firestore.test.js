@@ -2027,4 +2027,276 @@ test("39. Successful match notifications forbid expiresAt while ordinary notific
   assert.strictEqual(permNotifSnap.exists, true);
 });
 
+test("40. Spark call lifecycle & connected-call daily quota: receiver accepts, caller marks connected once, tamper attempts fail", async () => {
+  await seedActiveProfile("userA");
+  await seedActiveProfile("userB");
+  await seedMatch("userA", "userB");
+
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+  const dateKey = "2026-12-18";
+
+  // 1) Caller creates ringing call
+  await assertSucceeds(
+    userADb.collection("calls").doc("callSpark1").set({
+      callId: "callSpark1",
+      callerUid: "userA",
+      receiverUid: "userB",
+      callType: "voice",
+      status: "ringing",
+      quotaConsumed: false,
+      callConnected: false,
+    })
+  );
+
+  // 2) Caller CANNOT mark call active or accepted, nor mark quotaConsumed while ringing
+  await assertFails(
+    userADb.collection("calls").doc("callSpark1").update({ status: "active" })
+  );
+  await assertFails(
+    userADb.collection("calls").doc("callSpark1").update({
+      callConnected: true,
+      quotaConsumed: true,
+      quotaConsumedDateKey: dateKey,
+    })
+  );
+
+  // 3) Receiver transitions ringing -> active, then sets answer + accepted
+  await assertSucceeds(
+    userBDb.collection("calls").doc("callSpark1").update({ status: "active" })
+  );
+  await assertSucceeds(
+    userBDb.collection("calls").doc("callSpark1").update({
+      status: "accepted",
+      answer: { type: "answer", sdp: "v=0..." },
+    })
+  );
+
+  // 4) Caller atomically records connected call quota once in calls + daily_usage
+  const quotaBatch = userADb.batch();
+  quotaBatch.update(userADb.collection("calls").doc("callSpark1"), {
+    callConnected: true,
+    quotaConsumed: true,
+    quotaConsumedDateKey: dateKey,
+  });
+  quotaBatch.set(
+    userADb.collection("users").doc("userA").collection("daily_usage").doc(dateKey),
+    {
+      dateKey,
+      messagesSent: 0,
+      connectedCallsCount: 1,
+      discoverImpressionsCount: 0,
+      countedCallIds: ["callSpark1"],
+    }
+  );
+  await assertSucceeds(quotaBatch.commit());
+
+  // 5) Caller CANNOT exceed 1 connected call/day, reset count to 0, or delete daily_usage
+  await assertFails(
+    userADb.collection("users").doc("userA").collection("daily_usage").doc(dateKey).update({
+      connectedCallsCount: 0,
+      countedCallIds: ["callSpark1"],
+    })
+  );
+  await assertFails(
+    userADb.collection("users").doc("userA").collection("daily_usage").doc(dateKey).update({
+      connectedCallsCount: 2,
+      countedCallIds: ["callSpark1", "callSpark2"],
+    })
+  );
+  await assertFails(
+    userADb.collection("users").doc("userA").collection("daily_usage").doc(dateKey).delete()
+  );
+
+  // 6) Both caller or receiver can end the connected call
+  await assertSucceeds(
+    userADb.collection("calls").doc("callSpark1").update({ status: "ended", durationSeconds: 42 })
+  );
+});
+
+test("41. Spark Discover daily quota increments monotonically up to 10/day and verified user public_profile healing succeeds", async () => {
+  await seedActiveProfile("userA", { verificationStatus: "verified" });
+  await seedActiveProfile("userB", { verificationStatus: "unverified" });
+
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+  const dateKey = "2026-12-18";
+
+  // Owner initializes discoverImpressionsCount = 6 -> succeeds
+  await assertSucceeds(
+    userADb.collection("users").doc("userA").collection("daily_usage").doc(dateKey).set({
+      dateKey,
+      messagesSent: 0,
+      connectedCallsCount: 0,
+      discoverImpressionsCount: 6,
+    })
+  );
+
+  // Owner monotonically increments 6 -> 10 -> succeeds
+  await assertSucceeds(
+    userADb.collection("users").doc("userA").collection("daily_usage").doc(dateKey).update({
+      dateKey,
+      discoverImpressionsCount: 10,
+    })
+  );
+
+  // Owner CANNOT decrement 10 -> 4 or exceed 10 -> 11
+  await assertFails(
+    userADb.collection("users").doc("userA").collection("daily_usage").doc(dateKey).update({
+      discoverImpressionsCount: 4,
+    })
+  );
+  await assertFails(
+    userADb.collection("users").doc("userA").collection("daily_usage").doc(dateKey).update({
+      discoverImpressionsCount: 11,
+    })
+  );
+
+  // Verified user healing missing public_profiles/{uid} with matching verified status SUCCEEDS
+  await assertSucceeds(
+    userADb.collection("public_profiles").doc("userA").set({
+      userId: "userA",
+      displayName: "Alice",
+      verificationStatus: "verified",
+      accountStatus: "active",
+      profileCompleted: true,
+    })
+  );
+
+  // Unverified user CANNOT self-assign verified status on public_profiles/{uid}
+  await assertFails(
+    userBDb.collection("public_profiles").doc("userB").set({
+      userId: "userB",
+      displayName: "Bob",
+      verificationStatus: "verified",
+      accountStatus: "active",
+      profileCompleted: true,
+    })
+  );
+});
+
+test("42. Primary photo selection & face verification metadata rules keep biometric fields private and block client self-verification", async () => {
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const adminDb = testEnv.authenticatedContext("adminUser", { role: "admin" }).firestore();
+
+  // Client can record preliminary on-device selfie check and primary photo metadata
+  await assertSucceeds(
+    userADb.collection("users").doc("userA").set({
+      userId: "userA",
+      displayName: "Alice",
+      profilePhotoUrls: ["https://i.ibb.co/p2.jpg", "https://i.ibb.co/p1.jpg"],
+      primaryPhotoUrl: "https://i.ibb.co/p2.jpg",
+      primaryPhotoIndex: 0,
+      totalPhotoCount: 2,
+      faceVerificationStatus: "selfie_checked_client",
+      faceVerificationMethod: "mlkit_on_device_landmark_liveness",
+      faceVerificationReason: "Preliminary on-device check passed",
+      faceVerificationAttempts: 1,
+      role: "user",
+      accountStatus: "active",
+    })
+  );
+
+  // Client can switch to manual_review_requested
+  await assertSucceeds(
+    userADb.collection("users").doc("userA").update({
+      faceVerificationStatus: "manual_review_requested",
+      faceVerificationAttempts: 2,
+    })
+  );
+
+  // Client CANNOT self-assign faceVerificationStatus == 'verified' on update or create
+  await assertFails(
+    userADb.collection("users").doc("userA").update({
+      faceVerificationStatus: "verified",
+    })
+  );
+  await assertFails(
+    testEnv.authenticatedContext("userNew").firestore().collection("users").doc("userNew").set({
+      userId: "userNew",
+      displayName: "Spoofer",
+      faceVerificationStatus: "verified",
+    })
+  );
+
+  // Admin CAN mark faceVerificationStatus == 'verified'
+  await assertSucceeds(
+    adminDb.collection("users").doc("userA").update({
+      faceVerificationStatus: "verified",
+    })
+  );
+
+  // Public profile allows primaryPhotoUrl/primaryPhotoIndex but strictly rejects faceVerification* fields
+  await assertSucceeds(
+    userADb.collection("public_profiles").doc("userA").set({
+      userId: "userA",
+      displayName: "Alice",
+      profilePhotoUrls: ["https://i.ibb.co/p2.jpg", "https://i.ibb.co/p1.jpg"],
+      primaryPhotoUrl: "https://i.ibb.co/p2.jpg",
+      primaryPhotoIndex: 0,
+      photoUrl: "https://i.ibb.co/p2.jpg",
+      totalPhotoCount: 2,
+      profileCompleted: true,
+    })
+  );
+  await assertFails(
+    userADb.collection("public_profiles").doc("userA").set({
+      userId: "userA",
+      displayName: "Alice",
+      faceVerificationStatus: "selfie_checked_client",
+    })
+  );
+});
+
+test("43. WebRTC call media-state flags enforce strict caller vs receiver ownership", async () => {
+  await seedActiveProfile("userA");
+  await seedActiveProfile("userB");
+  await seedMatch("userA", "userB");
+
+  const userADb = testEnv.authenticatedContext("userA").firestore();
+  const userBDb = testEnv.authenticatedContext("userB").firestore();
+
+  await assertSucceeds(
+    userADb.collection("calls").doc("callMedia1").set({
+      callId: "callMedia1",
+      callerUid: "userA",
+      receiverUid: "userB",
+      callType: "video",
+      status: "ringing",
+      callerMicEnabled: true,
+      callerCameraEnabled: true,
+      receiverMicEnabled: true,
+      receiverCameraEnabled: true,
+    })
+  );
+
+  // Caller can update ONLY callerMicEnabled/callerCameraEnabled
+  await assertSucceeds(
+    userADb.collection("calls").doc("callMedia1").update({
+      callerMicEnabled: false,
+      callerCameraEnabled: false,
+    })
+  );
+  await assertFails(
+    userADb.collection("calls").doc("callMedia1").update({
+      receiverMicEnabled: false,
+    })
+  );
+
+  // Receiver can update ONLY receiverMicEnabled/receiverCameraEnabled
+  await assertSucceeds(
+    userBDb.collection("calls").doc("callMedia1").update({
+      receiverMicEnabled: false,
+      receiverCameraEnabled: true,
+    })
+  );
+  await assertFails(
+    userBDb.collection("calls").doc("callMedia1").update({
+      callerCameraEnabled: true,
+    })
+  );
+});
+
+
+
 

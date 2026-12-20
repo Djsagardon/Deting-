@@ -32,16 +32,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.data.upload.PhotoSlotState
 import com.example.data.upload.ProfilePhotoUploadManager
+import com.example.ui.components.BondlyNetworkImage
 import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.SecondaryButton
 import com.example.ui.theme.*
 import com.example.util.AllIndianStatesAndUTs
+import com.example.util.BondlyImageTier
 import com.example.util.AvailableHobbies
 import com.example.util.DobValidationResult
 import com.example.util.DobValidator
@@ -186,7 +187,7 @@ fun OnboardingProfileScreen(
                             color = TextWhite
                         )
                         Text(
-                            text = "Step $currentStep of 4",
+                            text = "Step $currentStep of 5",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = BondlyPink
@@ -194,7 +195,7 @@ fun OnboardingProfileScreen(
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     LinearProgressIndicator(
-                        progress = { currentStep / 4f },
+                        progress = { currentStep / 5f },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(6.dp)
@@ -896,10 +897,12 @@ fun OnboardingProfileScreen(
                                         ) {
                                             val displayUri = slotState.displayUrl
                                             if (displayUri != null) {
-                                                AsyncImage(
+                                                BondlyNetworkImage(
                                                     model = displayUri,
                                                     contentDescription = "Photo ${idx + 1}",
+                                                    tier = BondlyImageTier.CARD_THUMB,
                                                     contentScale = ContentScale.Crop,
+                                                    showRetryOnError = true,
                                                     modifier = Modifier.fillMaxSize()
                                                 )
 
@@ -1035,7 +1038,34 @@ fun OnboardingProfileScreen(
 
                         4 -> {
                             // =========================================================================
-                            // STEP 4: COMMUNITY RULES, LIVE BACKGROUND UPLOAD STATUS & FINAL ACTIVATION
+                            // STEP 4: LIVE SELFIE VERIFICATION (FREE ON-DEVICE ML KIT + ACTIVE LIVENESS)
+                            // =========================================================================
+                            val uploadedUrlsForFace = remember(photoSlots) {
+                                photoSlots.mapNotNull { (it as? PhotoSlotState.Success)?.remoteUrl }
+                            }
+                            val stillUploadingFace = isSequentialUploading || photoSlots.any {
+                                it is PhotoSlotState.Selected || it is PhotoSlotState.Uploading
+                            }
+                            FaceVerificationStepContent(
+                                uploadedPhotoUrls = uploadedUrlsForFace,
+                                photosStillUploading = stillUploadingFace,
+                                initialStatus = uiState.faceVerificationStatus,
+                                initialAttempts = uiState.faceVerificationAttempts,
+                                onVerificationResult = { status, method, reason, attemptCount, consentGiven ->
+                                    onboardingViewModel.updateFaceVerification(
+                                        status = status,
+                                        method = method,
+                                        reason = reason,
+                                        attempts = attemptCount,
+                                        consentGiven = consentGiven
+                                    )
+                                }
+                            )
+                        }
+
+                        5 -> {
+                            // =========================================================================
+                            // STEP 5: COMMUNITY RULES, LIVE BACKGROUND UPLOAD STATUS & FINAL ACTIVATION
                             // =========================================================================
                             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                                 Text("Bondly Community Code", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextWhite)
@@ -1223,7 +1253,8 @@ fun OnboardingProfileScreen(
                         PrimaryButton(
                             text = when (currentStep) {
                                 3 -> "Continue"
-                                4 -> "Finish & Start Bonding"
+                                4 -> "Continue to Rules"
+                                5 -> "Finish & Start Bonding"
                                 else -> "Next"
                             },
                             isLoading = isSaving,
@@ -1284,7 +1315,7 @@ fun OnboardingProfileScreen(
                                     }
 
                                     3 -> {
-                                        // Non-blocking Continue: navigate immediately to Step 4 as soon as 5 photos
+                                        // Navigate immediately to Step 4 (Live Selfie Verification) once 5 photos
                                         // are selected while uploads (and any needed retries) run in the background.
                                         val selectedOrActive = uploadManager.countSelectedOrActive()
                                         if (selectedOrActive < 5) {
@@ -1298,6 +1329,14 @@ fun OnboardingProfileScreen(
                                     }
 
                                     4 -> {
+                                        if (!com.example.verification.FaceVerificationStatus.isStepSatisfied(uiState.faceVerificationStatus)) {
+                                            onboardingViewModel.setErrorMessage("Please complete the live selfie check or request manual review to continue.")
+                                            return@PrimaryButton
+                                        }
+                                        onboardingViewModel.setCurrentStep(5)
+                                    }
+
+                                    5 -> {
                                         if (selectedState.isBlank()) {
                                             onboardingViewModel.setErrorMessage("Please select your state.")
                                             return@PrimaryButton
@@ -1391,12 +1430,24 @@ fun OnboardingProfileScreen(
                                                     isMobileVerified = baseProfile.isMobileVerified,
                                                     mobileConfirmationStatus = if (baseProfile.isMobileVerified) "verified" else "in_app_confirmed",
                                                     profilePhotoUrls = finalPhotoUrls,
+                                                    primaryPhotoUrl = finalPhotoUrls.firstOrNull().orEmpty(),
+                                                    primaryPhotoIndex = 0,
                                                     totalPhotoCount = finalPhotoUrls.size,
                                                     bio = bio.trim(),
                                                     interests = selectedHobbies.toList(),
                                                     datingPreference = datingPreference,
                                                     rulesAccepted = true,
                                                     profileCompleted = true,
+                                                    faceVerificationStatus = uiState.faceVerificationStatus.ifBlank { "not_started" },
+                                                    faceVerificationMethod = uiState.faceVerificationMethod,
+                                                    faceVerificationReason = uiState.faceVerificationReason.take(300),
+                                                    faceVerificationAttempts = uiState.faceVerificationAttempts,
+                                                    faceVerificationConsentAt = if (uiState.faceVerificationConsentGiven) {
+                                                        baseProfile.faceVerificationConsentAt ?: com.google.firebase.Timestamp.now()
+                                                    } else {
+                                                        baseProfile.faceVerificationConsentAt
+                                                    },
+                                                    faceVerificationUpdatedAt = com.google.firebase.Timestamp.now(),
                                                     userLevel = maxOf(baseProfile.userLevel, 1)
                                                 )
                                                 val saveResult = repository.completeOnboardingProfile(profileToSave)

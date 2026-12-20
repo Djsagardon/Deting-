@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,12 +28,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import coil.compose.AsyncImage
+import androidx.core.content.ContextCompat
 import com.example.data.model.CallSession
 import com.example.data.repository.BondlyRepository
 import com.example.data.webrtc.CallConnectionState
 import com.example.data.webrtc.WebRtcCallManager
+import com.example.service.BondlyNotificationManager
+import com.example.service.IncomingCallRingtoneController
+import com.example.ui.components.BondlyNetworkImage
 import com.example.ui.theme.*
+import com.example.util.BondlyImageTier
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.webrtc.SurfaceViewRenderer
 
@@ -47,9 +56,20 @@ fun CallScreen(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
-    var handledAnswer by remember { mutableStateOf(false) }
-    var handledOffer by remember { mutableStateOf(false) }
-    val receivedCandidateIds = remember { mutableSetOf<String>() }
+    var handledAnswer by remember(callId) { mutableStateOf(false) }
+    var handledOffer by remember(callId) { mutableStateOf(false) }
+    var hasRecordedQuota by remember(callId) { mutableStateOf(false) }
+    var hasEndedRemotelyOrFinished by remember(callId) { mutableStateOf(false) }
+    var remoteMicEnabled by remember(callId) { mutableStateOf(true) }
+    var remoteCameraEnabled by remember(callId) { mutableStateOf(isVideo) }
+    var webRtcInitialized by remember(callId) { mutableStateOf(false) }
+    var permissionsChecked by remember(callId) {
+        val hasAudio = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCam = !isVideo || ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        mutableStateOf(hasAudio && hasCam)
+    }
+    var permissionDeniedError by remember(callId) { mutableStateOf(false) }
+    val receivedCandidateIds = remember(callId) { mutableSetOf<String>() }
 
     val callManager = remember(callId) {
         WebRtcCallManager(
@@ -74,11 +94,52 @@ fun CallScreen(
                 }
             },
             onCallEndedCallback = { _, duration ->
+                if (!hasEndedRemotelyOrFinished) {
+                    hasEndedRemotelyOrFinished = true
+                    coroutineScope.launch {
+                        repository.updateCallStatus(callId, "ended", duration, bypassConnectivityCheck = true)
+                    }
+                }
+            },
+            onLocalMediaStateChanged = { micEnabled, cameraEnabled ->
                 coroutineScope.launch {
-                    repository.updateCallStatus(callId, "ended", duration)
+                    repository.updateCallMediaState(
+                        callId = callId,
+                        isCaller = !isIncoming,
+                        micEnabled = micEnabled,
+                        cameraEnabled = cameraEnabled
+                    )
                 }
             }
         )
+    }
+
+    val runtimePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { perms ->
+        val audioOk = perms[Manifest.permission.RECORD_AUDIO] == true
+        val camOk = !isVideo || perms[Manifest.permission.CAMERA] == true
+        if (audioOk && camOk) {
+            permissionDeniedError = false
+            permissionsChecked = true
+        } else {
+            permissionDeniedError = true
+            Toast.makeText(
+                context,
+                if (isVideo) "Microphone and camera permissions are required for video calls."
+                else "Microphone permission is required for voice calls.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    fun finishCallUiOnce() {
+        if (!hasEndedRemotelyOrFinished) {
+            hasEndedRemotelyOrFinished = true
+            onCallFinished()
+        } else {
+            onCallFinished()
+        }
     }
 
     val connectionState by callManager.connectionState.collectAsState()
@@ -87,26 +148,66 @@ fun CallScreen(
     val isFrontCamera by callManager.isFrontCamera.collectAsState()
     val isSpeakerOn by callManager.isSpeakerOn.collectAsState()
     val callDuration by callManager.callDurationSeconds.collectAsState()
+    val mediaErrorMessage by callManager.mediaErrorMessage.collectAsState()
+
+    LaunchedEffect(connectionState, callId) {
+        if (!isIncoming && connectionState is CallConnectionState.Connected && !hasRecordedQuota && callId.isNotEmpty()) {
+            hasRecordedQuota = true
+            repository.recordConnectedCallQuota(callId)
+        }
+    }
 
     DisposableEffect(callId) {
         onDispose {
+            IncomingCallRingtoneController.stop(callId)
             callManager.release()
         }
     }
 
-    // Initialize WebRTC signaling lifecycle
-    LaunchedEffect(callId) {
-        if (callId.isNotEmpty()) {
+    // Request required permissions before initializing WebRTC hardware tracks
+    LaunchedEffect(callId, permissionsChecked) {
+        if (!permissionsChecked && !permissionDeniedError) {
+            val perms = if (isVideo) {
+                arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+            } else {
+                arrayOf(Manifest.permission.RECORD_AUDIO)
+            }
+            runtimePermissionLauncher.launch(perms)
+        }
+    }
+
+    // Initialize WebRTC signaling lifecycle strictly after permissions are confirmed
+    LaunchedEffect(callId, permissionsChecked) {
+        if (callId.isNotEmpty() && permissionsChecked && !webRtcInitialized) {
+            webRtcInitialized = true
+            IncomingCallRingtoneController.stop(callId)
+            BondlyNotificationManager.cancelCallNotification(context, callId)
             callManager.initWebRtc(isVideo = isVideo, isCaller = !isIncoming)
 
             if (!isIncoming) {
                 // Caller generates offer
                 callManager.startOutgoingCall()
 
+                // 45-second unanswered ring timeout so calls never hang indefinitely in "ringing"
+                launch {
+                    delay(45_000L)
+                    if (!handledAnswer && !hasEndedRemotelyOrFinished &&
+                        callManager.connectionState.value is CallConnectionState.OutgoingRinging
+                    ) {
+                        hasEndedRemotelyOrFinished = true
+                        Toast.makeText(context, "No answer from $targetName", Toast.LENGTH_SHORT).show()
+                        repository.updateCallStatus(callId, "missed", 0, bypassConnectivityCheck = true)
+                        callManager.endCall("No answer")
+                        onCallFinished()
+                    }
+                }
+
                 // Listen for receiver's answer and status updates
                 launch {
                     repository.observeCallSession(callId).collect { session ->
                         if (session != null) {
+                            remoteMicEnabled = session.receiverMicEnabled
+                            remoteCameraEnabled = session.receiverCameraEnabled
                             if (!handledAnswer && session.answer != null) {
                                 val answerSdp = session.answer["sdp"]
                                 if (!answerSdp.isNullOrEmpty()) {
@@ -115,17 +216,32 @@ fun CallScreen(
                                 }
                             }
 
-                            if (session.status == "rejected") {
-                                Toast.makeText(context, "$targetName declined the call", Toast.LENGTH_SHORT).show()
-                                callManager.endCall("Call declined")
-                                onCallFinished()
-                            } else if (session.status == "ended") {
-                                callManager.endCall("Call ended")
-                                onCallFinished()
-                            } else if (session.status == "busy") {
-                                Toast.makeText(context, "$targetName is currently busy", Toast.LENGTH_SHORT).show()
-                                callManager.endCall("User busy")
-                                onCallFinished()
+                            if (!hasEndedRemotelyOrFinished) {
+                                when (session.status) {
+                                    "rejected" -> {
+                                        hasEndedRemotelyOrFinished = true
+                                        Toast.makeText(context, "$targetName declined the call", Toast.LENGTH_SHORT).show()
+                                        callManager.endCall("Call declined")
+                                        onCallFinished()
+                                    }
+                                    "busy" -> {
+                                        hasEndedRemotelyOrFinished = true
+                                        Toast.makeText(context, "$targetName is currently busy", Toast.LENGTH_SHORT).show()
+                                        callManager.endCall("User busy")
+                                        onCallFinished()
+                                    }
+                                    "missed", "timeout" -> {
+                                        hasEndedRemotelyOrFinished = true
+                                        Toast.makeText(context, "No answer from $targetName", Toast.LENGTH_SHORT).show()
+                                        callManager.endCall("No answer")
+                                        onCallFinished()
+                                    }
+                                    "ended", "failed" -> {
+                                        hasEndedRemotelyOrFinished = true
+                                        callManager.endCall("Call ended")
+                                        onCallFinished()
+                                    }
+                                }
                             }
                         }
                     }
@@ -143,10 +259,12 @@ fun CallScreen(
                     }
                 }
             } else {
-                // Receiver listens for offer
+                // Receiver listens for offer and terminal statuses
                 launch {
                     repository.observeCallSession(callId).collect { session ->
                         if (session != null) {
+                            remoteMicEnabled = session.callerMicEnabled
+                            remoteCameraEnabled = session.callerCameraEnabled
                             if (!handledOffer && session.offer != null) {
                                 val offerSdp = session.offer["sdp"]
                                 if (!offerSdp.isNullOrEmpty()) {
@@ -155,7 +273,11 @@ fun CallScreen(
                                 }
                             }
 
-                            if (session.status == "ended") {
+                            if (!hasEndedRemotelyOrFinished &&
+                                session.status in setOf("ended", "rejected", "missed", "timeout", "busy", "failed")
+                            ) {
+                                hasEndedRemotelyOrFinished = true
+                                Toast.makeText(context, "Call ended", Toast.LENGTH_SHORT).show()
                                 callManager.endCall("Call ended")
                                 onCallFinished()
                             }
@@ -216,8 +338,8 @@ fun CallScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Placeholder if remote video not connected yet
-                if (connectionState !is CallConnectionState.Connected) {
+                // Placeholder if remote video not connected OR remote peer turned off camera
+                if (connectionState !is CallConnectionState.Connected || !remoteCameraEnabled) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -236,10 +358,26 @@ fun CallScreen(
                                         .clip(CircleShape)
                                         .background(BondlyPink.copy(alpha = 0.2f))
                                 )
-                                AsyncImage(
-                                    model = targetPhoto.ifEmpty { "https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80" },
+                                BondlyNetworkImage(
+                                    model = targetPhoto,
                                     contentDescription = targetName,
+                                    tier = BondlyImageTier.AVATAR_SMALL,
                                     contentScale = ContentScale.Crop,
+                                    fallbackContent = {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(CharcoalCardElevated),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Person,
+                                                contentDescription = targetName,
+                                                tint = TextWhite,
+                                                modifier = Modifier.size(44.dp)
+                                            )
+                                        }
+                                    },
                                     modifier = Modifier
                                         .size(100.dp)
                                         .clip(CircleShape)
@@ -255,11 +393,12 @@ fun CallScreen(
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = when (connectionState) {
-                                    is CallConnectionState.OutgoingRinging -> "Ringing..."
-                                    is CallConnectionState.IncomingRinging -> "Incoming video call..."
-                                    is CallConnectionState.Connecting -> "Connecting WebRTC..."
-                                    is CallConnectionState.Failed -> "Connection failed"
+                                text = when {
+                                    connectionState is CallConnectionState.Connected && !remoteCameraEnabled -> "$targetName turned off their camera"
+                                    connectionState is CallConnectionState.OutgoingRinging -> "Ringing..."
+                                    connectionState is CallConnectionState.IncomingRinging -> "Incoming video call..."
+                                    connectionState is CallConnectionState.Connecting -> "Connecting WebRTC..."
+                                    connectionState is CallConnectionState.Failed -> "Connection failed"
                                     else -> "Starting video call..."
                                 },
                                 color = if (connectionState is CallConnectionState.Failed) ErrorRed else TextLightGrey,
@@ -416,10 +555,26 @@ fun CallScreen(
                             .background(BondlyPurple.copy(alpha = 0.25f))
                     )
                     // Profile Photo
-                    AsyncImage(
-                        model = targetPhoto.ifEmpty { "https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80" },
+                    BondlyNetworkImage(
+                        model = targetPhoto,
                         contentDescription = targetName,
+                        tier = BondlyImageTier.AVATAR_SMALL,
                         contentScale = ContentScale.Crop,
+                        fallbackContent = {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(CharcoalCardElevated),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Person,
+                                    contentDescription = targetName,
+                                    tint = TextWhite,
+                                    modifier = Modifier.size(52.dp)
+                                )
+                            }
+                        },
                         modifier = Modifier
                             .size(120.dp)
                             .clip(CircleShape)
@@ -468,6 +623,53 @@ fun CallScreen(
                         )
                     }
                 }
+            }
+        }
+
+        // Remote peer mute indicator badge
+        if (connectionState is CallConnectionState.Connected && !remoteMicEnabled) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(top = 76.dp, start = 16.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = Color.Black.copy(alpha = 0.72f),
+                border = androidx.compose.foundation.BorderStroke(1.dp, WarningOrange.copy(alpha = 0.8f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.MicOff, contentDescription = null, tint = WarningOrange, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("$targetName is muted", color = TextWhite, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // Local hardware/permission error banner (honestly reflects unavailable camera/mic)
+        val displayMediaError = when {
+            permissionDeniedError -> if (isVideo) "Microphone and camera permissions are required to join this video call." else "Microphone permission is required to join this voice call."
+            !mediaErrorMessage.isNullOrBlank() -> mediaErrorMessage
+            else -> null
+        }
+        if (displayMediaError != null) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 104.dp),
+                shape = RoundedCornerShape(14.dp),
+                color = ErrorRed.copy(alpha = 0.92f)
+            ) {
+                Text(
+                    text = displayMediaError,
+                    color = TextWhite,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                )
             }
         }
 
@@ -564,11 +766,16 @@ fun CallScreen(
                 // End Call Button
                 IconButton(
                     onClick = {
-                        coroutineScope.launch {
-                            val duration = callDuration
-                            callManager.endCall("Call ended by user")
-                            repository.updateCallStatus(callId, "ended", duration)
-                            onCallFinished()
+                        if (!hasEndedRemotelyOrFinished) {
+                            hasEndedRemotelyOrFinished = true
+                            coroutineScope.launch {
+                                val duration = callDuration
+                                callManager.endCall("Call ended by user")
+                                repository.updateCallStatus(callId, "ended", duration, bypassConnectivityCheck = true)
+                                onCallFinished()
+                            }
+                        } else {
+                            finishCallUiOnce()
                         }
                     },
                     modifier = Modifier

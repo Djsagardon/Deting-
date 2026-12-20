@@ -118,7 +118,43 @@ object NetworkConnectivityManager {
      */
     fun isConnected(): Boolean {
         val cm = connectivityManager ?: appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        return if (cm != null) evaluateActiveNetwork(cm) else _isOnline.value
+        return if (cm != null) {
+            val connected = evaluateActiveNetwork(cm)
+            if (_isOnline.value != connected) {
+                _isOnline.value = connected
+            }
+            connected
+        } else {
+            _isOnline.value
+        }
+    }
+
+    /**
+     * Returns true when the active connection is metered (e.g. cellular data) or reports
+     * low downstream bandwidth (< 5 Mbps), so background preloading stays conservative.
+     */
+    fun isSlowOrMeteredConnection(): Boolean {
+        val cm = connectivityManager ?: appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        return try {
+            val activeNetwork = cm.activeNetwork ?: return true
+            val capabilities = cm.getNetworkCapabilities(activeNetwork) ?: return true
+            val isMetered = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            val downstreamKbps = capabilities.linkDownstreamBandwidthKbps
+            val isSlow = downstreamKbps in 1..4999
+            isMetered || isSlow
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Returns how many upcoming thumbnails are safe to preload in the background
+     * without wasting mobile data on slow or metered networks.
+     */
+    fun recommendedPreloadCount(defaultCount: Int = 3): Int {
+        if (!isConnected()) return 0
+        return if (isSlowOrMeteredConnection()) 1 else defaultCount
     }
 
     /**

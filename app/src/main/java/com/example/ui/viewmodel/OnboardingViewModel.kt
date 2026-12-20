@@ -33,6 +33,11 @@ data class OnboardingUiState(
     val mobileNumber: String = "",
     val isMobileConfirmed: Boolean = false,
     val hasAcceptedRules: Boolean = false,
+    val faceVerificationStatus: String = "not_started",
+    val faceVerificationMethod: String = "",
+    val faceVerificationReason: String = "",
+    val faceVerificationAttempts: Int = 0,
+    val faceVerificationConsentGiven: Boolean = false,
     val targetSingleSlotIndex: Int = -1,
     val preservedMemberId: String = "",
     val baseProfile: UserProfile? = null,
@@ -71,6 +76,11 @@ class OnboardingViewModel(
         private const val KEY_MOBILE = "onboarding_mobile"
         private const val KEY_MOBILE_CONFIRMED = "onboarding_mobile_confirmed"
         private const val KEY_RULES_ACCEPTED = "onboarding_rules_accepted"
+        private const val KEY_FACE_STATUS = "onboarding_face_status"
+        private const val KEY_FACE_METHOD = "onboarding_face_method"
+        private const val KEY_FACE_REASON = "onboarding_face_reason"
+        private const val KEY_FACE_ATTEMPTS = "onboarding_face_attempts"
+        private const val KEY_FACE_CONSENT = "onboarding_face_consent"
         private const val KEY_TARGET_SLOT = "onboarding_target_single_slot"
         private const val KEY_PRESERVED_MEMBER_ID = "onboarding_preserved_member_id"
         private const val KEY_PHOTO_SLOTS = "onboarding_photo_slots"
@@ -100,6 +110,11 @@ class OnboardingViewModel(
         savedStateHandle[KEY_MOBILE] = state.mobileNumber
         savedStateHandle[KEY_MOBILE_CONFIRMED] = state.isMobileConfirmed
         savedStateHandle[KEY_RULES_ACCEPTED] = state.hasAcceptedRules
+        savedStateHandle[KEY_FACE_STATUS] = state.faceVerificationStatus
+        savedStateHandle[KEY_FACE_METHOD] = state.faceVerificationMethod
+        savedStateHandle[KEY_FACE_REASON] = state.faceVerificationReason
+        savedStateHandle[KEY_FACE_ATTEMPTS] = state.faceVerificationAttempts
+        savedStateHandle[KEY_FACE_CONSENT] = state.faceVerificationConsentGiven
         savedStateHandle[KEY_TARGET_SLOT] = state.targetSingleSlotIndex
         savedStateHandle[KEY_PRESERVED_MEMBER_ID] = state.preservedMemberId
     }
@@ -108,8 +123,9 @@ class OnboardingViewModel(
         listOf(
             KEY_USER_ID, KEY_STEP, KEY_FULL_NAME, KEY_BIRTH_DAY, KEY_BIRTH_MONTH, KEY_BIRTH_YEAR,
             KEY_GENDER, KEY_STATE, KEY_CITY, KEY_BIO, KEY_HOBBIES, KEY_DATING_PREF,
-            KEY_MOBILE, KEY_MOBILE_CONFIRMED, KEY_RULES_ACCEPTED, KEY_TARGET_SLOT,
-            KEY_PRESERVED_MEMBER_ID, KEY_PHOTO_SLOTS
+            KEY_MOBILE, KEY_MOBILE_CONFIRMED, KEY_RULES_ACCEPTED,
+            KEY_FACE_STATUS, KEY_FACE_METHOD, KEY_FACE_REASON, KEY_FACE_ATTEMPTS, KEY_FACE_CONSENT,
+            KEY_TARGET_SLOT, KEY_PRESERVED_MEMBER_ID, KEY_PHOTO_SLOTS
         ).forEach { savedStateHandle.remove<Any>(it) }
     }
 
@@ -226,7 +242,7 @@ class OnboardingViewModel(
 
                 val restoredState = OnboardingUiState(
                     userId = userId,
-                    currentStep = (savedStateHandle.get<Int>(KEY_STEP) ?: 1).coerceIn(1, 4),
+                    currentStep = (savedStateHandle.get<Int>(KEY_STEP) ?: 1).coerceIn(1, 5),
                     fullName = savedStateHandle.get<String>(KEY_FULL_NAME) ?: initialProfile?.displayName.orEmpty(),
                     birthDay = savedStateHandle.get<String>(KEY_BIRTH_DAY) ?: "",
                     birthMonth = savedStateHandle.get<String>(KEY_BIRTH_MONTH) ?: "",
@@ -242,6 +258,16 @@ class OnboardingViewModel(
                     mobileNumber = savedStateHandle.get<String>(KEY_MOBILE) ?: initialProfile?.maskedMobileNumber.orEmpty(),
                     isMobileConfirmed = savedStateHandle.get<Boolean>(KEY_MOBILE_CONFIRMED) ?: false,
                     hasAcceptedRules = savedStateHandle.get<Boolean>(KEY_RULES_ACCEPTED) ?: false,
+                    faceVerificationStatus = savedStateHandle.get<String>(KEY_FACE_STATUS)
+                        ?: initialProfile?.faceVerificationStatus.orEmpty().ifBlank { "not_started" },
+                    faceVerificationMethod = savedStateHandle.get<String>(KEY_FACE_METHOD)
+                        ?: initialProfile?.faceVerificationMethod.orEmpty(),
+                    faceVerificationReason = savedStateHandle.get<String>(KEY_FACE_REASON)
+                        ?: initialProfile?.faceVerificationReason.orEmpty(),
+                    faceVerificationAttempts = savedStateHandle.get<Int>(KEY_FACE_ATTEMPTS)
+                        ?: initialProfile?.faceVerificationAttempts ?: 0,
+                    faceVerificationConsentGiven = savedStateHandle.get<Boolean>(KEY_FACE_CONSENT)
+                        ?: (initialProfile?.faceVerificationConsentAt != null),
                     targetSingleSlotIndex = savedStateHandle.get<Int>(KEY_TARGET_SLOT) ?: -1,
                     preservedMemberId = (savedStateHandle.get<String>(KEY_PRESERVED_MEMBER_ID) ?: "")
                         .ifBlank { initialProfile?.effectiveMemberId.orEmpty() },
@@ -280,6 +306,11 @@ class OnboardingViewModel(
                 mobileNumber = initialProfile?.maskedMobileNumber ?: "",
                 isMobileConfirmed = initialMobileConfirmed,
                 hasAcceptedRules = initialProfile?.rulesAccepted ?: false,
+                faceVerificationStatus = initialProfile?.faceVerificationStatus?.ifBlank { "not_started" } ?: "not_started",
+                faceVerificationMethod = initialProfile?.faceVerificationMethod ?: "",
+                faceVerificationReason = initialProfile?.faceVerificationReason ?: "",
+                faceVerificationAttempts = initialProfile?.faceVerificationAttempts ?: 0,
+                faceVerificationConsentGiven = initialProfile?.faceVerificationConsentAt != null,
                 targetSingleSlotIndex = -1,
                 preservedMemberId = initialProfile?.effectiveMemberId.orEmpty(),
                 baseProfile = initialProfile
@@ -321,7 +352,7 @@ class OnboardingViewModel(
             if (savedUid == userId) {
                 val restored = OnboardingUiState(
                     userId = userId,
-                    currentStep = (savedStateHandle.get<Int>(KEY_STEP) ?: 1).coerceIn(1, 4),
+                    currentStep = (savedStateHandle.get<Int>(KEY_STEP) ?: 1).coerceIn(1, 5),
                     fullName = savedStateHandle.get<String>(KEY_FULL_NAME) ?: initialProfile?.displayName.orEmpty(),
                     birthDay = savedStateHandle.get<String>(KEY_BIRTH_DAY) ?: "",
                     birthMonth = savedStateHandle.get<String>(KEY_BIRTH_MONTH) ?: "",
@@ -391,7 +422,7 @@ class OnboardingViewModel(
     }
 
     fun setCurrentStep(step: Int) {
-        mutateAndPersist { it.copy(currentStep = step.coerceIn(1, 4), errorMessage = null) }
+        mutateAndPersist { it.copy(currentStep = step.coerceIn(1, 5), errorMessage = null) }
     }
 
     fun updateFullName(value: String) {
@@ -469,6 +500,25 @@ class OnboardingViewModel(
 
     fun setHasAcceptedRules(accepted: Boolean) {
         mutateAndPersist { it.copy(hasAcceptedRules = accepted, errorMessage = null) }
+    }
+
+    fun updateFaceVerification(
+        status: String,
+        method: String,
+        reason: String,
+        attempts: Int,
+        consentGiven: Boolean
+    ) {
+        mutateAndPersist {
+            it.copy(
+                faceVerificationStatus = status,
+                faceVerificationMethod = method,
+                faceVerificationReason = reason,
+                faceVerificationAttempts = attempts,
+                faceVerificationConsentGiven = consentGiven || it.faceVerificationConsentGiven,
+                errorMessage = null
+            )
+        }
     }
 
     fun setTargetSingleSlotIndex(index: Int) {

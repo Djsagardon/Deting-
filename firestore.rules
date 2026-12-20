@@ -132,7 +132,7 @@ service cloud.firestore {
     // =========================================================================
 
     function isValidUserProfile(data, userId) {
-      return data.keys().size() <= 50 &&
+      return data.keys().size() <= 60 &&
         (!('userId' in data) || data.userId == userId) &&
         optionalString(data, 'memberId', 40) &&
         optionalString(data, 'publicUserId', 40) &&
@@ -142,10 +142,22 @@ service cloud.firestore {
         optionalString(data, 'gender', 40) &&
         optionalStringList(data, 'interests', 30) &&
         optionalStringList(data, 'profilePhotoUrls', 5) &&
+        optionalString(data, 'primaryPhotoUrl', 1000) &&
+        optionalIntRange(data, 'primaryPhotoIndex', 0, 4) &&
         optionalIntRange(data, 'totalPhotoCount', 0, 5) &&
         optionalBool(data, 'welcomeNotificationSent') &&
         optionalStringList(data, 'fcmTokens', 20) &&
         optionalTimestamp(data, 'fcmTokenUpdatedAt') &&
+        (!('faceVerificationStatus' in data) || data.faceVerificationStatus == null ||
+          data.faceVerificationStatus in [
+            'not_started', 'consent_given', 'selfie_checked_client',
+            'failed_retryable', 'manual_review_requested', 'verified'
+          ]) &&
+        optionalString(data, 'faceVerificationMethod', 80) &&
+        optionalString(data, 'faceVerificationReason', 300) &&
+        optionalIntRange(data, 'faceVerificationAttempts', 0, 20) &&
+        optionalTimestamp(data, 'faceVerificationConsentAt') &&
+        optionalTimestamp(data, 'faceVerificationUpdatedAt') &&
         (!('appState' in data) || data.appState == null ||
           data.appState in ['foreground', 'background']) &&
         optionalString(data, 'activeChatMatchId', 128) &&
@@ -162,7 +174,9 @@ service cloud.firestore {
       return !data.keys().hasAny([
         'maskedMobileNumber', 'mobileNumber', 'phoneNumber', 'phone',
         'fcmTokens', 'fcmTokenUpdatedAt', 'appState', 'activeChatMatchId',
-        'email', 'dob'
+        'email', 'dob',
+        'faceVerificationStatus', 'faceVerificationMethod', 'faceVerificationReason',
+        'faceVerificationAttempts', 'faceVerificationConsentAt', 'faceVerificationUpdatedAt'
       ]);
     }
 
@@ -179,6 +193,8 @@ service cloud.firestore {
         optionalString(data, 'city', 80) &&
         optionalString(data, 'state', 80) &&
         optionalStringList(data, 'profilePhotoUrls', 5) &&
+        optionalString(data, 'primaryPhotoUrl', 1000) &&
+        optionalIntRange(data, 'primaryPhotoIndex', 0, 4) &&
         optionalString(data, 'photoUrl', 1000) &&
         optionalIntRange(data, 'totalPhotoCount', 0, 5) &&
         optionalString(data, 'datingPreference', 40) &&
@@ -338,6 +354,10 @@ service cloud.firestore {
         optionalString(data, 'quotaConsumedDateKey', 16) &&
         optionalBool(data, 'callConnected') &&
         optionalBool(data, 'callPushDispatched') &&
+        optionalBool(data, 'callerMicEnabled') &&
+        optionalBool(data, 'callerCameraEnabled') &&
+        optionalBool(data, 'receiverMicEnabled') &&
+        optionalBool(data, 'receiverCameraEnabled') &&
         optionalTimestamp(data, 'connectedAt') &&
         optionalTimestamp(data, 'createdAt') &&
         optionalTimestamp(data, 'acceptedAt') &&
@@ -452,6 +472,9 @@ service cloud.firestore {
           (!('verificationStatus' in inc) ||
             ('verificationStatus' in ex && inc.verificationStatus == ex.verificationStatus) ||
             (!('verificationStatus' in ex) && inc.verificationStatus == 'unverified')) &&
+          (!('faceVerificationStatus' in inc) ||
+            inc.faceVerificationStatus != 'verified' ||
+            ('faceVerificationStatus' in ex && ex.faceVerificationStatus == 'verified')) &&
           (!('welcomeNotificationSent' in ex) ||
             ex.welcomeNotificationSent != true ||
             (('welcomeNotificationSent' in inc) && inc.welcomeNotificationSent == true));
@@ -529,6 +552,7 @@ service cloud.firestore {
             (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
             (!('isPremium' in incoming()) || incoming().isPremium == false) &&
             (!('verificationStatus' in incoming()) || incoming().verificationStatus == 'unverified') &&
+            (!('faceVerificationStatus' in incoming()) || incoming().faceVerificationStatus != 'verified') &&
             validMemberIdAssignmentOnCreate(userId, incoming()) &&
             isValidUserProfile(incoming(), userId)
           ) || (!isOwner(userId) && isAdmin() && isValidUserProfile(incoming(), userId))
@@ -563,32 +587,97 @@ service cloud.firestore {
       // -----------------------------------------------------------------------
       // Daily Quotas (Messages, Calls, Discover Impressions)
       // Asia/Kolkata calendar-day reset — clients can READ own quota, and may
-      // ONLY monotonically increment messagesSent by +1 (up to 20) when Cloud
-      // Functions fallback is active. Cannot decrement, reset, delete, or alter
-      // call/discover quotas.
+      // ONLY monotonically increment counters within strict daily caps:
+      // - messagesSent: +1 per update, max 20/day
+      // - connectedCallsCount: +1 per update with countedCallIds, max 1/day
+      // - discoverImpressionsCount: strictly increasing, max 10/day
+      // Clients can NEVER decrement, reset, exceed caps, or delete daily_usage.
       // -----------------------------------------------------------------------
       match /daily_usage/{dateKey} {
         allow read: if isOwner(userId) || isAdmin();
         allow create: if isOwner(userId) &&
           isActiveAccount() &&
           dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
-          incoming().keys().hasOnly(['dateKey', 'messagesSent', 'connectedCallsCount', 'discoverImpressionsCount', 'updatedAt']) &&
+          incoming().keys().hasOnly([
+            'dateKey', 'messagesSent', 'connectedCallsCount',
+            'discoverImpressionsCount', 'countedCallIds', 'updatedAt'
+          ]) &&
           incoming().dateKey == dateKey &&
-          incoming().messagesSent == 1 &&
-          (!('connectedCallsCount' in incoming()) || incoming().connectedCallsCount == 0) &&
-          (!('discoverImpressionsCount' in incoming()) || incoming().discoverImpressionsCount == 0);
+          optionalIntRange(incoming(), 'messagesSent', 0, 1) &&
+          optionalIntRange(incoming(), 'connectedCallsCount', 0, 1) &&
+          optionalIntRange(incoming(), 'discoverImpressionsCount', 0, 10) &&
+          optionalStringList(incoming(), 'countedCallIds', 5) &&
+          (
+            !('connectedCallsCount' in incoming()) ||
+            incoming().connectedCallsCount == 0 ||
+            ('countedCallIds' in incoming() && incoming().countedCallIds is list && incoming().countedCallIds.size() == 1)
+          ) &&
+          (
+            ('messagesSent' in incoming() && incoming().messagesSent >= 1) ||
+            ('connectedCallsCount' in incoming() && incoming().connectedCallsCount >= 1) ||
+            ('discoverImpressionsCount' in incoming() && incoming().discoverImpressionsCount >= 1)
+          );
         allow update: if isOwner(userId) &&
           isActiveAccount() &&
           resource != null &&
           dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['messagesSent', 'dateKey', 'updatedAt']) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'dateKey', 'messagesSent', 'connectedCallsCount',
+            'discoverImpressionsCount', 'countedCallIds', 'updatedAt'
+          ]) &&
           (!('dateKey' in incoming()) || incoming().dateKey == dateKey) &&
-          incoming().messagesSent is int &&
-          incoming().messagesSent <= 20 &&
-          incoming().messagesSent == (
-            ('messagesSent' in existing() && existing().messagesSent is int)
-              ? existing().messagesSent + 1
-              : 1
+          (
+            (
+              incoming().diff(existing()).affectedKeys().hasAny(['messagesSent']) &&
+              !incoming().diff(existing()).affectedKeys().hasAny([
+                'connectedCallsCount', 'countedCallIds', 'discoverImpressionsCount'
+              ]) &&
+              incoming().messagesSent is int &&
+              incoming().messagesSent <= 20 &&
+              incoming().messagesSent == (
+                ('messagesSent' in existing() && existing().messagesSent is int)
+                  ? existing().messagesSent + 1
+                  : 1
+              )
+            ) ||
+            (
+              incoming().diff(existing()).affectedKeys().hasAny(['connectedCallsCount', 'countedCallIds']) &&
+              !incoming().diff(existing()).affectedKeys().hasAny([
+                'messagesSent', 'discoverImpressionsCount'
+              ]) &&
+              'connectedCallsCount' in incoming() &&
+              incoming().connectedCallsCount is int &&
+              incoming().connectedCallsCount <= 1 &&
+              incoming().connectedCallsCount == (
+                ('connectedCallsCount' in existing() && existing().connectedCallsCount is int)
+                  ? existing().connectedCallsCount + 1
+                  : 1
+              ) &&
+              'countedCallIds' in incoming() &&
+              incoming().countedCallIds is list &&
+              incoming().countedCallIds.size() <= 5 &&
+              (
+                !('countedCallIds' in existing()) ||
+                (
+                  existing().countedCallIds is list &&
+                  incoming().countedCallIds.hasAll(existing().countedCallIds) &&
+                  incoming().countedCallIds.size() == existing().countedCallIds.size() + 1
+                )
+              )
+            ) ||
+            (
+              incoming().diff(existing()).affectedKeys().hasAny(['discoverImpressionsCount']) &&
+              !incoming().diff(existing()).affectedKeys().hasAny([
+                'messagesSent', 'connectedCallsCount', 'countedCallIds'
+              ]) &&
+              incoming().discoverImpressionsCount is int &&
+              incoming().discoverImpressionsCount <= 10 &&
+              incoming().discoverImpressionsCount > (
+                ('discoverImpressionsCount' in existing() && existing().discoverImpressionsCount is int)
+                  ? existing().discoverImpressionsCount
+                  : 0
+              )
+            )
           );
         allow delete: if false;
       }
@@ -723,7 +812,16 @@ service cloud.firestore {
             isOwner(userId) &&
             (!('role' in incoming()) || incoming().role == 'user' || isAdmin()) &&
             (!('accountStatus' in incoming()) || incoming().accountStatus == 'active' || isAdmin()) &&
-            (!('verificationStatus' in incoming()) || incoming().verificationStatus == 'unverified' || isAdmin())
+            (
+              !('verificationStatus' in incoming()) ||
+              incoming().verificationStatus == 'unverified' ||
+              isAdmin() ||
+              (
+                exists(/databases/$(database)/documents/users/$(userId)) &&
+                'verificationStatus' in get(/databases/$(database)/documents/users/$(userId)).data &&
+                incoming().verificationStatus == get(/databases/$(database)/documents/users/$(userId)).data.verificationStatus
+              )
+            )
           ) || isAdmin()
         );
 
@@ -1177,32 +1275,43 @@ service cloud.firestore {
       // - Only caller can set 'offer'.
       // - Only receiver can set 'answer' or accept a ringing call.
       // - Both caller and receiver can end/timeout/fail an active/ringing call.
+      function canUpdateCall(inc, ex) {
+        let diffKeys = inc.diff(ex).affectedKeys();
+        let uid = request.auth.uid;
+        let isCaller = uid == ex.callerUid;
+        let isReceiver = uid == ex.receiverUid;
+        return isActiveAccount() &&
+          (isCaller || isReceiver) &&
+          !isTerminalCallStatus(ex.status) &&
+          inc.callerUid == ex.callerUid &&
+          inc.receiverUid == ex.receiverUid &&
+          inc.callType == ex.callType &&
+          diffKeys.hasOnly([
+            'status', 'offer', 'answer', 'acceptedAt', 'endedAt', 'durationSeconds',
+            'callConnected', 'quotaConsumed', 'quotaConsumedDateKey', 'connectedAt',
+            'callerMicEnabled', 'callerCameraEnabled', 'receiverMicEnabled', 'receiverCameraEnabled'
+          ]) &&
+          (isCaller || !diffKeys.hasAny(['offer', 'callerMicEnabled', 'callerCameraEnabled'])) &&
+          (isReceiver || !diffKeys.hasAny(['answer', 'receiverMicEnabled', 'receiverCameraEnabled'])) &&
+          (isReceiver || !diffKeys.hasAny(['status']) || !(inc.status in ['active', 'accepted', 'rejected', 'busy'])) &&
+          (
+            !diffKeys.hasAny(['callConnected', 'quotaConsumed', 'quotaConsumedDateKey', 'connectedAt']) ||
+            (
+              isCaller &&
+              ex.status in ['active', 'accepted'] &&
+              (!('quotaConsumed' in ex) || ex.quotaConsumed != true) &&
+              inc.callConnected == true &&
+              inc.quotaConsumed == true &&
+              inc.quotaConsumedDateKey is string &&
+              inc.quotaConsumedDateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+            )
+          );
+      }
+
       allow update: if isAuthenticated() &&
         resource != null &&
         isValidCallSession(incoming()) &&
-        (
-          isAdmin() ||
-          (
-            isActiveAccount() &&
-            isCallParticipantData(existing()) &&
-            !isTerminalCallStatus(existing().status) &&
-            incoming().callerUid == existing().callerUid &&
-            incoming().receiverUid == existing().receiverUid &&
-            incoming().callType == existing().callType &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'offer', 'answer', 'acceptedAt', 'endedAt', 'durationSeconds'
-            ]) &&
-            // Caller-only SDP offer
-            (!incoming().diff(existing()).affectedKeys().hasAny(['offer']) ||
-             request.auth.uid == existing().callerUid) &&
-            // Receiver-only SDP answer
-            (!incoming().diff(existing()).affectedKeys().hasAny(['answer']) ||
-             request.auth.uid == existing().receiverUid) &&
-            // Receiver-only accept/reject/busy on ringing call
-            (!(incoming().status in ['accepted', 'rejected', 'busy']) ||
-             request.auth.uid == existing().receiverUid)
-          )
-        );
+        (isAdmin() || canUpdateCall(incoming(), existing()));
 
       allow delete: if isAdmin() || (
         isAuthenticated() &&

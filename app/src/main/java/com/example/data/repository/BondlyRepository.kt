@@ -747,6 +747,8 @@ class BondlyRepository(
             val updatePayload = mutableMapOf<String, Any>(
                 "userId" to uid,
                 "profilePhotoUrls" to cleanUrls,
+                "primaryPhotoUrl" to (cleanUrls.firstOrNull() ?: ""),
+                "primaryPhotoIndex" to 0,
                 "totalPhotoCount" to cleanUrls.size,
                 "updatedAt" to Timestamp.now()
             )
@@ -757,19 +759,109 @@ class BondlyRepository(
 
             // Sync public projection & search index
             try {
-                firestore.collection("public_profiles").document(uid).set(updatePayload, SetOptions.merge()).await()
+                val publicUpdate = mapOf(
+                    "userId" to uid,
+                    "profilePhotoUrls" to cleanUrls,
+                    "primaryPhotoUrl" to (cleanUrls.firstOrNull() ?: ""),
+                    "primaryPhotoIndex" to 0,
+                    "photoUrl" to (cleanUrls.firstOrNull() ?: ""),
+                    "totalPhotoCount" to cleanUrls.size,
+                    "updatedAt" to Timestamp.now()
+                )
+                firestore.collection("public_profiles").document(uid).set(publicUpdate, SetOptions.merge()).await()
             } catch (_: Exception) {}
 
             val memberIdKey = profile.effectiveMemberId.trim().uppercase(Locale.ROOT)
             if (slotIndex == 0 && memberIdKey.isNotEmpty()) {
                 try {
                     firestore.collection("public_user_index").document(memberIdKey).set(
-                        mapOf("userId" to uid, "photoUrl" to url),
+                        mapOf("userId" to uid, "photoUrl" to (cleanUrls.firstOrNull() ?: "")),
                         SetOptions.merge()
                     ).await()
                 } catch (_: Exception) {}
             }
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Promotes one of the user's existing uploaded photos (index 0..4) to be their Primary Profile Photo
+     * WITHOUT deleting or re-uploading any photos. Keeps the selected photo at index 0 for full
+     * backward compatibility across Discover, Matches, Chat headers, Search, and Calls.
+     */
+    suspend fun setPrimaryPhoto(uid: String, selectedIndex: Int): Result<List<String>> {
+        if (!NetworkConnectivityManager.isConnected()) {
+            return Result.failure(NoInternetException("No internet connection. Please connect to the internet and try again."))
+        }
+        return try {
+            val docRef = firestore.collection("users").document(uid)
+            val snap = docRef.get(Source.SERVER).await()
+            val profile = UserProfileParser.fromSnapshot(snap)
+                ?: return Result.failure(Exception("Profile not found."))
+            val currentUrls = profile.profilePhotoUrls.filter { it.isNotBlank() }.toMutableList()
+            if (selectedIndex !in currentUrls.indices) {
+                return Result.failure(IllegalArgumentException("Invalid photo selection."))
+            }
+            val selectedUrl = currentUrls.removeAt(selectedIndex)
+            val reordered = listOf(selectedUrl) + currentUrls
+            val nowTs = Timestamp.now()
+
+            docRef.set(
+                mapOf(
+                    "userId" to uid,
+                    "profilePhotoUrls" to reordered,
+                    "primaryPhotoUrl" to selectedUrl,
+                    "primaryPhotoIndex" to 0,
+                    "totalPhotoCount" to reordered.size,
+                    "updatedAt" to nowTs
+                ),
+                SetOptions.merge()
+            ).await()
+
+            try {
+                firestore.collection("public_profiles").document(uid).set(
+                    mapOf(
+                        "userId" to uid,
+                        "profilePhotoUrls" to reordered,
+                        "primaryPhotoUrl" to selectedUrl,
+                        "primaryPhotoIndex" to 0,
+                        "photoUrl" to selectedUrl,
+                        "totalPhotoCount" to reordered.size,
+                        "updatedAt" to nowTs
+                    ),
+                    SetOptions.merge()
+                ).await()
+            } catch (_: Exception) {}
+
+            val memberIdKey = profile.effectiveMemberId.trim().uppercase(Locale.ROOT)
+            if (memberIdKey.isNotEmpty()) {
+                try {
+                    firestore.collection("public_user_index").document(memberIdKey).set(
+                        mapOf("userId" to uid, "photoUrl" to selectedUrl),
+                        SetOptions.merge()
+                    ).await()
+                } catch (_: Exception) {}
+            }
+
+            // Best-effort sync of user's avatar snapshot inside existing matches
+            try {
+                val matchSnap = firestore.collection("matches")
+                    .whereArrayContains("users", uid)
+                    .limit(50)
+                    .get(Source.SERVER)
+                    .await()
+                for (doc in matchSnap.documents) {
+                    val u1 = doc.getString("user1Id").orEmpty()
+                    val field = if (u1 == uid) "user1Photo" else "user2Photo"
+                    doc.reference.update(field, selectedUrl)
+                }
+            } catch (_: Exception) {}
+
+            Result.success(reordered)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1336,6 +1428,8 @@ class BondlyRepository(
             "city" to profile.city,
             "state" to profile.state,
             "profilePhotoUrls" to cleanPhotos,
+            "primaryPhotoUrl" to (cleanPhotos.firstOrNull() ?: ""),
+            "primaryPhotoIndex" to 0,
             "photoUrl" to (cleanPhotos.firstOrNull() ?: ""),
             "totalPhotoCount" to cleanPhotos.size,
             "datingPreference" to profile.datingPreference.ifBlank { "Everyone" },
@@ -1733,13 +1827,56 @@ class BondlyRepository(
                 .sortedByDescending { it.createdAt?.seconds ?: 0L }
                 .take(maxToTake)
 
+            var finalUsedToday = usedToday + chosen.size
+            if (!isAdmin && chosen.isNotEmpty()) {
+                val usageRef = firestore.collection("users").document(myUid)
+                    .collection("daily_usage").document(dateKey)
+                try {
+                    finalUsedToday = firestore.runTransaction { tx ->
+                        val snap = tx.get(usageRef)
+                        val nowTs = Timestamp.now()
+                        if (!snap.exists()) {
+                            val nextCount = chosen.size.coerceIn(1, DAILY_DISCOVER_LIMIT)
+                            tx.set(
+                                usageRef,
+                                mapOf(
+                                    "dateKey" to dateKey,
+                                    "messagesSent" to 0,
+                                    "connectedCallsCount" to 0,
+                                    "discoverImpressionsCount" to nextCount,
+                                    "updatedAt" to nowTs
+                                )
+                            )
+                            nextCount
+                        } else {
+                            val existingCount = (snap.getLong("discoverImpressionsCount") ?: 0L).toInt()
+                            val nextCount = (existingCount + chosen.size).coerceAtMost(DAILY_DISCOVER_LIMIT)
+                            if (nextCount > existingCount) {
+                                tx.update(
+                                    usageRef,
+                                    mapOf(
+                                        "dateKey" to dateKey,
+                                        "discoverImpressionsCount" to nextCount,
+                                        "updatedAt" to nowTs
+                                    )
+                                )
+                            }
+                            nextCount
+                        }
+                    }.await()
+                } catch (quotaErr: Exception) {
+                    Log.w("BondlyRepo", "Discover quota persistence note: ${quotaErr.message}")
+                }
+            }
+
+            val finalRemaining = if (isAdmin) DAILY_DISCOVER_LIMIT else (DAILY_DISCOVER_LIMIT - finalUsedToday).coerceAtLeast(0)
             Result.success(
                 DiscoverBatchResult(
                     profiles = chosen,
-                    remainingDailyImpressions = if (isAdmin) DAILY_DISCOVER_LIMIT else (remaining - chosen.size).coerceAtLeast(0),
+                    remainingDailyImpressions = finalRemaining,
                     dailyLimit = DAILY_DISCOVER_LIMIT,
-                    usedToday = usedToday + chosen.size,
-                    limitReached = !isAdmin && (remaining - chosen.size) <= 0,
+                    usedToday = finalUsedToday,
+                    limitReached = !isAdmin && finalRemaining <= 0,
                     dateKey = dateKey,
                     isUnlimited = isAdmin,
                     message = if (chosen.isEmpty()) {
@@ -3578,31 +3715,156 @@ class BondlyRepository(
 
     /**
      * Daily Call Quota Foundation (Part 1):
-     * Records call quota consumption on the server ONLY when a call is genuinely CONNECTED.
+     * Records call quota consumption ONLY when a call is genuinely CONNECTED.
+     * Primary path: Cloud Function (Blaze); Fallback path: transactional Firestore update (Spark).
      * Idempotent per callId; ringing/unanswered/rejected/cancelled/missed/busy/timeout/failed calls are rejected.
      */
     suspend fun recordConnectedCallQuota(callId: String): Result<DailyCallEligibility> {
         if (!NetworkConnectivityManager.isConnected()) {
             return Result.failure(NoInternetException("No internet connection. Please connect to the internet and try again."))
         }
-        if (callId.isBlank()) return Result.failure(IllegalArgumentException("callId is required"))
-        return try {
+        val myUid = currentUid
+        if (myUid.isEmpty()) return Result.failure(Exception("Not logged in"))
+        val cleanCallId = callId.trim()
+        if (cleanCallId.isEmpty()) return Result.failure(IllegalArgumentException("callId is required"))
+
+        try {
             val res = functions.getHttpsCallable("recordConnectedCallQuota")
-                .call(mapOf("callId" to callId))
+                .call(mapOf("callId" to cleanCallId))
                 .await()
             val data = res.getData() as? Map<*, *>
-            val used = (data?.get("connectedCallsToday") as? Number)?.toInt() ?: 0
-            val limit = (data?.get("dailyLimit") as? Number)?.toInt() ?: DAILY_CALL_LIMIT
-            val remaining = (data?.get("remainingCalls") as? Number)?.toInt() ?: 0
-            val isUnlimited = data?.get("isUnlimited") as? Boolean ?: false
-            val dateKey = (data?.get("dateKey") as? String) ?: AsiaKolkataTime.todayDateKey()
+            if (data != null) {
+                val used = (data["connectedCallsToday"] as? Number)?.toInt() ?: 0
+                val limit = (data["dailyLimit"] as? Number)?.toInt() ?: DAILY_CALL_LIMIT
+                val remaining = (data["remainingCalls"] as? Number)?.toInt() ?: 0
+                val isUnlimited = data["isUnlimited"] as? Boolean ?: false
+                val dateKey = (data["dateKey"] as? String) ?: AsiaKolkataTime.todayDateKey()
+                return Result.success(
+                    DailyCallEligibility(
+                        allowed = isUnlimited || remaining > 0,
+                        connectedCallsToday = used,
+                        dailyLimit = limit,
+                        remainingCalls = remaining,
+                        isUnlimited = isUnlimited,
+                        dateKey = dateKey
+                    )
+                )
+            }
+        } catch (e: FirebaseFunctionsException) {
+            if (BondlyCallableFallbackPolicy.shouldSurfaceBusinessError(e.code, e.message)) {
+                return Result.failure(Exception(e.message ?: "Unable to record connected call quota."))
+            }
+            Log.w("BondlyRepo", "recordConnectedCallQuota callable fallback (${e.code}): ${e.message}")
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "recordConnectedCallQuota callable fallback: ${e.message}")
+        }
+
+        // Secure Firestore transactional fallback (enforced by firestore.rules on Spark & Blaze)
+        return try {
+            val isAdmin = checkIsAdmin(myUid)
+            val dateKey = AsiaKolkataTime.todayDateKey()
+            val callRef = firestore.collection("calls").document(cleanCallId)
+            val usageRef = firestore.collection("users").document(myUid)
+                .collection("daily_usage").document(dateKey)
+
+            var finalUsed = 0
+            firestore.runTransaction { tx ->
+                val callSnap = tx.get(callRef)
+                if (!callSnap.exists()) {
+                    throw Exception("Call session not found.")
+                }
+                val callerUid = callSnap.getString("callerUid").orEmpty()
+                val receiverUid = callSnap.getString("receiverUid").orEmpty()
+                val status = callSnap.getString("status").orEmpty()
+                val alreadyConsumed = callSnap.getBoolean("quotaConsumed") == true
+                if (myUid != callerUid && myUid != receiverUid) {
+                    throw Exception("Unauthorized call quota update.")
+                }
+
+                val usageSnap = if (!isAdmin) tx.get(usageRef) else null
+                val currentUsed = if (usageSnap != null && usageSnap.exists()) {
+                    (usageSnap.getLong("connectedCallsCount") ?: 0L).toInt()
+                } else 0
+                val existingIds = (usageSnap?.get("countedCallIds") as? List<*>)
+                    ?.filterIsInstance<String>()
+                    .orEmpty()
+
+                if (isAdmin) {
+                    if (myUid == callerUid && status in listOf("active", "accepted") && !alreadyConsumed) {
+                        tx.update(
+                            callRef,
+                            mapOf(
+                                "callConnected" to true,
+                                "quotaConsumed" to true,
+                                "quotaConsumedDateKey" to dateKey,
+                                "connectedAt" to Timestamp.now()
+                            )
+                        )
+                    }
+                    finalUsed = 0
+                    return@runTransaction
+                }
+
+                if (alreadyConsumed || cleanCallId in existingIds || myUid != callerUid) {
+                    finalUsed = currentUsed
+                    return@runTransaction
+                }
+                if (status !in listOf("active", "accepted")) {
+                    throw Exception("Call has not been accepted yet (status=$status).")
+                }
+                if (currentUsed >= DAILY_CALL_LIMIT) {
+                    finalUsed = currentUsed
+                    return@runTransaction
+                }
+
+                val nowTs = Timestamp.now()
+                val newUsed = currentUsed + 1
+                val updatedIds = (existingIds + cleanCallId).distinct().take(5)
+
+                tx.update(
+                    callRef,
+                    mapOf(
+                        "callConnected" to true,
+                        "quotaConsumed" to true,
+                        "quotaConsumedDateKey" to dateKey,
+                        "connectedAt" to nowTs
+                    )
+                )
+
+                if (usageSnap == null || !usageSnap.exists()) {
+                    tx.set(
+                        usageRef,
+                        mapOf(
+                            "dateKey" to dateKey,
+                            "messagesSent" to 0,
+                            "connectedCallsCount" to newUsed,
+                            "discoverImpressionsCount" to 0,
+                            "countedCallIds" to updatedIds,
+                            "updatedAt" to nowTs
+                        )
+                    )
+                } else {
+                    tx.update(
+                        usageRef,
+                        mapOf(
+                            "dateKey" to dateKey,
+                            "connectedCallsCount" to newUsed,
+                            "countedCallIds" to updatedIds,
+                            "updatedAt" to nowTs
+                        )
+                    )
+                }
+                finalUsed = newUsed
+            }.await()
+
+            val remaining = if (isAdmin) DAILY_CALL_LIMIT else (DAILY_CALL_LIMIT - finalUsed).coerceAtLeast(0)
             Result.success(
                 DailyCallEligibility(
-                    allowed = isUnlimited || remaining > 0,
-                    connectedCallsToday = used,
-                    dailyLimit = limit,
+                    allowed = isAdmin || remaining > 0,
+                    connectedCallsToday = finalUsed,
+                    dailyLimit = DAILY_CALL_LIMIT,
                     remainingCalls = remaining,
-                    isUnlimited = isUnlimited,
+                    isUnlimited = isAdmin,
                     dateKey = dateKey
                 )
             )
@@ -3662,12 +3924,16 @@ class BondlyRepository(
                 callerUid = myUid,
                 receiverUid = targetUid,
                 callerName = myProfile?.displayName ?: "Caller",
-                callerPhotoUrl = myProfile?.profilePhotoUrls?.firstOrNull() ?: "",
+                callerPhotoUrl = myProfile?.effectivePrimaryPhotoUrl ?: "",
                 receiverName = targetProfile?.displayName ?: "Receiver",
-                receiverPhotoUrl = targetProfile?.profilePhotoUrls?.firstOrNull() ?: "",
+                receiverPhotoUrl = targetProfile?.effectivePrimaryPhotoUrl ?: "",
                 channelName = "bondly_${docRef.id}",
                 callType = if (isVideo) "video" else "voice",
                 status = "ringing",
+                callerMicEnabled = true,
+                callerCameraEnabled = isVideo,
+                receiverMicEnabled = true,
+                receiverCameraEnabled = isVideo,
                 createdAt = Timestamp.now()
             )
             docRef.set(session).await()
@@ -3725,22 +3991,40 @@ class BondlyRepository(
                     if (snapshot.metadata.isFromCache && !NetworkConnectivityManager.isConnected()) {
                         return@addSnapshotListener
                     }
-                    val call = snapshot.documents.mapNotNull { doc ->
-                        try {
+                    val nowMs = System.currentTimeMillis()
+                    val validCalls = mutableListOf<CallSession>()
+                    for (doc in snapshot.documents) {
+                        val parsed = try {
                             doc.toObject(CallSession::class.java)
                         } catch (e: Exception) {
                             Log.w("BondlyRepo", "Skipping malformed call doc=${doc.id}: ${e.message}")
                             null
+                        } ?: continue
+                        val createdMs = parsed.createdAt?.toDate()?.time ?: 0L
+                        val ageMs = if (createdMs > 0L) nowMs - createdMs else 0L
+                        if (createdMs > 0L && ageMs > 75_000L) {
+                            // Expire stale uncollected ringing call cleanly so ghost dialogs never pop up
+                            doc.reference.update(
+                                mapOf("status" to "missed", "endedAt" to Timestamp.now())
+                            )
+                        } else {
+                            validCalls.add(parsed)
                         }
-                    }.firstOrNull()
-                    trySend(call)
+                    }
+                    val newestCall = validCalls.maxByOrNull { it.createdAt?.toDate()?.time ?: 0L }
+                    trySend(newestCall)
                 }
             }
         awaitClose { reg.remove() }
     }
 
-    suspend fun updateCallStatus(callId: String, status: String, durationSeconds: Int = 0): Result<Unit> {
-        if (!NetworkConnectivityManager.isConnected()) {
+    suspend fun updateCallStatus(
+        callId: String,
+        status: String,
+        durationSeconds: Int = 0,
+        bypassConnectivityCheck: Boolean = false
+    ): Result<Unit> {
+        if (!bypassConnectivityCheck && !NetworkConnectivityManager.isConnected()) {
             return Result.failure(NoInternetException("No internet connection. Please connect to the internet and try again."))
         }
         return try {
@@ -3759,6 +4043,35 @@ class BondlyRepository(
             firestore.collection("calls").document(callId).update(updates).await()
             Result.success(Unit)
         } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateCallMediaState(
+        callId: String,
+        isCaller: Boolean,
+        micEnabled: Boolean,
+        cameraEnabled: Boolean
+    ): Result<Unit> {
+        if (callId.isBlank() || !NetworkConnectivityManager.isConnected()) {
+            return Result.success(Unit)
+        }
+        return try {
+            val updates = if (isCaller) {
+                mapOf(
+                    "callerMicEnabled" to micEnabled,
+                    "callerCameraEnabled" to cameraEnabled
+                )
+            } else {
+                mapOf(
+                    "receiverMicEnabled" to micEnabled,
+                    "receiverCameraEnabled" to cameraEnabled
+                )
+            }
+            firestore.collection("calls").document(callId).update(updates).await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "updateCallMediaState($callId) note: ${e.message}")
             Result.failure(e)
         }
     }
@@ -4075,9 +4388,25 @@ class BondlyRepository(
             val uid = currentUid
             if (uid.isNotEmpty()) {
                 val profile = getProfile(uid)
-                if (profile?.publicUserId?.isNotEmpty() == true) {
-                    firestore.collection("public_user_index").document(profile.publicUserId).delete().await()
+                val memberId = profile?.effectiveMemberId.orEmpty()
+                if (memberId.isNotEmpty()) {
+                    try {
+                        firestore.collection("public_user_index").document(memberId).delete().await()
+                    } catch (_: Exception) {}
                 }
+                if (profile?.publicUserId?.isNotEmpty() == true && profile.publicUserId != memberId) {
+                    try {
+                        firestore.collection("public_user_index").document(profile.publicUserId).delete().await()
+                    } catch (_: Exception) {}
+                }
+                try {
+                    firestore.collection("public_profiles").document(uid).delete().await()
+                } catch (_: Exception) {}
+                try {
+                    firestore.collection("users").document(uid)
+                        .collection("private").document("account")
+                        .delete().await()
+                } catch (_: Exception) {}
                 firestore.collection("users").document(uid).delete().await()
             }
             auth.currentUser?.delete()?.await()
@@ -4391,7 +4720,8 @@ class BondlyRepository(
     }
 
     /**
-     * Triggers admin-only paginated backfill so legacy users get sanitized public_profiles & member_ids entries.
+     * Triggers admin-only paginated backfill so legacy users get sanitized public_profiles & public_user_index entries.
+     * Supports both Cloud Functions (Blaze) and direct admin Firestore sync (Spark).
      */
     suspend fun backfillLegacyPublicProfiles(startAfterUid: String = ""): Result<Pair<Int, Boolean>> {
         if (!NetworkConnectivityManager.isConnected()) {
@@ -4400,14 +4730,44 @@ class BondlyRepository(
         if (!checkIsAdmin()) {
             return Result.failure(Exception("Unauthorized. Admin access required."))
         }
-        return try {
+        try {
             val res = functions.getHttpsCallable("backfillPublicProfiles")
                 .call(mapOf("pageSize" to 100, "startAfterUid" to startAfterUid))
                 .await()
             val data = res.getData() as? Map<*, *>
-            val processed = (data?.get("processed") as? Number)?.toInt() ?: 0
-            val hasMore = data?.get("hasMore") as? Boolean ?: false
-            Result.success(processed to hasMore)
+            if (data != null) {
+                val processed = ((data["processed"] ?: data["syncedCount"]) as? Number)?.toInt() ?: 0
+                val hasMore = data["hasMore"] as? Boolean ?: false
+                return Result.success(processed to hasMore)
+            }
+        } catch (e: FirebaseFunctionsException) {
+            if (BondlyCallableFallbackPolicy.shouldSurfaceBusinessError(e.code, e.message)) {
+                return Result.failure(Exception(e.message ?: "Backfill failed."))
+            }
+            Log.w("BondlyRepo", "backfillPublicProfiles callable fallback (${e.code}): ${e.message}")
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "backfillPublicProfiles callable fallback: ${e.message}")
+        }
+
+        // Direct Admin Firestore fallback (works on Spark Free plan without modifying existing /users data)
+        return try {
+            val pageSize = 100L
+            var q = firestore.collection("users")
+                .orderBy(FieldPath.documentId())
+                .limit(pageSize)
+            if (startAfterUid.isNotBlank()) {
+                q = q.startAfter(startAfterUid.trim())
+            }
+            val snap = q.get(Source.SERVER).await()
+            var synced = 0
+            for (doc in snap.documents) {
+                val parsed = UserProfileParser.fromSnapshot(doc) ?: continue
+                val safeProfile = if (parsed.userId.isBlank()) parsed.copy(userId = doc.id) else parsed
+                syncPublicProjectionStrict(safeProfile)
+                synced++
+            }
+            val hasMore = snap.documents.size >= pageSize.toInt()
+            Result.success(synced to hasMore)
         } catch (e: Exception) {
             Result.failure(e)
         }

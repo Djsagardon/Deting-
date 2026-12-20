@@ -35,6 +35,7 @@ import com.example.data.model.CallSession
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.service.BondlyNotificationManager
+import com.example.service.IncomingCallRingtoneController
 import com.example.ui.components.IncomingCallDialog
 import com.example.ui.components.NoInternetScreen
 import com.example.ui.components.PrimaryButton
@@ -263,7 +264,13 @@ private fun AuthenticatedAppContent(
 
     LaunchedEffect(Unit) {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
     }
 
@@ -302,6 +309,7 @@ private fun AuthenticatedAppContent(
         AppLifecycleStateTracker.setCallScreenState(callScreen != null, callScreen?.callId)
         AppLifecycleStateTracker.setInAlertsScreen(currentScreen == Screen.Main && selectedTab == 2)
         if (callScreen != null && callScreen.callId.isNotBlank()) {
+            IncomingCallRingtoneController.stop(callScreen.callId)
             BondlyNotificationManager.cancelCallNotification(context, callScreen.callId)
         }
     }
@@ -402,12 +410,20 @@ private fun AuthenticatedAppContent(
         pendingRequestsForBadges.distinctBy { it.senderId.ifBlank { it.id } }.size
     }
 
+    var tappedRingingCall by remember(currentUserId) { mutableStateOf<CallSession?>(null) }
     var previousRingingCallId by remember(currentUserId) { mutableStateOf<String?>(null) }
     LaunchedEffect(incomingCall?.callId) {
         val prev = previousRingingCallId
         val next = incomingCall?.callId
         if (!prev.isNullOrBlank() && prev != next) {
+            IncomingCallRingtoneController.stop(prev)
             BondlyNotificationManager.cancelCallNotification(context, prev)
+            if (tappedRingingCall?.callId == prev) {
+                tappedRingingCall = null
+            }
+        }
+        if (next != null && tappedRingingCall?.callId == next) {
+            tappedRingingCall = null
         }
         previousRingingCallId = next
     }
@@ -469,18 +485,28 @@ private fun AuthenticatedAppContent(
         val audioOk = permissions[Manifest.permission.RECORD_AUDIO] == true
         val videoOk = if (session?.callType == "video") permissions[Manifest.permission.CAMERA] == true else true
         if (audioOk && videoOk && session != null) {
+            IncomingCallRingtoneController.stop(session.callId)
+            BondlyNotificationManager.cancelCallNotification(context, session.callId)
             coroutineScope.launch {
-                repository.updateCallStatus(session.callId, "active")
-                navigateTo(
-                    Screen.Call(
-                        callId = session.callId,
-                        targetUid = session.callerUid,
-                        targetName = session.callerName,
-                        isVideo = session.callType == "video",
-                        isIncoming = true,
-                        targetPhoto = session.callerPhotoUrl
-                    )
+                val res = repository.updateCallStatus(
+                    session.callId,
+                    "active",
+                    bypassConnectivityCheck = true
                 )
+                if (res.isSuccess) {
+                    navigateTo(
+                        Screen.Call(
+                            callId = session.callId,
+                            targetUid = session.callerUid,
+                            targetName = session.callerName,
+                            isVideo = session.callType == "video",
+                            isIncoming = true,
+                            targetPhoto = session.callerPhotoUrl
+                        )
+                    )
+                } else {
+                    Toast.makeText(context, "This call has already ended.", Toast.LENGTH_SHORT).show()
+                }
             }
         } else {
             Toast.makeText(context, "Microphone/camera permissions are required to answer this call.", Toast.LENGTH_SHORT).show()
@@ -490,6 +516,10 @@ private fun AuthenticatedAppContent(
     // Automatic Notification Tap Navigation handler
     LaunchedEffect(incomingNotification) {
         val payload = incomingNotification ?: return@LaunchedEffect
+        if (payload.recipientUid.isNotBlank() && payload.recipientUid != currentUserId) {
+            onConsumeNotification()
+            return@LaunchedEffect
+        }
         if (payload.notificationDocId.isNotBlank()) {
             coroutineScope.launch {
                 repository.markNotificationAsRead(payload.notificationDocId)
@@ -498,10 +528,18 @@ private fun AuthenticatedAppContent(
         when (payload.type.lowercase()) {
             "voice_call", "video_call", "call" -> {
                 if (payload.targetId.isNotBlank()) {
+                    IncomingCallRingtoneController.stop(payload.targetId)
                     BondlyNotificationManager.cancelCallNotification(context, payload.targetId)
                     val session = repository.getCallSession(payload.targetId)
-                    if (session == null || session.status !in listOf("ringing", "active", "accepted")) {
-                        Toast.makeText(context, "This call has already ended.", Toast.LENGTH_SHORT).show()
+                    val isParticipant = session != null &&
+                        (session.callerUid == currentUserId || session.receiverUid == currentUserId || isCurrentAdmin)
+                    if (session == null) {
+                        Toast.makeText(context, "This call record is no longer available.", Toast.LENGTH_SHORT).show()
+                    } else if (!isParticipant) {
+                        Toast.makeText(context, "You do not have access to this call.", Toast.LENGTH_SHORT).show()
+                    } else if (session.status !in listOf("ringing", "active", "accepted")) {
+                        // Ended/missed/declined call notifications open Call Details, never auto-reconnect
+                        navigateTo(Screen.CallDetails(session.callId))
                     } else if (payload.callAction == "accept") {
                         val isVideo = session.callType == "video" || payload.callType == "video"
                         val hasAudio = ContextCompat.checkSelfPermission(
@@ -513,15 +551,57 @@ private fun AuthenticatedAppContent(
                             Manifest.permission.CAMERA
                         ) == PackageManager.PERMISSION_GRANTED
                         if (hasAudio && hasCam) {
-                            repository.updateCallStatus(session.callId, "active")
+                            val res = repository.updateCallStatus(
+                                session.callId,
+                                "active",
+                                bypassConnectivityCheck = true
+                            )
+                            if (res.isSuccess) {
+                                navigateTo(
+                                    Screen.Call(
+                                        callId = session.callId,
+                                        targetUid = session.callerUid,
+                                        targetName = session.callerName.ifBlank { payload.senderName },
+                                        isVideo = isVideo,
+                                        isIncoming = true,
+                                        targetPhoto = session.callerPhotoUrl
+                                    )
+                                )
+                            } else {
+                                navigateTo(Screen.CallDetails(session.callId))
+                            }
+                        } else {
+                            pendingIncomingAcceptCall = session
+                            val perms = if (isVideo) {
+                                arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+                            } else {
+                                arrayOf(Manifest.permission.RECORD_AUDIO)
+                            }
+                            incomingAnswerPermissionLauncher.launch(perms)
+                        }
+                    } else if (session.status in listOf("active", "accepted")) {
+                        val isVideo = session.callType == "video"
+                        val hasAudio = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        val hasCam = !isVideo || ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.CAMERA
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasAudio && hasCam) {
                             navigateTo(
                                 Screen.Call(
                                     callId = session.callId,
-                                    targetUid = session.callerUid,
-                                    targetName = session.callerName.ifBlank { payload.senderName },
+                                    targetUid = if (session.callerUid == currentUserId) session.receiverUid else session.callerUid,
+                                    targetName = if (session.callerUid == currentUserId) {
+                                        session.receiverName.ifBlank { payload.senderName }
+                                    } else {
+                                        session.callerName.ifBlank { payload.senderName }
+                                    },
                                     isVideo = isVideo,
-                                    isIncoming = true,
-                                    targetPhoto = session.callerPhotoUrl
+                                    isIncoming = session.receiverUid == currentUserId,
+                                    targetPhoto = if (session.callerUid == currentUserId) session.receiverPhotoUrl else session.callerPhotoUrl
                                 )
                             )
                         } else {
@@ -533,17 +613,8 @@ private fun AuthenticatedAppContent(
                             }
                             incomingAnswerPermissionLauncher.launch(perms)
                         }
-                    } else if (session.status in listOf("active", "accepted")) {
-                        navigateTo(
-                            Screen.Call(
-                                callId = session.callId,
-                                targetUid = session.callerUid,
-                                targetName = session.callerName.ifBlank { payload.senderName },
-                                isVideo = session.callType == "video",
-                                isIncoming = true,
-                                targetPhoto = session.callerPhotoUrl
-                            )
-                        )
+                    } else {
+                        tappedRingingCall = session
                     }
                 }
             }
@@ -594,22 +665,30 @@ private fun AuthenticatedAppContent(
     val callPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        val recordAudioGranted = permissions[Manifest.permission.RECORD_AUDIO] == true
         val pending = pendingCallParams
-        if (recordAudioGranted && pending != null) {
-            val (targetUid, targetName, isVideo) = pending
-            coroutineScope.launch {
-                val result = repository.initiateCall(targetUid, isVideo)
-                result.onSuccess { session ->
-                    navigateTo(Screen.Call(session.callId, targetUid, targetName, isVideo, false, targetPhoto = session.receiverPhotoUrl))
-                }.onFailure {
-                    Toast.makeText(context, "Could not start call: ${it.localizedMessage}", Toast.LENGTH_SHORT).show()
-                }
-            }
-        } else {
-            Toast.makeText(context, "Microphone and camera permissions are required to call.", Toast.LENGTH_SHORT).show()
-        }
         pendingCallParams = null
+        if (pending != null) {
+            val (targetUid, targetName, isVideo) = pending
+            val recordAudioGranted = permissions[Manifest.permission.RECORD_AUDIO] == true
+            val cameraGranted = !isVideo || permissions[Manifest.permission.CAMERA] == true
+            if (recordAudioGranted && cameraGranted) {
+                coroutineScope.launch {
+                    val result = repository.initiateCall(targetUid, isVideo)
+                    result.onSuccess { session ->
+                        navigateTo(Screen.Call(session.callId, targetUid, targetName, isVideo, false, targetPhoto = session.receiverPhotoUrl))
+                    }.onFailure {
+                        Toast.makeText(context, "Could not start call: ${it.localizedMessage}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } else {
+                val msg = if (isVideo) {
+                    "Camera and microphone permissions are required to start a video call."
+                } else {
+                    "Microphone permission is required to start a voice call."
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     fun handleStartCall(targetUid: String, targetName: String, isVideo: Boolean) {
@@ -661,31 +740,72 @@ private fun AuthenticatedAppContent(
         }
     }
 
-    // Incoming Call Dialog
-    val call = incomingCall
+    // Incoming Call Dialog (with foreground ringtone + permission & status verification)
+    val call = incomingCall ?: tappedRingingCall
     if (call != null && currentScreen !is Screen.Call) {
+        DisposableEffect(call.callId) {
+            IncomingCallRingtoneController.start(context, call.callId)
+            onDispose {
+                IncomingCallRingtoneController.stop(call.callId)
+            }
+        }
         IncomingCallDialog(
             call = call,
             onAccept = {
+                IncomingCallRingtoneController.stop(call.callId)
                 BondlyNotificationManager.cancelCallNotification(context, call.callId)
-                coroutineScope.launch {
-                    repository.updateCallStatus(call.callId, "active")
-                    navigateTo(
-                        Screen.Call(
-                            callId = call.callId,
-                            targetUid = call.callerUid,
-                            targetName = call.callerName,
-                            isVideo = call.callType == "video",
-                            isIncoming = true,
-                            targetPhoto = call.callerPhotoUrl
+                tappedRingingCall = null
+                val isVideo = call.callType == "video"
+                val hasAudio = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                val hasCam = !isVideo || ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!hasAudio || !hasCam) {
+                    pendingIncomingAcceptCall = call
+                    val perms = if (isVideo) {
+                        arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+                    } else {
+                        arrayOf(Manifest.permission.RECORD_AUDIO)
+                    }
+                    incomingAnswerPermissionLauncher.launch(perms)
+                } else {
+                    coroutineScope.launch {
+                        val res = repository.updateCallStatus(
+                            call.callId,
+                            "active",
+                            bypassConnectivityCheck = true
                         )
-                    )
+                        if (res.isSuccess) {
+                            navigateTo(
+                                Screen.Call(
+                                    callId = call.callId,
+                                    targetUid = call.callerUid,
+                                    targetName = call.callerName,
+                                    isVideo = isVideo,
+                                    isIncoming = true,
+                                    targetPhoto = call.callerPhotoUrl
+                                )
+                            )
+                        } else {
+                            Toast.makeText(context, "This call has already ended.", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
             },
             onDecline = {
+                IncomingCallRingtoneController.stop(call.callId)
                 BondlyNotificationManager.cancelCallNotification(context, call.callId)
+                tappedRingingCall = null
                 coroutineScope.launch {
-                    repository.updateCallStatus(call.callId, "rejected")
+                    repository.updateCallStatus(
+                        call.callId,
+                        "rejected",
+                        bypassConnectivityCheck = true
+                    )
                 }
             }
         )
@@ -947,6 +1067,22 @@ private fun AuthenticatedAppContent(
                         onBack = { navigateBack() },
                         onStartCall = { targetUid, targetName, isVideo ->
                             handleStartCall(targetUid, targetName, isVideo)
+                        },
+                        onOpenCallDetails = { callId ->
+                            navigateTo(Screen.CallDetails(callId))
+                        }
+                    )
+                }
+
+                is Screen.CallDetails -> {
+                    CallDetailsScreen(
+                        callId = screen.callId,
+                        currentUserId = currentUserId,
+                        isCurrentAdmin = isCurrentAdmin,
+                        repository = repository,
+                        onBack = { navigateBack() },
+                        onStartCall = { targetUid, targetName, isVideo ->
+                            handleStartCall(targetUid, targetName, isVideo)
                         }
                     )
                 }
@@ -964,8 +1100,32 @@ private fun AuthenticatedAppContent(
                         onNavigateToBlockedUsers = { navigateTo(Screen.BlockedUsers) },
                         onNavigateToAccountDeletion = { navigateTo(Screen.AccountDeletion) },
                         onNavigateToHelp = { navigateTo(Screen.HelpSupport) },
+                        onNavigateToTerms = { navigateTo(Screen.TermsAndConditions) },
+                        onNavigateToPrivacyPolicy = { navigateTo(Screen.PrivacyPolicy) },
+                        onNavigateToContactUs = { navigateTo(Screen.ContactUs) },
                         onNavigateToAdmin = { navigateTo(Screen.Admin) },
                         onSignOut = onSignOut
+                    )
+                }
+
+                is Screen.TermsAndConditions -> {
+                    LegalDocumentScreen(
+                        type = LegalDocumentType.TERMS_AND_CONDITIONS,
+                        onBack = { navigateBack() }
+                    )
+                }
+
+                is Screen.PrivacyPolicy -> {
+                    LegalDocumentScreen(
+                        type = LegalDocumentType.PRIVACY_POLICY,
+                        onBack = { navigateBack() }
+                    )
+                }
+
+                is Screen.ContactUs -> {
+                    ContactUsScreen(
+                        onBack = { navigateBack() },
+                        onNavigateToHelp = { navigateTo(Screen.HelpSupport) }
                     )
                 }
 

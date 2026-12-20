@@ -3,6 +3,7 @@ package com.example.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -34,7 +35,8 @@ fun CallHistoryScreen(
     currentUserId: String,
     repository: BondlyRepository,
     onBack: () -> Unit,
-    onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit
+    onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit,
+    onOpenCallDetails: (callId: String) -> Unit = {}
 ) {
     val palette = BondlyTheme.colors
     val calls by repository.observeCallHistory().collectAsState(initial = emptyList())
@@ -115,7 +117,11 @@ fun CallHistoryScreen(
                             shape = RoundedCornerShape(18.dp),
                             color = palette.surface,
                             border = BorderStroke(1.dp, palette.border),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable { onOpenCallDetails(call.callId) }
+                                .testTag("call_history_item_${call.callId}")
                         ) {
                             Row(
                                 modifier = Modifier.padding(16.dp),

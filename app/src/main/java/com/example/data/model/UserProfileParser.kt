@@ -66,6 +66,13 @@ object UserProfileParser {
         }
 
         val photoUrls = extractPhotoUrls(raw)
+        val rawPrimaryUrl = firstNonBlankString(raw, "primaryPhotoUrl", "photoUrl") ?: ""
+        val primaryPhotoIndex = coerceInt(raw["primaryPhotoIndex"], 0).coerceIn(0, (photoUrls.size - 1).coerceAtLeast(0))
+        val primaryPhotoUrl = when {
+            rawPrimaryUrl.isNotBlank() && (photoUrls.isEmpty() || photoUrls.contains(rawPrimaryUrl)) -> rawPrimaryUrl
+            photoUrls.isNotEmpty() -> photoUrls.getOrElse(primaryPhotoIndex) { photoUrls.first() }
+            else -> ""
+        }
         val totalPhotoCount = maxOf(coerceInt(raw["totalPhotoCount"], 0), photoUrls.size)
 
         val datingPreference = firstNonBlankString(raw, "datingPreference", "lookingFor", "preference") ?: "Anyone"
@@ -90,6 +97,12 @@ object UserProfileParser {
             )
 
         val verificationStatus = firstNonBlankString(raw, "verificationStatus") ?: "unverified"
+        val faceVerificationStatus = firstNonBlankString(raw, "faceVerificationStatus") ?: "not_started"
+        val faceVerificationMethod = firstNonBlankString(raw, "faceVerificationMethod") ?: ""
+        val faceVerificationReason = firstNonBlankString(raw, "faceVerificationReason") ?: ""
+        val faceVerificationAttempts = coerceInt(raw["faceVerificationAttempts"], 0).coerceAtLeast(0)
+        val faceVerificationConsentAt = coerceTimestamp(raw["faceVerificationConsentAt"])
+        val faceVerificationUpdatedAt = coerceTimestamp(raw["faceVerificationUpdatedAt"])
         val accountStatus = firstNonBlankString(raw, "accountStatus") ?: "active"
         val allowCallsFrom = firstNonBlankString(raw, "allowCallsFrom") ?: "matches"
         val showOnlineStatus = coerceBoolean(raw["showOnlineStatus"], true)
@@ -122,11 +135,19 @@ object UserProfileParser {
             isMobileVerified = isMobileVerified,
             mobileConfirmationStatus = mobileStatus,
             profilePhotoUrls = photoUrls,
+            primaryPhotoUrl = primaryPhotoUrl,
+            primaryPhotoIndex = primaryPhotoIndex,
             totalPhotoCount = totalPhotoCount,
             datingPreference = datingPreference,
             rulesAccepted = rulesAccepted,
             profileCompleted = inferredLegacyCompleted,
             verificationStatus = verificationStatus,
+            faceVerificationStatus = faceVerificationStatus,
+            faceVerificationMethod = faceVerificationMethod,
+            faceVerificationReason = faceVerificationReason,
+            faceVerificationAttempts = faceVerificationAttempts,
+            faceVerificationConsentAt = faceVerificationConsentAt,
+            faceVerificationUpdatedAt = faceVerificationUpdatedAt,
             accountStatus = accountStatus,
             allowCallsFrom = allowCallsFrom,
             showOnlineStatus = showOnlineStatus,
@@ -195,7 +216,14 @@ object UserProfileParser {
 
         if (profile.profilePhotoUrls.size < 5) return 3
 
-        return 4
+        val isFaceStepDone = profile.profileCompleted || profile.faceVerificationStatus in setOf(
+            "selfie_checked_client",
+            "manual_review_requested",
+            "verified"
+        )
+        if (!isFaceStepDone) return 4
+
+        return 5
     }
 
     /**

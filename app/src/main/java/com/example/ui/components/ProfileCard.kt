@@ -21,15 +21,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.data.model.UserProfile
 import com.example.ui.theme.*
+import com.example.util.BondlyImageCache
+import com.example.util.BondlyImageTier
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -46,11 +48,23 @@ fun ProfileCard(
     modifier: Modifier = Modifier
 ) {
     val palette = BondlyTheme.colors
+    val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     var photoIndex by remember(profile.userId) { mutableIntStateOf(0) }
     var showFullScreenViewer by remember { mutableStateOf(false) }
     val photos = remember(profile.profilePhotoUrls) {
         profile.profilePhotoUrls.filter { it.isNotBlank() }
+    }
+    LaunchedEffect(profile.userId, photoIndex, photos) {
+        if (photos.size > 1) {
+            val nextUrl = photos[(photoIndex + 1) % photos.size]
+            BondlyImageCache.preloadThumbnails(
+                context = context,
+                urls = listOf(nextUrl),
+                tier = BondlyImageTier.PROFILE_HERO,
+                maxCount = 1
+            )
+        }
     }
     val isGenuineVerified = remember(profile.verificationStatus, profile.isAdmin) {
         profile.verificationStatus.equals("verified", ignoreCase = true) || profile.isAdmin
@@ -117,10 +131,12 @@ fun ProfileCard(
                         }
                 ) {
                     if (photos.isNotEmpty()) {
-                        AsyncImage(
+                        BondlyNetworkImage(
                             model = photos.getOrElse(photoIndex) { photos[0] },
                             contentDescription = profile.displayName,
+                            tier = BondlyImageTier.PROFILE_HERO,
                             contentScale = ContentScale.Crop,
+                            showRetryOnError = true,
                             modifier = Modifier.fillMaxSize()
                         )
                     } else {

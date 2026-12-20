@@ -25,6 +25,22 @@ sealed class ImageUploadResult {
     data class Error(val message: String, val statusCode: Int? = null) : ImageUploadResult()
 }
 
+/**
+ * Genuine URLs returned by the official ImgBB upload response (`POST /1/upload`).
+ * No invented query parameters are ever added.
+ */
+data class ImgbbUploadAssets(
+    val url: String,
+    val thumbUrl: String = "",
+    val mediumUrl: String = "",
+    val displayUrl: String = ""
+) {
+    val preferredThumbnailUrl: String
+        get() = listOf(mediumUrl, thumbUrl, displayUrl, url)
+            .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
+            .orEmpty()
+}
+
 data class ServerHealthResult(
     val isReachable: Boolean,
     val statusCode: Int = 0,
@@ -101,7 +117,7 @@ class ImageUploadRepository(private val context: Context? = null) {
                 .build()
         }
 
-        fun parseImgbbResponse(responseBody: String, slotIndex: Int = 0): Result<String> {
+        fun parseImgbbAssets(responseBody: String, slotIndex: Int = 0): Result<ImgbbUploadAssets> {
             val json = try {
                 JSONObject(responseBody)
             } catch (e: Exception) {
@@ -112,9 +128,11 @@ class ImageUploadRepository(private val context: Context? = null) {
             val isSuccess = json.optBoolean("success", false) || json.optInt("status", 0) == 200
             if (isSuccess) {
                 val dataObj = json.optJSONObject("data")
-                val directUrl = dataObj?.optString("url", "")?.trim() ?: ""
-                val displayUrl = dataObj?.optString("display_url", "")?.trim() ?: ""
-                val imageUrl = dataObj?.optJSONObject("image")?.optString("url", "")?.trim() ?: ""
+                val directUrl = dataObj?.optString("url", "")?.trim().orEmpty()
+                val displayUrl = dataObj?.optString("display_url", "")?.trim().orEmpty()
+                val imageUrl = dataObj?.optJSONObject("image")?.optString("url", "")?.trim().orEmpty()
+                val thumbUrl = dataObj?.optJSONObject("thumb")?.optString("url", "")?.trim().orEmpty()
+                val mediumUrl = dataObj?.optJSONObject("medium")?.optString("url", "")?.trim().orEmpty()
 
                 val finalUrl = when {
                     directUrl.startsWith("http://") || directUrl.startsWith("https://") -> directUrl
@@ -124,8 +142,18 @@ class ImageUploadRepository(private val context: Context? = null) {
                 }
 
                 if (finalUrl.isNotBlank()) {
-                    Log.d(TAG, "Photo slot ${slotIndex + 1} uploaded successfully to ImgBB: $finalUrl")
-                    return Result.success(finalUrl)
+                    Log.d(
+                        TAG,
+                        "Photo slot ${slotIndex + 1} uploaded to ImgBB (hasThumb=${thumbUrl.isNotBlank()}, hasMedium=${mediumUrl.isNotBlank()})"
+                    )
+                    return Result.success(
+                        ImgbbUploadAssets(
+                            url = finalUrl,
+                            thumbUrl = thumbUrl.takeIf { it.startsWith("http://") || it.startsWith("https://") }.orEmpty(),
+                            mediumUrl = mediumUrl.takeIf { it.startsWith("http://") || it.startsWith("https://") }.orEmpty(),
+                            displayUrl = displayUrl.takeIf { it.startsWith("http://") || it.startsWith("https://") }.orEmpty()
+                        )
+                    )
                 }
             }
 
@@ -138,6 +166,10 @@ class ImageUploadRepository(private val context: Context? = null) {
 
             Log.e(TAG, "ImgBB returned failure: $failReason")
             return Result.failure(Exception(failReason))
+        }
+
+        fun parseImgbbResponse(responseBody: String, slotIndex: Int = 0): Result<String> {
+            return parseImgbbAssets(responseBody, slotIndex).map { it.url }
         }
     }
 
@@ -341,9 +373,9 @@ class ImageUploadRepository(private val context: Context? = null) {
             }
             BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOptions)
 
-            // Downscale to max dimension 1600px to ensure crisp display and fast upload
+            // Downscale using inSampleSize first to avoid OOM on large camera images
             var sampleSize = 1
-            val maxDimension = 1600
+            val maxDimension = 1280
             val maxSide = maxOf(boundsOptions.outWidth, boundsOptions.outHeight)
             while (maxSide / (sampleSize * 2) >= maxDimension) {
                 sampleSize *= 2
@@ -372,20 +404,40 @@ class ImageUploadRepository(private val context: Context? = null) {
                 decodedBitmap
             }
 
-            // Compress to standard JPEG under 1.5MB
-            var quality = 85
+            // Perform exact proportional resize so the longest side never exceeds 1280px
+            val largestEdge = maxOf(orientedBitmap.width, orientedBitmap.height)
+            val finalBitmap = if (largestEdge > maxDimension) {
+                val scale = maxDimension.toFloat() / largestEdge.toFloat()
+                val targetWidth = (orientedBitmap.width * scale).toInt().coerceAtLeast(1)
+                val targetHeight = (orientedBitmap.height * scale).toInt().coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(orientedBitmap, targetWidth, targetHeight, true)
+                if (scaled != orientedBitmap) {
+                    orientedBitmap.recycle()
+                }
+                scaled
+            } else {
+                orientedBitmap
+            }
+
+            // Compress to crisp dating-photo JPEG targeting <= 600 KB for fast mobile loading
+            val targetMaxBytes = 600_000
+            var quality = 82
             val outputStream = ByteArrayOutputStream()
-            orientedBitmap.compress(Bitmap.CompressFormat.JPEG, quality, outputStream)
+            finalBitmap.compress(Bitmap.CompressFormat.JPEG, quality, outputStream)
 
             var resultBytes = outputStream.toByteArray()
-            while (resultBytes.size > 1_500_000 && quality > 50) {
-                quality -= 15
+            while (resultBytes.size > targetMaxBytes && quality > 58) {
+                quality -= 6
                 outputStream.reset()
-                orientedBitmap.compress(Bitmap.CompressFormat.JPEG, quality, outputStream)
+                finalBitmap.compress(Bitmap.CompressFormat.JPEG, quality, outputStream)
                 resultBytes = outputStream.toByteArray()
             }
 
-            orientedBitmap.recycle()
+            Log.d(
+                TAG,
+                "Compressed photo ${finalBitmap.width}x${finalBitmap.height} q=$quality size=${resultBytes.size / 1024}KB"
+            )
+            finalBitmap.recycle()
             resultBytes
         } catch (e: Exception) {
             Log.e(TAG, "Error processing and compressing image: ${e.message}", e)
