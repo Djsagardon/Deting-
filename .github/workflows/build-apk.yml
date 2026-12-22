@@ -181,9 +181,27 @@ jobs:
           ADMOB_INTERSTITIAL_AD_UNIT_ID: ${{ secrets.ADMOB_INTERSTITIAL_AD_UNIT_ID }}
           ADMOB_REWARDED_AD_UNIT_ID: ${{ secrets.ADMOB_REWARDED_AD_UNIT_ID }}
         run: |
-          if [ -n "$ADMOB_APP_ID" ]; then echo "ADMOB_APP_ID: configured from secret"; else echo "ADMOB_APP_ID: missing secret, using official Google test fallback"; fi
-          if [ -n "$ADMOB_INTERSTITIAL_AD_UNIT_ID" ]; then echo "ADMOB_INTERSTITIAL_AD_UNIT_ID: configured from secret"; else echo "ADMOB_INTERSTITIAL_AD_UNIT_ID: missing secret, using official Google test fallback"; fi
-          if [ -n "$ADMOB_REWARDED_AD_UNIT_ID" ]; then echo "ADMOB_REWARDED_AD_UNIT_ID: configured from secret"; else echo "ADMOB_REWARDED_AD_UNIT_ID: missing secret, using official Google test fallback"; fi
+          python3 -c '
+          import os, re
+
+          def check(name, pattern, official_test, hint):
+              raw = os.environ.get(name, "")
+              cleaned = raw.strip().strip("\"").strip("\x27").strip()
+              if not cleaned:
+                  print(f"::warning::{name}: secret missing or empty -> will fall back to official Google test ID.")
+                  return
+              if not re.match(pattern, cleaned):
+                  print(f"::warning::{name}: secret present but invalid format (expected {hint}) -> will fall back safely to official Google test ID.")
+                  return
+              if cleaned == official_test:
+                  print(f"{name}: valid official Google test ID configured from GitHub Secret.")
+              else:
+                  print(f"{name}: valid custom ID configured from GitHub Secret (value hidden).")
+
+          check("ADMOB_APP_ID", r"^ca-app-pub-\d+~\d+$", "ca-app-pub-3940256099942544~3347511713", "ca-app-pub-...~...")
+          check("ADMOB_INTERSTITIAL_AD_UNIT_ID", r"^ca-app-pub-\d+/\d+$", "ca-app-pub-3940256099942544/1033173712", "ca-app-pub-.../...")
+          check("ADMOB_REWARDED_AD_UNIT_ID", r"^ca-app-pub-\d+/\d+$", "ca-app-pub-3940256099942544/5224354917", "ca-app-pub-.../...")
+          '
 
       - name: Build Debug APK
         if: ${{ github.event.inputs.build_type == 'both' || github.event.inputs.build_type == 'debug' || github.event_name != 'workflow_dispatch' }}
@@ -214,6 +232,50 @@ jobs:
             echo "| $name | \`$apk\` | $size |" >> $GITHUB_STEP_SUMMARY
             echo "Found APK: $apk ($size)"
           done
+
+      - name: Verify AdMob Manifest in Generated APKs
+        run: |
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          if [ ! -x "$AAPT2" ]; then
+            AAPT2="$(find "$ANDROID_HOME/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$AAPT2" ] || [ ! -x "$AAPT2" ]; then
+            echo "::warning::aapt2 not found; skipping binary manifest verification."
+            exit 0
+          fi
+          python3 -c '
+          import glob, re, subprocess, sys
+          aapt2 = sys.argv[1]
+          apks = sorted(glob.glob("app/build/outputs/apk/**/*.apk", recursive=True))
+          if not apks:
+              print("::error::No APK files found to verify AdMob manifest.")
+              sys.exit(1)
+          app_id_re = re.compile(r"ca-app-pub-\d+~\d+")
+          official_test = "ca-app-pub-3940256099942544~3347511713"
+          failed = False
+          for apk in apks:
+              out = subprocess.check_output([aapt2, "dump", "xmltree", apk, "--file", "AndroidManifest.xml"], text=True)
+              lines = out.splitlines()
+              found_val = None
+              for i, line in enumerate(lines):
+                  if "com.google.android.gms.ads.APPLICATION_ID" in line and i + 1 < len(lines):
+                      m = re.search(r"\"(ca-app-pub-[^\"]+)\"", lines[i + 1])
+                      if m:
+                          found_val = m.group(1)
+                      break
+              if not found_val:
+                  print(f"::error::{apk}: missing com.google.android.gms.ads.APPLICATION_ID meta-data!")
+                  failed = True
+              elif not app_id_re.match(found_val):
+                  print(f"::error::{apk}: invalid APPLICATION_ID format (value hidden)!")
+                  failed = True
+              else:
+                  kind = "official Google test App ID" if found_val == official_test else "configured App ID (value hidden)"
+                  print(f"Verified {apk}: com.google.android.gms.ads.APPLICATION_ID is present and valid ({kind}).")
+          if failed:
+              sys.exit(1)
+          ' "$AAPT2"
 
       - name: Extract & Display APK Signing Fingerprints
         if: ${{ always() && hashFiles('app/build/outputs/apk/debug/*.apk') != '' }}

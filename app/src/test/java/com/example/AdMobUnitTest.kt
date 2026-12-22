@@ -84,4 +84,64 @@ class AdMobUnitTest {
         assertTrue(dedup.tryClaim("session_4"))
         assertTrue(dedup.tryClaim("session_1"))
     }
+
+    @Test
+    fun adConfig_sanitizesQuotesAndValidatesAppIdVsAdUnitId() {
+        assertEquals(
+            "ca-app-pub-3940256099942544~3347511713",
+            AdConfig.sanitizeId("  \"ca-app-pub-3940256099942544~3347511713\"  ")
+        )
+        assertEquals(
+            "ca-app-pub-3940256099942544/1033173712",
+            AdConfig.sanitizeId("'ca-app-pub-3940256099942544/1033173712'")
+        )
+        assertTrue(AdConfig.isValidAppId("ca-app-pub-3940256099942544~3347511713"))
+        assertFalse(AdConfig.isValidAppId("ca-app-pub-3940256099942544/1033173712")) // Ad unit ID must NOT pass as App ID
+        assertFalse(AdConfig.isValidAppId(""))
+
+        assertTrue(AdConfig.isValidAdUnitId("ca-app-pub-3940256099942544/1033173712"))
+        assertTrue(AdConfig.isValidAdUnitId("ca-app-pub-3940256099942544/5224354917"))
+        assertFalse(AdConfig.isValidAdUnitId("ca-app-pub-3940256099942544~3347511713")) // App ID must NOT pass as Ad Unit ID
+        assertFalse(AdConfig.isValidAdUnitId("invalid"))
+    }
+
+    @Test
+    fun umpFallback_onlyUnblocksOfficialGoogleTestIdsWhenUmpErrors() {
+        // Test IDs + UMP error -> allow non-personalized test ad fallback
+        assertTrue(
+            AdConfig.shouldAllowNonPersonalizedTestFallback(
+                umpCanRequestAds = false,
+                isOfficialTestAppId = true,
+                isOfficialTestAdUnits = true,
+                umpHadError = true
+            )
+        )
+        // If UMP succeeded without error and says cannot request ads -> do NOT bypass
+        assertFalse(
+            AdConfig.shouldAllowNonPersonalizedTestFallback(
+                umpCanRequestAds = false,
+                isOfficialTestAppId = true,
+                isOfficialTestAdUnits = true,
+                umpHadError = false
+            )
+        )
+        // Production App ID -> NEVER bypass UMP consent
+        assertFalse(
+            AdConfig.shouldAllowNonPersonalizedTestFallback(
+                umpCanRequestAds = false,
+                isOfficialTestAppId = false,
+                isOfficialTestAdUnits = true,
+                umpHadError = true
+            )
+        )
+        // Production Ad Unit ID -> NEVER bypass UMP consent
+        assertFalse(
+            AdConfig.shouldAllowNonPersonalizedTestFallback(
+                umpCanRequestAds = false,
+                isOfficialTestAppId = true,
+                isOfficialTestAdUnits = false,
+                umpHadError = true
+            )
+        )
+    }
 }

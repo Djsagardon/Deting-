@@ -119,10 +119,13 @@ internal fun BcoinRewardedAdCard(
 
             // Status summary line
             val statusText = when {
-                !canRequestAds -> "Waiting for privacy consent before loading video ads."
+                !canRequestAds -> "Checking privacy consent. Tap Watch Video Ad to retry consent check."
                 isReady -> "Official test video ad is ready to watch."
                 isLoading -> "Loading video ad..."
-                rewardedState is AdLoadState.Failed -> "Video ad currently unavailable. You can retry anytime."
+                rewardedState is AdLoadState.Failed -> {
+                    val codeSuffix = rewardedState.errorCode?.let { " (code $it)" } ?: ""
+                    "Video ad unavailable$codeSuffix: ${rewardedState.message}. Tap Retry or Watch Video Ad."
+                }
                 else -> "Tap to load and watch a short video ad."
             }
             Text(
@@ -171,7 +174,7 @@ internal fun BcoinRewardedAdCard(
             ) {
                 Button(
                     onClick = onWatchVideoAd,
-                    enabled = !isAdShowing && canRequestAds && !isLoading,
+                    enabled = !isAdShowing && !isLoading,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = palette.brandPrimary,
                         contentColor = TextWhite

@@ -20,7 +20,7 @@ sealed class AdLoadState {
     data object Idle : AdLoadState()
     data object Loading : AdLoadState()
     data object Ready : AdLoadState()
-    data class Failed(val message: String) : AdLoadState()
+    data class Failed(val message: String, val errorCode: Int? = null) : AdLoadState()
 }
 
 data class TestRewardEvent(
@@ -44,20 +44,63 @@ object AdConfig {
     const val OFFICIAL_TEST_INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-3940256099942544/1033173712"
     const val OFFICIAL_TEST_REWARDED_AD_UNIT_ID = "ca-app-pub-3940256099942544/5224354917"
 
+    private val appIdRegex = Regex("""^ca-app-pub-\d+~\d+$""")
+    private val adUnitIdRegex = Regex("""^ca-app-pub-\d+/\d+$""")
+
+    fun sanitizeId(raw: String?): String {
+        if (raw == null) return ""
+        var v = raw.trim()
+        while (v.length >= 2 && ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("'") && v.endsWith("'")))) {
+            v = v.substring(1, v.length - 1).trim()
+        }
+        return v
+    }
+
+    fun isValidAppId(id: String): Boolean = appIdRegex.matches(sanitizeId(id))
+
+    fun isValidAdUnitId(id: String): Boolean = adUnitIdRegex.matches(sanitizeId(id))
+
     val appId: String
-        get() = BuildConfig.ADMOB_APP_ID.ifBlank { OFFICIAL_TEST_APP_ID }
+        get() = sanitizeId(BuildConfig.ADMOB_APP_ID).takeIf { isValidAppId(it) } ?: OFFICIAL_TEST_APP_ID
 
     val interstitialAdUnitId: String
-        get() = BuildConfig.ADMOB_INTERSTITIAL_AD_UNIT_ID.ifBlank { OFFICIAL_TEST_INTERSTITIAL_AD_UNIT_ID }
+        get() = sanitizeId(BuildConfig.ADMOB_INTERSTITIAL_AD_UNIT_ID)
+            .takeIf { isValidAdUnitId(it) } ?: OFFICIAL_TEST_INTERSTITIAL_AD_UNIT_ID
 
     val rewardedAdUnitId: String
-        get() = BuildConfig.ADMOB_REWARDED_AD_UNIT_ID.ifBlank { OFFICIAL_TEST_REWARDED_AD_UNIT_ID }
+        get() = sanitizeId(BuildConfig.ADMOB_REWARDED_AD_UNIT_ID)
+            .takeIf { isValidAdUnitId(it) } ?: OFFICIAL_TEST_REWARDED_AD_UNIT_ID
+
+    val isUsingOfficialTestAppId: Boolean
+        get() = appId == OFFICIAL_TEST_APP_ID
+
+    val isUsingOfficialTestAdUnits: Boolean
+        get() = interstitialAdUnitId == OFFICIAL_TEST_INTERSTITIAL_AD_UNIT_ID &&
+            rewardedAdUnitId == OFFICIAL_TEST_REWARDED_AD_UNIT_ID
 
     val isTestMode: Boolean
         get() = BuildConfig.ADMOB_TEST_MODE ||
             appId == OFFICIAL_TEST_APP_ID ||
             interstitialAdUnitId == OFFICIAL_TEST_INTERSTITIAL_AD_UNIT_ID ||
             rewardedAdUnitId == OFFICIAL_TEST_REWARDED_AD_UNIT_ID
+
+    /**
+     * Policy guard: Google's public sample App ID (`ca-app-pub-3940256099942544~3347511713`)
+     * has no publisher UMP/GDPR form configured in AdMob Console, so UMP may return an error
+     * and leave `canRequestAds == false` forever.
+     *
+     * We allow a non-personalized (`npa=1`) fallback ONLY when:
+     * - UMP reported an error and cannot grant ads, AND
+     * - BOTH the App ID and Ad Unit IDs are strictly Google's official test IDs.
+     *
+     * Production App IDs / Ad Unit IDs NEVER bypass UMP consent requirements.
+     */
+    fun shouldAllowNonPersonalizedTestFallback(
+        umpCanRequestAds: Boolean,
+        isOfficialTestAppId: Boolean,
+        isOfficialTestAdUnits: Boolean,
+        umpHadError: Boolean
+    ): Boolean = !umpCanRequestAds && umpHadError && isOfficialTestAppId && isOfficialTestAdUnits
 
     @Volatile
     var interstitialPolicy: InterstitialFrequencyConfig = InterstitialFrequencyConfig()

@@ -60,34 +60,86 @@ android {
             }
         }
 
-        fun resolveAdMobId(keys: List<String>, officialTestId: String): String {
-            for (k in keys) {
-                val prop = (project.findProperty(k) as? String)?.trim()
-                if (!prop.isNullOrBlank()) return prop
-            }
-            for (k in keys) {
-                val env = System.getenv(k)?.trim()
-                if (!env.isNullOrBlank()) return env
-            }
-            for (k in keys) {
-                val sys = System.getProperty(k)?.trim()
-                if (!sys.isNullOrBlank()) return sys
-            }
-            return readDotEnv(keys) ?: officialTestId
-        }
-
         val officialTestAppId = "ca-app-pub-3940256099942544~3347511713"
         val officialTestInterstitialId = "ca-app-pub-3940256099942544/1033173712"
         val officialTestRewardedId = "ca-app-pub-3940256099942544/5224354917"
+        val appIdRegex = Regex("""^ca-app-pub-\d+~\d+$""")
+        val adUnitIdRegex = Regex("""^ca-app-pub-\d+/\d+$""")
 
-        val admobAppId = resolveAdMobId(listOf("ADMOB_APP_ID", "admobAppId"), officialTestAppId)
+        fun sanitizeSecret(raw: String?): String? {
+            if (raw == null) return null
+            var v = raw.trim()
+            while (v.length >= 2 && ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("'") && v.endsWith("'")))) {
+                v = v.substring(1, v.length - 1).trim()
+            }
+            return v.takeIf { it.isNotBlank() }
+        }
+
+        fun resolveAdMobId(
+            label: String,
+            keys: List<String>,
+            formatRegex: Regex,
+            expectedFormatHint: String,
+            officialTestId: String
+        ): String {
+            var candidate: String? = null
+            var source = "none"
+            for (k in keys) {
+                val prop = sanitizeSecret(project.findProperty(k) as? String)
+                if (prop != null) { candidate = prop; source = "gradle property"; break }
+            }
+            if (candidate == null) {
+                for (k in keys) {
+                    val env = sanitizeSecret(System.getenv(k))
+                    if (env != null) { candidate = env; source = "environment/secret"; break }
+                }
+            }
+            if (candidate == null) {
+                for (k in keys) {
+                    val sys = sanitizeSecret(System.getProperty(k))
+                    if (sys != null) { candidate = sys; source = "system property"; break }
+                }
+            }
+            if (candidate == null) {
+                val fromDotEnv = sanitizeSecret(readDotEnv(keys))
+                if (fromDotEnv != null) { candidate = fromDotEnv; source = ".env file" }
+            }
+
+            if (candidate == null) {
+                logger.lifecycle("AdMob config [$label]: not set, using official Google test fallback.")
+                return officialTestId
+            }
+            if (!formatRegex.matches(candidate)) {
+                logger.warn(
+                    "AdMob config [$label]: value from $source does not match expected format ($expectedFormatHint). Falling back safely to official Google test ID."
+                )
+                return officialTestId
+            }
+            val mode = if (candidate == officialTestId) "official Google test ID" else "configured ID"
+            logger.lifecycle("AdMob config [$label]: valid $mode loaded from $source.")
+            return candidate
+        }
+
+        val admobAppId = resolveAdMobId(
+            label = "ADMOB_APP_ID",
+            keys = listOf("ADMOB_APP_ID", "admobAppId"),
+            formatRegex = appIdRegex,
+            expectedFormatHint = "ca-app-pub-XXXXXXXXXXXXXXXX~YYYYYYYYYY",
+            officialTestId = officialTestAppId
+        )
         val admobInterstitialId = resolveAdMobId(
-            listOf("ADMOB_INTERSTITIAL_AD_UNIT_ID", "admobInterstitialAdUnitId"),
-            officialTestInterstitialId
+            label = "ADMOB_INTERSTITIAL_AD_UNIT_ID",
+            keys = listOf("ADMOB_INTERSTITIAL_AD_UNIT_ID", "admobInterstitialAdUnitId"),
+            formatRegex = adUnitIdRegex,
+            expectedFormatHint = "ca-app-pub-XXXXXXXXXXXXXXXX/YYYYYYYYYY",
+            officialTestId = officialTestInterstitialId
         )
         val admobRewardedId = resolveAdMobId(
-            listOf("ADMOB_REWARDED_AD_UNIT_ID", "admobRewardedAdUnitId"),
-            officialTestRewardedId
+            label = "ADMOB_REWARDED_AD_UNIT_ID",
+            keys = listOf("ADMOB_REWARDED_AD_UNIT_ID", "admobRewardedAdUnitId"),
+            formatRegex = adUnitIdRegex,
+            expectedFormatHint = "ca-app-pub-XXXXXXXXXXXXXXXX/YYYYYYYYYY",
+            officialTestId = officialTestRewardedId
         )
         val isAdMobTestMode = admobAppId == officialTestAppId ||
             admobInterstitialId == officialTestInterstitialId ||

@@ -71,12 +71,19 @@ fun BcoinCenterScreen(
     val rewardFeedback by BondlyAdManager.lastRewardFeedback.collectAsState()
     val testRewardEvents by BondlyAdManager.testRewardEvents.collectAsState()
     val canRequestAds by ConsentManager.canRequestAds.collectAsState()
+    val isAdsSdkReady by BondlyAdManager.isSdkInitialized.collectAsState()
 
     val config = remember { BcoinPolicy.activeConfig }
 
-    LaunchedEffect(canRequestAds) {
+    LaunchedEffect(canRequestAds, isAdsSdkReady) {
         if (canRequestAds) {
             BondlyAdManager.preloadRewarded(context)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            BondlyAdManager.cancelPendingRewardedShow()
         }
     }
 
