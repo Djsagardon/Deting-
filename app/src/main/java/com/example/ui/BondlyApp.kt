@@ -290,6 +290,9 @@ private fun AuthenticatedAppContent(
     val currentScreen by sessionUiViewModel.currentScreen.collectAsState()
     val selectedTab by sessionUiViewModel.selectedTab.collectAsState()
     val pendingChatPartnerUid by sessionUiViewModel.pendingChatPartnerUid.collectAsState()
+    val bcoinWalletState by remember(currentUserId) {
+        repository.bcoinRepository.observeWallet(currentUserId)
+    }.collectAsState(initial = com.example.data.model.BcoinWalletState.Loading)
     var isInActiveChat by remember(currentUserId) { mutableStateOf(false) }
     var activeChatMatchId by remember(currentUserId) { mutableStateOf<String?>(null) }
 
@@ -1003,6 +1006,8 @@ private fun AuthenticatedAppContent(
                             userProfile = currentProfile,
                             onNavigateToSettings = { navigateTo(Screen.Settings) },
                             isCurrentAdmin = isCurrentAdmin,
+                            bcoinWalletState = bcoinWalletState,
+                            onNavigateToBcoinCenter = { navigateTo(Screen.BcoinCenter) },
                             onNavigateToEditProfile = { navigateTo(Screen.EditProfile) },
                             onNavigateToPhotoManagement = { navigateTo(Screen.PhotoManagement) },
                             onNavigateToPrivacySafety = { navigateTo(Screen.PrivacySafetySettings) }
@@ -1096,6 +1101,13 @@ private fun AuthenticatedAppContent(
                         onNavigateToEditProfile = { navigateTo(Screen.EditProfile) },
                         onNavigateToPhotoManagement = { navigateTo(Screen.PhotoManagement) },
                         onNavigateToCallHistory = { navigateTo(Screen.CallHistory) },
+                        onNavigateToBcoinCenter = { navigateTo(Screen.BcoinCenter) },
+                        bcoinBalanceLabel = when (val w = bcoinWalletState) {
+                            is com.example.data.model.BcoinWalletState.Ready -> "${w.wallet.balance} Bcoin available"
+                            is com.example.data.model.BcoinWalletState.Loading -> "Loading balance..."
+                            is com.example.data.model.BcoinWalletState.Error -> "Tap to view wallet"
+                            is com.example.data.model.BcoinWalletState.NotInitialized -> "0 Bcoin available"
+                        },
                         onNavigateToPrivacySafety = { navigateTo(Screen.PrivacySafetySettings) },
                         onNavigateToBlockedUsers = { navigateTo(Screen.BlockedUsers) },
                         onNavigateToAccountDeletion = { navigateTo(Screen.AccountDeletion) },
@@ -1166,6 +1178,23 @@ private fun AuthenticatedAppContent(
 
                 is Screen.HelpSupport -> {
                     HelpAndSupportScreen(
+                        onBack = { navigateBack() }
+                    )
+                }
+
+                is Screen.BcoinCenter -> {
+                    BcoinCenterScreen(
+                        currentUserId = currentUserId,
+                        bcoinRepository = repository.bcoinRepository,
+                        onBack = { navigateBack() },
+                        onNavigateToHistory = { navigateTo(Screen.BcoinHistory) }
+                    )
+                }
+
+                is Screen.BcoinHistory -> {
+                    BcoinHistoryScreen(
+                        currentUserId = currentUserId,
+                        bcoinRepository = repository.bcoinRepository,
                         onBack = { navigateBack() }
                     )
                 }

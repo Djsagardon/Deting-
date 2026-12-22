@@ -28,9 +28,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.model.BcoinWalletState
 import com.example.data.model.UserProfile
 import com.example.ui.components.*
 import com.example.ui.theme.*
+import com.example.util.BcoinPolicy
 import com.example.util.BondlyImageCache
 import com.example.util.BondlyImageTier
 import com.example.util.ShareMessageFormatter
@@ -74,6 +76,8 @@ fun ProfileScreen(
     userProfile: UserProfile?,
     onNavigateToSettings: () -> Unit,
     isCurrentAdmin: Boolean = false,
+    bcoinWalletState: BcoinWalletState = BcoinWalletState.NotInitialized,
+    onNavigateToBcoinCenter: () -> Unit = {},
     onNavigateToEditProfile: () -> Unit = {},
     onNavigateToPhotoManagement: () -> Unit = {},
     onNavigateToPrivacySafety: () -> Unit = {}
@@ -523,6 +527,74 @@ fun ProfileScreen(
                                     .weight(1f)
                                     .testTag("quick_action_privacy_safety"),
                                 onClick = onNavigateToPrivacySafety
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2b. Bcoin Wallet Entry Card
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 64.dp)
+                        .clickable(onClick = onNavigateToBcoinCenter)
+                        .testTag("profile_bcoin_center_card"),
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(containerColor = palette.card),
+                    border = BorderStroke(1.dp, BondlyGold.copy(alpha = 0.45f)),
+                    elevation = CardDefaults.cardElevation(defaultElevation = if (palette.isDark) 0.dp else 2.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(BondlyGold.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MonetizationOn,
+                                contentDescription = "Bcoin Center",
+                                tint = BondlyGold,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Bcoin Center",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = when (bcoinWalletState) {
+                                    is BcoinWalletState.Loading -> "Syncing balance..."
+                                    is BcoinWalletState.Error -> "Tap to retry loading wallet"
+                                    is BcoinWalletState.Ready -> "${BcoinPolicy.formatAmount(bcoinWalletState.wallet.balance)} available"
+                                    is BcoinWalletState.NotInitialized -> "0 Bcoin • View wallet & history"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textMuted
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.brandPrimarySoft
+                        ) {
+                            Text(
+                                text = "Open",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.brandPrimary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                             )
                         }
                     }

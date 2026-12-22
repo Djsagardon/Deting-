@@ -32,6 +32,7 @@ class BondlySessionUiViewModel(
         private const val TAG_PHOTO_MANAGEMENT = "photo_management"
         private const val TAG_EDIT_PROFILE = "edit_profile"
         private const val TAG_SETTINGS = "settings"
+        private const val TAG_BCOIN_CENTER = "bcoin_center"
     }
 
     private var boundUserId: String? = null
@@ -62,6 +63,7 @@ class BondlySessionUiViewModel(
             is Screen.PhotoManagement -> TAG_PHOTO_MANAGEMENT
             is Screen.EditProfile -> TAG_EDIT_PROFILE
             is Screen.Settings -> TAG_SETTINGS
+            is Screen.BcoinCenter -> TAG_BCOIN_CENTER
             else -> TAG_MAIN
         }
         savedStateHandle[KEY_SCREEN_TAG] = tag
@@ -77,6 +79,7 @@ class BondlySessionUiViewModel(
                     TAG_PHOTO_MANAGEMENT -> Screen.PhotoManagement
                     TAG_EDIT_PROFILE -> Screen.EditProfile
                     TAG_SETTINGS -> Screen.Settings
+                    TAG_BCOIN_CENTER -> Screen.BcoinCenter
                     else -> Screen.Main
                 }
                 screenStack.clear()

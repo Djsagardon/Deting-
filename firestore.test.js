@@ -2297,6 +2297,194 @@ test("43. WebRTC call media-state flags enforce strict caller vs receiver owners
   );
 });
 
+// =============================================================================
+// 13. Bcoin Wallets & Append-Only Immutable Transaction Ledger
+// =============================================================================
 
+test("Bcoin: Completed new user can claim 10 Bcoin welcome bonus exactly once atomically", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc("bcoinNew").set({
+      userId: "bcoinNew",
+      displayName: "New User",
+      profileCompleted: true,
+      accountStatus: "active",
+    });
+  });
 
+  const db = testEnv.authenticatedContext("bcoinNew").firestore();
+  const walletRef = db.collection("bcoin_wallets").doc("bcoinNew");
+  const txRef = walletRef.collection("transactions").doc("welcome_bcoinNew");
 
+  // Atomic create succeeds
+  const batch = db.batch();
+  batch.set(walletRef, {
+    userId: "bcoinNew",
+    balance: 10,
+    totalEarned: 10,
+    totalSpent: 0,
+    welcomeBonusClaimed: true,
+    lastTxId: "welcome_bcoinNew",
+  });
+  batch.set(txRef, {
+    id: "welcome_bcoinNew",
+    userId: "bcoinNew",
+    type: "welcome_bonus",
+    amount: 10,
+    direction: "credit",
+    reason: "Welcome bonus for completing your Bondly profile",
+    balanceAfter: 10,
+    referenceId: "bcoinNew",
+  });
+  await assertSucceeds(batch.commit());
+
+  // Other users cannot read the wallet or transactions
+  const otherDb = testEnv.authenticatedContext("otherUser").firestore();
+  await assertFails(otherDb.collection("bcoin_wallets").doc("bcoinNew").get());
+  await assertFails(otherDb.collection("bcoin_wallets").doc("bcoinNew").collection("transactions").doc("welcome_bcoinNew").get());
+
+  // Re-claiming welcome bonus or editing/deleting ledger fails
+  await assertFails(
+    txRef.update({ amount: 999 })
+  );
+  await assertFails(
+    txRef.delete()
+  );
+  await assertFails(
+    walletRef.delete()
+  );
+});
+
+test("Bcoin: User cannot self-award extra coins, skip profileCompleted, or break accounting invariants", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc("incompleteUser").set({
+      userId: "incompleteUser",
+      profileCompleted: false,
+      accountStatus: "active",
+    });
+    await ctx.firestore().collection("users").doc("cheatUser").set({
+      userId: "cheatUser",
+      profileCompleted: true,
+      accountStatus: "active",
+    });
+  });
+
+  // Incomplete profile cannot claim welcome bonus
+  const incDb = testEnv.authenticatedContext("incompleteUser").firestore();
+  const incBatch = incDb.batch();
+  incBatch.set(incDb.collection("bcoin_wallets").doc("incompleteUser"), {
+    userId: "incompleteUser",
+    balance: 10,
+    totalEarned: 10,
+    totalSpent: 0,
+    welcomeBonusClaimed: true,
+    lastTxId: "welcome_incompleteUser",
+  });
+  incBatch.set(
+    incDb.collection("bcoin_wallets").doc("incompleteUser").collection("transactions").doc("welcome_incompleteUser"),
+    {
+      id: "welcome_incompleteUser",
+      userId: "incompleteUser",
+      type: "welcome_bonus",
+      amount: 10,
+      direction: "credit",
+      reason: "Welcome bonus",
+      balanceAfter: 10,
+    }
+  );
+  await assertFails(incBatch.commit());
+
+  // Cannot create wallet with > 10 Bcoin
+  const cheatDb = testEnv.authenticatedContext("cheatUser").firestore();
+  const cheatBatch = cheatDb.batch();
+  cheatBatch.set(cheatDb.collection("bcoin_wallets").doc("cheatUser"), {
+    userId: "cheatUser",
+    balance: 100,
+    totalEarned: 100,
+    totalSpent: 0,
+    welcomeBonusClaimed: true,
+    lastTxId: "welcome_cheatUser",
+  });
+  cheatBatch.set(
+    cheatDb.collection("bcoin_wallets").doc("cheatUser").collection("transactions").doc("welcome_cheatUser"),
+    {
+      id: "welcome_cheatUser",
+      userId: "cheatUser",
+      type: "welcome_bonus",
+      amount: 100,
+      direction: "credit",
+      reason: "Cheat",
+      balanceAfter: 100,
+    }
+  );
+  await assertFails(cheatBatch.commit());
+});
+
+test("Bcoin: Valid atomic deductions (1, 3, 5) succeed and invalid/negative/unmatched updates fail", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("bcoin_wallets").doc("spender").set({
+      userId: "spender",
+      balance: 6,
+      totalEarned: 10,
+      totalSpent: 4,
+      welcomeBonusClaimed: true,
+      lastTxId: "welcome_spender",
+    });
+  });
+
+  const db = testEnv.authenticatedContext("spender").firestore();
+  const walletRef = db.collection("bcoin_wallets").doc("spender");
+
+  // Direct balance inflation fails
+  await assertFails(walletRef.update({ balance: 100, totalEarned: 104 }));
+
+  // Deduction without matching transaction fails
+  await assertFails(walletRef.update({ balance: 5, totalSpent: 5, lastTxId: "missing_tx" }));
+
+  // Valid atomic 5-Bcoin video call deduction succeeds (6 -> 1)
+  const b1 = db.batch();
+  b1.update(walletRef, { balance: 1, totalSpent: 9, lastTxId: "call_c1_b1" });
+  b1.set(walletRef.collection("transactions").doc("call_c1_b1"), {
+    id: "call_c1_b1",
+    userId: "spender",
+    type: "video_call",
+    amount: 5,
+    direction: "debit",
+    reason: "Video call (5-min block #1)",
+    balanceAfter: 1,
+    referenceId: "c1",
+  });
+  await assertSucceeds(b1.commit());
+
+  // Attempting 3-Bcoin audio call with only 1 Bcoin left (would go negative) fails
+  const b2 = db.batch();
+  b2.update(walletRef, { balance: -2, totalSpent: 12, lastTxId: "call_c2_b1" });
+  b2.set(walletRef.collection("transactions").doc("call_c2_b1"), {
+    id: "call_c2_b1",
+    userId: "spender",
+    type: "audio_call",
+    amount: 3,
+    direction: "debit",
+    reason: "Audio call (5-min block #1)",
+    balanceAfter: -2,
+    referenceId: "c2",
+  });
+  await assertFails(b2.commit());
+
+  // Valid atomic 1-Bcoin message deduction succeeds (1 -> 0)
+  const b3 = db.batch();
+  b3.update(walletRef, { balance: 0, totalSpent: 10, lastTxId: "msg_m1" });
+  b3.set(walletRef.collection("transactions").doc("msg_m1"), {
+    id: "msg_m1",
+    userId: "spender",
+    type: "message_sent",
+    amount: 1,
+    direction: "debit",
+    reason: "Message sent",
+    balanceAfter: 0,
+    referenceId: "m1",
+  });
+  await assertSucceeds(b3.commit());
+
+  // Updating ledger entry is denied
+  await assertFails(walletRef.collection("transactions").doc("msg_m1").update({ reason: "edited" }));
+});

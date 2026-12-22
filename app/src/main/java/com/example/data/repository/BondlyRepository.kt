@@ -3,11 +3,13 @@ package com.example.data.repository
 import com.example.data.model.*
 import com.example.util.AsiaKolkataTime
 import com.example.util.AuthExpiredException
+import com.example.util.BcoinPolicy
 import com.example.util.BondlyCallableFallbackPolicy
 import com.example.util.BondlyErrorClassifier
 import com.example.util.BondlyMatchKeyHelper
 import com.example.util.DatabasePermissionException
 import com.example.util.GenderDiscoveryPolicy
+import com.example.util.InsufficientBcoinException
 import com.example.util.MemberIdAllocationException
 import com.example.util.NoInternetException
 import com.example.util.NetworkConnectivityManager
@@ -57,6 +59,8 @@ class BondlyRepository(
     private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance(),
     private val functions: FirebaseFunctions = FirebaseFunctions.getInstance()
 ) {
+    val bcoinRepository: BcoinRepository = BcoinRepository(firestore)
+
     companion object {
         private val PRIMARY_ADMIN_EMAILS = setOf("ckdbengalhoney@gmail.com")
         private const val DAILY_MESSAGE_LIMIT = 20
@@ -595,9 +599,18 @@ class BondlyRepository(
                 )
             }
 
-            // 7. Automatically create ONE welcome notification for brand-new accounts (never for existing users)
+            // 7. Automatically create ONE welcome notification and award ONE 10 Bcoin welcome bonus
+            // strictly for genuinely new accounts completing initial profile setup (never for existing users).
             val finalProfile = if (isBrandNewCompletedAccount && !verifiedProfile.welcomeNotificationSent) {
                 val delivered = ensureWelcomeNotificationOnce(uid)
+                try {
+                    bcoinRepository.awardWelcomeBonusIfNewUser(
+                        userId = uid,
+                        isBrandNewCompletedAccount = true
+                    )
+                } catch (bonusErr: Exception) {
+                    Log.w("BondlyRepo", "Non-fatal Bcoin welcome bonus note: ${bonusErr.message}")
+                }
                 if (delivered) verifiedProfile.copy(welcomeNotificationSent = true) else verifiedProfile
             } else {
                 verifiedProfile
@@ -2183,6 +2196,18 @@ class BondlyRepository(
                 return Result.failure(Exception("Match request is already pending for ${targetProfile.displayName}"))
             }
 
+            // Configurable Bcoin pre-check (only enforced when owner enables matchRequestDeductionsEnabled)
+            if (BcoinPolicy.activeConfig.matchRequestDeductionsEnabled) {
+                val wallet = bcoinRepository.getWalletOnce(myUid)
+                val available = wallet?.balance ?: 0L
+                val cost = BcoinPolicy.activeConfig.matchRequestCost
+                if (!BcoinPolicy.canAfford(available, cost)) {
+                    return Result.failure(
+                        InsufficientBcoinException(required = cost, available = available, actionLabel = "Match Request")
+                    )
+                }
+            }
+
             val reverseReqId = "${targetUid}_$myUid"
             val reverseReqSnap = firestore.collection("match_requests").document(reverseReqId).get(Source.SERVER).await()
             val reverseLikeSnap = firestore.collection("likes").document(reverseReqId).get(Source.SERVER).await()
@@ -2308,6 +2333,9 @@ class BondlyRepository(
                     actionStatus = "pending",
                     throwOnFailure = true
                 )
+                if (BcoinPolicy.activeConfig.matchRequestDeductionsEnabled) {
+                    bcoinRepository.deductForMatchRequest(myUid, reqId, targetProfile.displayName)
+                }
                 Result.success(false)
             }
         } catch (e: Exception) {
@@ -3057,6 +3085,18 @@ class BondlyRepository(
             if (!isAdmin && myUid !in usersList) {
                 return Result.failure(Exception("You are not a participant in this conversation."))
             }
+
+            // Configurable Bcoin pre-check (only enforced when owner enables messageDeductionsEnabled)
+            if (BcoinPolicy.activeConfig.messageDeductionsEnabled && !isAdmin) {
+                val wallet = bcoinRepository.getWalletOnce(myUid)
+                val available = wallet?.balance ?: 0L
+                val cost = BcoinPolicy.activeConfig.messageCost
+                if (!BcoinPolicy.canAfford(available, cost)) {
+                    return Result.failure(
+                        InsufficientBcoinException(required = cost, available = available, actionLabel = "Message")
+                    )
+                }
+            }
             val recipientUid = usersList.firstOrNull { it != myUid }.orEmpty()
             if (!isAdmin && recipientUid.isNotBlank()) {
                 val blocked1 = try {
@@ -3176,6 +3216,11 @@ class BondlyRepository(
                 } catch (notifErr: Exception) {
                     Log.w("BondlyRepo", "Non-fatal chat notification error: ${notifErr.message}")
                 }
+            }
+
+            // Deduct Bcoin atomically & idempotently only after confirmed send (never on duplicate/failure)
+            if (!wasDuplicate && !isAdmin && BcoinPolicy.activeConfig.messageDeductionsEnabled) {
+                bcoinRepository.deductForMessage(myUid, msgRef.id)
             }
 
             Result.success(Unit)

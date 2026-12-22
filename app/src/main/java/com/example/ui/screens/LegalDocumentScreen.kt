@@ -96,7 +96,7 @@ fun LegalDocumentScreen(
             ),
             LegalSection(
                 "3. Voice & Video Calls and Permissions",
-                "Audio and camera permissions are requested only when you place, answer, or join a voice or video call, or complete the live selfie step. Peer-to-peer WebRTC signaling metadata (call participants, type, status, timestamps, and duration) is stored in Firestore to manage call history and notifications. Bondly does not record voice or video calls."
+                "Audio and camera permissions are requested only when you place, answer, or join a voice or video call, or complete the live selfie step. Voice and video call metadata (call participants, type, status, timestamps, and duration) is stored in Firestore to manage call history and notifications. Bondly does not record voice or video calls."
             ),
             LegalSection(
                 "4. Notifications",

@@ -122,7 +122,7 @@ class ImageUploadRepository(private val context: Context? = null) {
                 JSONObject(responseBody)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to parse ImgBB JSON: $responseBody", e)
-                return Result.failure(Exception("Invalid response format from ImgBB API."))
+                return Result.failure(Exception("Invalid response format from photo upload service."))
             }
 
             val isSuccess = json.optBoolean("success", false) || json.optInt("status", 0) == 200
@@ -159,9 +159,9 @@ class ImageUploadRepository(private val context: Context? = null) {
 
             val failReason = try {
                 val err = json.optJSONObject("error")
-                err?.optString("message", "Unknown error from ImgBB") ?: "Missing image URL in ImgBB response."
+                err?.optString("message", "Photo upload failed. Please try again.") ?: "Photo upload could not be completed."
             } catch (_: Exception) {
-                "Upload could not be verified by ImgBB."
+                "Photo upload could not be verified. Please try again."
             }
 
             Log.e(TAG, "ImgBB returned failure: $failReason")

@@ -1,0 +1,363 @@
+package com.example.data.repository
+
+import android.util.Log
+import com.example.data.model.BcoinParser
+import com.example.data.model.BcoinTransaction
+import com.example.data.model.BcoinTransactionType
+import com.example.data.model.BcoinWallet
+import com.example.data.model.BcoinWalletState
+import com.example.util.BcoinPolicy
+import com.example.util.InsufficientBcoinException
+import com.example.util.NetworkConnectivityManager
+import com.example.util.NoInternetException
+import com.google.firebase.Timestamp
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.Source
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.tasks.await
+
+/**
+ * Firestore-backed Bcoin wallet and immutable ledger repository.
+ *
+ * Security note (Firebase Spark Free plan):
+ * Without Blaze Cloud Functions, wallet transactions execute from the authenticated client inside
+ * atomic Firestore transactions protected by hardened `firestore.rules` (owner-only reads,
+ * welcome-bonus once-only deterministic transaction lock, monotonic non-negative deduction checks,
+ * and append-only immutable ledger entries). See the deployment report for residual Spark-plan
+ * security boundaries.
+ */
+class BcoinRepository(
+    private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance()
+) {
+    companion object {
+        private const val TAG = "BcoinRepo"
+        const val COLLECTION_WALLETS = "bcoin_wallets"
+        const val SUBCOLLECTION_TRANSACTIONS = "transactions"
+    }
+
+    private fun walletDoc(userId: String) =
+        firestore.collection(COLLECTION_WALLETS).document(userId)
+
+    private fun txDoc(userId: String, txId: String) =
+        walletDoc(userId).collection(SUBCOLLECTION_TRANSACTIONS).document(txId)
+
+    /**
+     * Observes live Bcoin wallet balance and totals directly from Firestore.
+     * Never fabricates local or placeholder balances.
+     */
+    fun observeWallet(userId: String): Flow<BcoinWalletState> = callbackFlow {
+        val cleanUid = userId.trim()
+        if (cleanUid.isEmpty()) {
+            trySend(BcoinWalletState.NotInitialized)
+            close()
+            return@callbackFlow
+        }
+
+        trySend(BcoinWalletState.Loading)
+        val reg = walletDoc(cleanUid).addSnapshotListener { snapshot, error ->
+            if (error != null) {
+                Log.w(TAG, "observeWallet($cleanUid) error: ${error.message}")
+                trySend(
+                    BcoinWalletState.Error(
+                        "Unable to load your Bcoin wallet right now. Please try again."
+                    )
+                )
+                return@addSnapshotListener
+            }
+            if (snapshot == null || !snapshot.exists()) {
+                trySend(BcoinWalletState.NotInitialized)
+                return@addSnapshotListener
+            }
+            val wallet = BcoinParser.walletFromSnapshot(snapshot)
+            if (wallet != null) {
+                trySend(BcoinWalletState.Ready(wallet))
+            } else {
+                trySend(BcoinWalletState.NotInitialized)
+            }
+        }
+
+        awaitClose { reg.remove() }
+    }
+
+    /**
+     * Observes real-time Bcoin transaction ledger entries ordered newest-first.
+     */
+    fun observeTransactions(userId: String, limitCount: Long = 100L): Flow<List<BcoinTransaction>> = callbackFlow {
+        val cleanUid = userId.trim()
+        if (cleanUid.isEmpty()) {
+            trySend(emptyList())
+            close()
+            return@callbackFlow
+        }
+
+        val reg = walletDoc(cleanUid)
+            .collection(SUBCOLLECTION_TRANSACTIONS)
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(limitCount.coerceIn(1L, 200L))
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.w(TAG, "observeTransactions($cleanUid) error: ${error.message}")
+                    trySend(emptyList())
+                    return@addSnapshotListener
+                }
+                val list = snapshot?.documents
+                    ?.mapNotNull { BcoinParser.transactionFromSnapshot(it) }
+                    .orEmpty()
+                trySend(list)
+            }
+
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun getWalletOnce(userId: String): BcoinWallet? {
+        val cleanUid = userId.trim()
+        if (cleanUid.isEmpty()) return null
+        return try {
+            val source = if (NetworkConnectivityManager.isConnected()) Source.SERVER else Source.DEFAULT
+            BcoinParser.walletFromSnapshot(walletDoc(cleanUid).get(source).await())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "getWalletOnce($cleanUid) note: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Awards exactly 10 Bcoin ONCE to a genuinely new account that just finished account creation
+     * and mandatory profile setup. Existing accounts and repeat logins/reinstalls are strictly ignored.
+     *
+     * Returns Result.success(true) if awarded, Result.success(false) if already claimed or ineligible.
+     */
+    suspend fun awardWelcomeBonusIfNewUser(
+        userId: String,
+        isBrandNewCompletedAccount: Boolean
+    ): Result<Boolean> {
+        if (!isBrandNewCompletedAccount || !BcoinPolicy.activeConfig.welcomeBonusEnabled) {
+            return Result.success(false)
+        }
+        val cleanUid = userId.trim()
+        if (cleanUid.isEmpty()) return Result.success(false)
+        if (!NetworkConnectivityManager.isConnected()) {
+            return Result.failure(NoInternetException())
+        }
+
+        val bonusAmount = BcoinPolicy.activeConfig.welcomeBonusAmount
+        val wRef = walletDoc(cleanUid)
+        val tId = BcoinPolicy.welcomeBonusTxId(cleanUid)
+        val tRef = txDoc(cleanUid, tId)
+
+        return try {
+            val awarded = firestore.runTransaction { tx ->
+                val existingWallet = tx.get(wRef)
+                val existingTx = tx.get(tRef)
+                if (existingWallet.exists() || existingTx.exists()) {
+                    return@runTransaction false
+                }
+                val nowTs = Timestamp.now()
+                tx.set(
+                    wRef,
+                    mapOf(
+                        "userId" to cleanUid,
+                        "balance" to bonusAmount,
+                        "totalEarned" to bonusAmount,
+                        "totalSpent" to 0L,
+                        "welcomeBonusClaimed" to true,
+                        "lastTxId" to tId,
+                        "createdAt" to nowTs,
+                        "updatedAt" to nowTs
+                    )
+                )
+                tx.set(
+                    tRef,
+                    mapOf(
+                        "id" to tId,
+                        "userId" to cleanUid,
+                        "type" to BcoinTransactionType.WELCOME_BONUS.key,
+                        "amount" to bonusAmount,
+                        "direction" to "credit",
+                        "reason" to "Welcome bonus for completing your Bondly profile",
+                        "balanceAfter" to bonusAmount,
+                        "referenceId" to cleanUid,
+                        "createdAt" to nowTs
+                    )
+                )
+                true
+            }.await()
+            Result.success(awarded)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "awardWelcomeBonusIfNewUser($cleanUid) note: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Atomically and idempotently deducts Bcoin for a single successful match request.
+     */
+    suspend fun deductForMatchRequest(
+        userId: String,
+        requestId: String,
+        targetName: String = ""
+    ): Result<Long> {
+        val config = BcoinPolicy.activeConfig
+        if (!config.matchRequestDeductionsEnabled) {
+            return Result.success(-1L)
+        }
+        val cleanName = targetName.trim()
+        val reason = if (cleanName.isNotEmpty()) {
+            "Match request sent to $cleanName"
+        } else {
+            "Match request sent"
+        }
+        return deductAtomic(
+            userId = userId,
+            txId = BcoinPolicy.matchRequestTxId(requestId),
+            type = BcoinTransactionType.MATCH_REQUEST,
+            cost = config.matchRequestCost,
+            reason = reason,
+            referenceId = requestId
+        )
+    }
+
+    /**
+     * Atomically and idempotently deducts Bcoin for a single sent message.
+     * Receiving messages is always free.
+     */
+    suspend fun deductForMessage(
+        userId: String,
+        messageId: String
+    ): Result<Long> {
+        val config = BcoinPolicy.activeConfig
+        if (!config.messageDeductionsEnabled) {
+            return Result.success(-1L)
+        }
+        return deductAtomic(
+            userId = userId,
+            txId = BcoinPolicy.messageTxId(messageId),
+            type = BcoinTransactionType.MESSAGE_SENT,
+            cost = config.messageCost,
+            reason = "Message sent",
+            referenceId = messageId
+        )
+    }
+
+    /**
+     * Atomically and idempotently charges one 5-minute block for a connected voice/video call.
+     * Never charges before a call connects, on unanswered calls, or below zero balance.
+     */
+    suspend fun chargeCallBlock(
+        userId: String,
+        callId: String,
+        isVideo: Boolean,
+        isCaller: Boolean,
+        blockIndex: Int
+    ): Result<Long> {
+        val config = BcoinPolicy.activeConfig
+        if (!config.callDeductionsEnabled || blockIndex < 1) {
+            return Result.success(-1L)
+        }
+        if (!isCaller && !config.chargeCallReceiver) {
+            return Result.success(-1L)
+        }
+        val type = if (isVideo) BcoinTransactionType.VIDEO_CALL else BcoinTransactionType.AUDIO_CALL
+        val cost = if (isVideo) config.videoCallCostPerBlock else config.audioCallCostPerBlock
+        val callLabel = if (isVideo) "Video call" else "Audio call"
+        return deductAtomic(
+            userId = userId,
+            txId = BcoinPolicy.callBlockTxId(callId, blockIndex),
+            type = type,
+            cost = cost,
+            reason = "$callLabel (5-min block #$blockIndex)",
+            referenceId = callId
+        )
+    }
+
+    private suspend fun deductAtomic(
+        userId: String,
+        txId: String,
+        type: BcoinTransactionType,
+        cost: Long,
+        reason: String,
+        referenceId: String
+    ): Result<Long> {
+        val cleanUid = userId.trim()
+        if (cleanUid.isEmpty() || cost <= 0L) {
+            return Result.success(-1L)
+        }
+        if (!NetworkConnectivityManager.isConnected()) {
+            return Result.failure(NoInternetException())
+        }
+
+        val wRef = walletDoc(cleanUid)
+        val tRef = txDoc(cleanUid, txId)
+
+        return try {
+            val updatedBalance = firestore.runTransaction { tx ->
+                val existingTx = tx.get(tRef)
+                if (existingTx.exists()) {
+                    // Idempotent retry: already deducted once for this action
+                    return@runTransaction existingTx.getLong("balanceAfter") ?: 0L
+                }
+                val walletSnap = tx.get(wRef)
+                if (!walletSnap.exists()) {
+                    throw InsufficientBcoinException(
+                        required = cost,
+                        available = 0L,
+                        actionLabel = type.label
+                    )
+                }
+                val currentBalance = walletSnap.getLong("balance") ?: 0L
+                val currentSpent = walletSnap.getLong("totalSpent") ?: 0L
+                if (!BcoinPolicy.canAfford(currentBalance, cost)) {
+                    throw InsufficientBcoinException(
+                        required = cost,
+                        available = currentBalance,
+                        actionLabel = type.label
+                    )
+                }
+                val newBalance = currentBalance - cost
+                val newSpent = currentSpent + cost
+                val nowTs = Timestamp.now()
+
+                tx.update(
+                    wRef,
+                    mapOf(
+                        "balance" to newBalance,
+                        "totalSpent" to newSpent,
+                        "lastTxId" to txId,
+                        "updatedAt" to nowTs
+                    )
+                )
+                tx.set(
+                    tRef,
+                    mapOf(
+                        "id" to txId,
+                        "userId" to cleanUid,
+                        "type" to type.key,
+                        "amount" to cost,
+                        "direction" to "debit",
+                        "reason" to reason.take(180),
+                        "balanceAfter" to newBalance,
+                        "referenceId" to referenceId.take(128),
+                        "createdAt" to nowTs
+                    )
+                )
+                newBalance
+            }.await()
+            Result.success(updatedBalance)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: InsufficientBcoinException) {
+            Result.failure(e)
+        } catch (e: Exception) {
+            Log.w(TAG, "deductAtomic($cleanUid, $txId) failed: ${e.message}")
+            Result.failure(e)
+        }
+    }
+}

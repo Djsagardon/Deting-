@@ -298,7 +298,7 @@ class WebRtcCallManager(
                         PeerConnection.IceConnectionState.FAILED -> {
                             stopRingtones()
                             stopTimer()
-                            _connectionState.value = CallConnectionState.Failed("Connection failed (P2P STUN path unreachable)")
+                            _connectionState.value = CallConnectionState.Failed("Could not connect the call. Please try again.")
                         }
                         PeerConnection.IceConnectionState.DISCONNECTED -> {
                             Log.w(TAG, "ICE connection disconnected")

@@ -54,6 +54,8 @@ fun SettingsScreen(
     onNavigateToEditProfile: () -> Unit,
     onNavigateToPhotoManagement: () -> Unit,
     onNavigateToCallHistory: () -> Unit,
+    onNavigateToBcoinCenter: () -> Unit = {},
+    bcoinBalanceLabel: String = "View balance and transaction history",
     onNavigateToPrivacySafety: () -> Unit,
     onNavigateToBlockedUsers: () -> Unit,
     onNavigateToAccountDeletion: () -> Unit,
@@ -215,6 +217,30 @@ fun SettingsScreen(
                             icon = Icons.Filled.PhotoLibrary,
                             iconTint = BondlyPurple,
                             onClick = onNavigateToPhotoManagement
+                        )
+                    }
+                }
+            }
+
+            // Wallet & Rewards Section
+            item {
+                SectionHeader("Bcoin Wallet")
+                Spacer(modifier = Modifier.height(8.dp))
+                Card(
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(containerColor = palette.card),
+                    border = BorderStroke(1.dp, palette.border),
+                    elevation = CardDefaults.cardElevation(defaultElevation = if (palette.isDark) 0.dp else 2.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        SettingsNavigationRow(
+                            title = "Bcoin Center",
+                            subtitle = bcoinBalanceLabel,
+                            icon = Icons.Filled.MonetizationOn,
+                            iconTint = BondlyGold,
+                            onClick = onNavigateToBcoinCenter,
+                            modifier = Modifier.testTag("settings_bcoin_center_row")
                         )
                     }
                 }

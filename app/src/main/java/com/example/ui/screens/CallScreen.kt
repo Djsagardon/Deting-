@@ -150,10 +150,35 @@ fun CallScreen(
     val callDuration by callManager.callDurationSeconds.collectAsState()
     val mediaErrorMessage by callManager.mediaErrorMessage.collectAsState()
 
+    var lastChargedBlock by remember(callId) { mutableIntStateOf(0) }
     LaunchedEffect(connectionState, callId) {
         if (!isIncoming && connectionState is CallConnectionState.Connected && !hasRecordedQuota && callId.isNotEmpty()) {
             hasRecordedQuota = true
             repository.recordConnectedCallQuota(callId)
+        }
+    }
+    LaunchedEffect(connectionState, callDuration, callId) {
+        val cfg = com.example.util.BcoinPolicy.activeConfig
+        if (cfg.callDeductionsEnabled && connectionState is CallConnectionState.Connected && callId.isNotEmpty()) {
+            val completedBlocks = com.example.util.BcoinPolicy.calculateCallBlocks(
+                connectedDurationSeconds = callDuration,
+                blockDurationSeconds = cfg.callBlockDurationSeconds,
+                chargePartialBlocks = false
+            )
+            if (completedBlocks > lastChargedBlock) {
+                for (blockIdx in (lastChargedBlock + 1)..completedBlocks) {
+                    val res = repository.bcoinRepository.chargeCallBlock(
+                        userId = repository.currentUid,
+                        callId = callId,
+                        isVideo = isVideo,
+                        isCaller = !isIncoming,
+                        blockIndex = blockIdx
+                    )
+                    if (res.isSuccess) {
+                        lastChargedBlock = blockIdx
+                    }
+                }
+            }
         }
     }
 
@@ -397,7 +422,7 @@ fun CallScreen(
                                     connectionState is CallConnectionState.Connected && !remoteCameraEnabled -> "$targetName turned off their camera"
                                     connectionState is CallConnectionState.OutgoingRinging -> "Ringing..."
                                     connectionState is CallConnectionState.IncomingRinging -> "Incoming video call..."
-                                    connectionState is CallConnectionState.Connecting -> "Connecting WebRTC..."
+                                    connectionState is CallConnectionState.Connecting -> "Connecting..."
                                     connectionState is CallConnectionState.Failed -> "Connection failed"
                                     else -> "Starting video call..."
                                 },
@@ -496,7 +521,7 @@ fun CallScreen(
                                     is CallConnectionState.Connected -> "Live • ${formatDuration(callDuration)}"
                                     is CallConnectionState.OutgoingRinging -> "Ringing..."
                                     is CallConnectionState.IncomingRinging -> "Incoming call..."
-                                    is CallConnectionState.Connecting -> "Connecting WebRTC..."
+                                    is CallConnectionState.Connecting -> "Connecting..."
                                     is CallConnectionState.Failed -> "Connection Failed"
                                     else -> "Connecting..."
                                 },
@@ -506,7 +531,7 @@ fun CallScreen(
                         }
                     }
 
-                    // Native WebRTC P2P Badge
+                    // Private Call Badge
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = CharcoalCard.copy(alpha = 0.85f),
@@ -518,7 +543,7 @@ fun CallScreen(
                         ) {
                             Icon(Icons.Default.Security, contentDescription = null, tint = BondlyPink, modifier = Modifier.size(13.dp))
                             Spacer(modifier = Modifier.width(5.dp))
-                            Text("WebRTC P2P", color = TextWhite, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Private Call", color = TextWhite, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -596,7 +621,7 @@ fun CallScreen(
                         is CallConnectionState.Connected -> "Connected • ${formatDuration(callDuration)}"
                         is CallConnectionState.OutgoingRinging -> "Ringing..."
                         is CallConnectionState.IncomingRinging -> "Incoming call..."
-                        is CallConnectionState.Connecting -> "Connecting WebRTC audio..."
+                        is CallConnectionState.Connecting -> "Connecting audio..."
                         is CallConnectionState.Failed -> "Connection failed"
                         else -> "Connecting..."
                     },
@@ -617,7 +642,7 @@ fun CallScreen(
                         Icon(Icons.Default.Lock, contentDescription = null, tint = BondlyPink, modifier = Modifier.size(14.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Native WebRTC Peer-to-Peer Audio",
+                            text = "Private Voice Call",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextLightGrey
                         )
@@ -697,7 +722,7 @@ fun CallScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = (connectionState as CallConnectionState.Failed).message + "\n\nDirect STUN peer-to-peer NAT traversal failed. Both devices must be on network environments permitting UDP P2P traffic.",
+                        text = (connectionState as CallConnectionState.Failed).message + "\n\nPlease check both internet connections and try calling again.",
                         color = TextLightGrey,
                         fontSize = 12.sp,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center
