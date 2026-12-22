@@ -51,6 +51,9 @@ import com.example.ui.components.ErrorState
 import com.example.ui.components.FullScreenImageViewer
 import com.example.ui.components.LoadingState
 import com.example.ui.theme.*
+import com.example.ads.BondlyAdManager
+import com.example.ads.findActivity
+import com.example.util.AppLifecycleStateTracker
 import com.example.util.AsiaKolkataTime
 import com.example.util.BondlyErrorClassifier
 import com.example.util.BondlyImageCache
@@ -118,6 +121,18 @@ fun MatchesAndChatScreen(
 
     LaunchedEffect(currentUserId) {
         isTrustedAdmin = repository.checkIsAdmin(currentUserId)
+        if (com.example.ads.ConsentManager.canRequestAds.value) {
+            BondlyAdManager.preloadInterstitial(context)
+        }
+    }
+
+    val openConversation: (Match) -> Unit = { targetMatch ->
+        BondlyAdManager.showChatOpenInterstitial(
+            activity = context.findActivity(),
+            isCallActive = AppLifecycleStateTracker.isOnCallScreen.value,
+            isImportantFlowActive = false,
+            onProceed = { selectedMatch = targetMatch }
+        )
     }
 
     // Open target chat from notifications or PublicProfileScreen (supports BOTH matchId and partnerUid)
@@ -128,14 +143,14 @@ fun MatchesAndChatScreen(
                 it.id == target || it.user1Id == target || it.user2Id == target
             }
             if (existing != null) {
-                selectedMatch = existing
                 onClearInitialPartner()
+                openConversation(existing)
             } else if (isTrustedAdmin && !target.contains("_")) {
                 coroutineScope.launch {
                     val res = repository.getOrCreateAdminMatch(target)
                     res.onSuccess { m ->
-                        selectedMatch = m
                         onClearInitialPartner()
+                        openConversation(m)
                     }
                 }
             }
@@ -399,7 +414,7 @@ fun MatchesAndChatScreen(
                                 currentUserId = currentUserId,
                                 viewerIsAdmin = isTrustedAdmin,
                                 repository = repository,
-                                onOpenChat = { selectedMatch = match },
+                                onOpenChat = { openConversation(match) },
                                 onStartAudioCall = { partnerUid, displayName ->
                                     onStartCall(partnerUid, displayName, false)
                                 },
@@ -428,7 +443,7 @@ fun MatchesAndChatScreen(
             onDismiss = { actionSheetMatch = null },
             onOpenChat = {
                 actionSheetMatch = null
-                selectedMatch = sheetMatch
+                openConversation(sheetMatch)
             },
             onStartAudioCall = { partnerUid, displayName ->
                 actionSheetMatch = null

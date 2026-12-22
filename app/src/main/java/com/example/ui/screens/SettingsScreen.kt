@@ -36,6 +36,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ads.AdConfig
+import com.example.ads.BondlyAdManager
+import com.example.ads.ConsentManager
+import com.example.ads.findActivity
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.ui.components.BondlyScreenContainer
@@ -69,6 +73,8 @@ fun SettingsScreen(
     val context = LocalContext.current
     val palette = BondlyTheme.colors
     val themeMode by ThemePreferenceManager.themeMode.collectAsState()
+    val isPrivacyOptionsRequired by ConsentManager.isPrivacyOptionsRequired.collectAsState()
+    val consentStatusLabel by ConsentManager.consentStatusLabel.collectAsState()
     var showSignOutDialog by remember { mutableStateOf(false) }
     var isVerifiedAdmin by remember(currentUserId) { mutableStateOf(false) }
 
@@ -346,6 +352,41 @@ fun SettingsScreen(
                             onClick = onNavigateToContactUs,
                             modifier = Modifier.testTag("settings_contact_us_row")
                         )
+                        if (isPrivacyOptionsRequired || AdConfig.isTestMode) {
+                            HorizontalDivider(color = palette.border.copy(alpha = 0.7f), thickness = 0.6.dp)
+                            SettingsNavigationRow(
+                                title = if (isPrivacyOptionsRequired) "Ad Privacy Options" else "Ad Consent & Status",
+                                subtitle = if (AdConfig.isTestMode) {
+                                    "$consentStatusLabel • Official test ads active"
+                                } else {
+                                    consentStatusLabel
+                                },
+                                icon = Icons.Filled.Policy,
+                                iconTint = BondlyGold,
+                                onClick = {
+                                    val activity = context.findActivity()
+                                    if (isPrivacyOptionsRequired && activity != null) {
+                                        ConsentManager.showPrivacyOptionsForm(activity) { err ->
+                                            BondlyAdManager.onConsentUpdated(context)
+                                            if (err != null) {
+                                                Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    } else {
+                                        Toast.makeText(
+                                            context,
+                                            if (AdConfig.isTestMode) {
+                                                "$consentStatusLabel. Using Google test ads only."
+                                            } else {
+                                                consentStatusLabel
+                                            },
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
+                                modifier = Modifier.testTag("settings_ad_privacy_options_row")
+                            )
+                        }
                     }
                 }
             }

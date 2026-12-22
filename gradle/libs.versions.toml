@@ -34,6 +34,7 @@ moshiKotlinCodegen = "1.15.2"
 mlkitFaceDetection = "16.1.7"
 navigationCompose = "2.8.9"
 okhttp = "4.10.0"
+playServicesAds = "24.9.0"
 playServicesLocation = "21.3.0"
 retrofit = "2.12.0"
 robolectric = "4.16.1"
@@ -42,6 +43,7 @@ roomKtx = "2.7.0"
 roomRuntime = "2.7.0"
 runner = "1.6.2"
 secretsGradlePlugin = "2.0.1"
+userMessagingPlatform = "4.0.0"
 
 [libraries]
 webrtc-sdk = { module = "io.github.webrtc-sdk:android", version.ref = "webrtc" }
@@ -98,7 +100,9 @@ logging-interceptor = { module = "com.squareup.okhttp3:logging-interceptor", ver
 moshi-kotlin = { module = "com.squareup.moshi:moshi-kotlin", version.ref = "moshiKotlin" }
 moshi-kotlin-codegen = { module = "com.squareup.moshi:moshi-kotlin-codegen", version.ref = "moshiKotlinCodegen" }
 mlkit-face-detection = { module = "com.google.mlkit:face-detection", version.ref = "mlkitFaceDetection" }
+play-services-ads = { module = "com.google.android.gms:play-services-ads", version.ref = "playServicesAds" }
 play-services-location = { module = "com.google.android.gms:play-services-location", version.ref = "playServicesLocation" }
+user-messaging-platform = { module = "com.google.android.ump:user-messaging-platform", version.ref = "userMessagingPlatform" }
 
 [plugins]
 secrets = { id = "com.google.android.libraries.mapsplatform.secrets-gradle-plugin", version.ref = "secretsGradlePlugin" }

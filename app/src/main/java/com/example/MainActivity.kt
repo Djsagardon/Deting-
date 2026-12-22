@@ -10,6 +10,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.example.ads.BondlyAdManager
 import com.example.ui.BondlyApp
 import com.example.ui.theme.BondlyTheme
 import com.example.util.BondlyThemeMode
@@ -36,6 +37,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         NetworkConnectivityManager.initialize(applicationContext)
         ThemePreferenceManager.initialize(applicationContext)
+        // Updates UMP consent on every launch and initializes Mobile Ads strictly once when permitted
+        BondlyAdManager.initializeAndGatherConsent(this)
         enableEdgeToEdge()
         if (savedInstanceState == null) {
             extractNotificationPayload(intent)

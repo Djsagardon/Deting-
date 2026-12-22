@@ -21,11 +21,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ads.AdConfig
+import com.example.ads.AdLoadState
+import com.example.ads.BondlyAdManager
+import com.example.ads.ConsentManager
+import com.example.ads.RewardUiFeedback
+import com.example.ads.TestRewardEvent
+import com.example.ads.findActivity
 import com.example.data.model.BcoinTransaction
 import com.example.data.model.BcoinTransactionType
 import com.example.data.model.BcoinWalletState
@@ -35,6 +43,7 @@ import com.example.ui.theme.*
 import com.example.util.BcoinPolicy
 import com.google.firebase.Timestamp
 import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
@@ -47,6 +56,7 @@ fun BcoinCenterScreen(
     onNavigateToHistory: () -> Unit
 ) {
     val palette = BondlyTheme.colors
+    val context = LocalContext.current
     var retryToken by remember { mutableIntStateOf(0) }
     val walletState by remember(currentUserId, retryToken) {
         bcoinRepository.observeWallet(currentUserId)
@@ -56,7 +66,19 @@ fun BcoinCenterScreen(
         bcoinRepository.observeTransactions(currentUserId, limitCount = 5L)
     }.collectAsState(initial = emptyList())
 
+    val rewardedState by BondlyAdManager.rewardedState.collectAsState()
+    val isAdShowing by BondlyAdManager.isAdCurrentlyShowing.collectAsState()
+    val rewardFeedback by BondlyAdManager.lastRewardFeedback.collectAsState()
+    val testRewardEvents by BondlyAdManager.testRewardEvents.collectAsState()
+    val canRequestAds by ConsentManager.canRequestAds.collectAsState()
+
     val config = remember { BcoinPolicy.activeConfig }
+
+    LaunchedEffect(canRequestAds) {
+        if (canRequestAds) {
+            BondlyAdManager.preloadRewarded(context)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -382,7 +404,31 @@ fun BcoinCenterScreen(
                     }
                 }
 
-                // 6. Future Rewards Section — UI ONLY (no ads, SDKs, coupons, or payment gateways)
+                // 6. Earning Section — Rewarded Video Test Ads & Upcoming Milestones
+                item {
+                    BcoinRewardedAdCard(
+                        rewardedState = rewardedState,
+                        isAdShowing = isAdShowing,
+                        canRequestAds = canRequestAds,
+                        rewardFeedback = rewardFeedback,
+                        testRewardEvents = testRewardEvents,
+                        onWatchVideoAd = {
+                            BondlyAdManager.clearRewardFeedback()
+                            BondlyAdManager.showRewardedAd(context.findActivity())
+                        },
+                        onRetryLoad = {
+                            BondlyAdManager.clearRewardFeedback()
+                            BondlyAdManager.preloadRewarded(context)
+                        },
+                        onSimulateTestCallback = {
+                            BondlyAdManager.triggerTestModeRewardCallback(testDuplicate = false)
+                        },
+                        onSimulateDuplicateCallback = {
+                            BondlyAdManager.triggerTestModeRewardCallback(testDuplicate = true)
+                        }
+                    )
+                }
+
                 item {
                     Card(
                         shape = RoundedCornerShape(22.dp),
@@ -421,13 +467,13 @@ fun BcoinCenterScreen(
                                     }
                                     Column {
                                         Text(
-                                            text = "Future Rewards",
+                                            text = "More Ways to Earn",
                                             style = MaterialTheme.typography.titleMedium,
                                             fontWeight = FontWeight.Bold,
                                             color = palette.textPrimary
                                         )
                                         Text(
-                                            text = "Earn more Bcoin in upcoming updates",
+                                            text = "Planned community rewards",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = palette.textMuted
                                         )

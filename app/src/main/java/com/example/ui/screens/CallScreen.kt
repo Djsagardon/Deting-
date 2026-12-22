@@ -186,6 +186,7 @@ fun CallScreen(
         onDispose {
             IncomingCallRingtoneController.stop(callId)
             callManager.release()
+            com.example.ads.BondlyAdManager.recordCallEnded()
         }
     }
 

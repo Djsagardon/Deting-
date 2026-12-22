@@ -175,16 +175,32 @@ jobs:
             exit 1
           fi
 
+      - name: Check AdMob Configuration Status
+        env:
+          ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+          ADMOB_INTERSTITIAL_AD_UNIT_ID: ${{ secrets.ADMOB_INTERSTITIAL_AD_UNIT_ID }}
+          ADMOB_REWARDED_AD_UNIT_ID: ${{ secrets.ADMOB_REWARDED_AD_UNIT_ID }}
+        run: |
+          if [ -n "$ADMOB_APP_ID" ]; then echo "ADMOB_APP_ID: configured from secret"; else echo "ADMOB_APP_ID: missing secret, using official Google test fallback"; fi
+          if [ -n "$ADMOB_INTERSTITIAL_AD_UNIT_ID" ]; then echo "ADMOB_INTERSTITIAL_AD_UNIT_ID: configured from secret"; else echo "ADMOB_INTERSTITIAL_AD_UNIT_ID: missing secret, using official Google test fallback"; fi
+          if [ -n "$ADMOB_REWARDED_AD_UNIT_ID" ]; then echo "ADMOB_REWARDED_AD_UNIT_ID: configured from secret"; else echo "ADMOB_REWARDED_AD_UNIT_ID: missing secret, using official Google test fallback"; fi
+
       - name: Build Debug APK
         if: ${{ github.event.inputs.build_type == 'both' || github.event.inputs.build_type == 'debug' || github.event_name != 'workflow_dispatch' }}
         env:
           IMGBB_API_KEY: ${{ secrets.IMGBB_API_KEY }}
+          ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+          ADMOB_INTERSTITIAL_AD_UNIT_ID: ${{ secrets.ADMOB_INTERSTITIAL_AD_UNIT_ID }}
+          ADMOB_REWARDED_AD_UNIT_ID: ${{ secrets.ADMOB_REWARDED_AD_UNIT_ID }}
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Build Release APK
         if: ${{ github.event.inputs.build_type == 'both' || github.event.inputs.build_type == 'release' || github.event_name != 'workflow_dispatch' }}
         env:
           IMGBB_API_KEY: ${{ secrets.IMGBB_API_KEY }}
+          ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+          ADMOB_INTERSTITIAL_AD_UNIT_ID: ${{ secrets.ADMOB_INTERSTITIAL_AD_UNIT_ID }}
+          ADMOB_REWARDED_AD_UNIT_ID: ${{ secrets.ADMOB_REWARDED_AD_UNIT_ID }}
         run: ./gradlew assembleRelease --stacktrace
 
       - name: Verify APK Generation

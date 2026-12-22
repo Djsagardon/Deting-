@@ -43,6 +43,61 @@ android {
             }
             ?: ""
         buildConfigField("String", "IMGBB_API_KEY", "\"$imgbbKey\"")
+
+        fun readDotEnv(keys: List<String>): String? {
+            val envFiles = listOf(rootProject.file(".env"), rootProject.file(".env.local"), file(".env"))
+            return envFiles.firstNotNullOfOrNull { f ->
+                if (f.exists()) {
+                    f.readLines().firstNotNullOfOrNull { line ->
+                        val trimmed = line.trim()
+                        val matchedKey = keys.firstOrNull { trimmed.startsWith("$it=") }
+                        if (matchedKey != null) {
+                            trimmed.substringAfter("=").trim().removeSurrounding("\"").removeSurrounding("'")
+                                .takeIf { it.isNotBlank() }
+                        } else null
+                    }
+                } else null
+            }
+        }
+
+        fun resolveAdMobId(keys: List<String>, officialTestId: String): String {
+            for (k in keys) {
+                val prop = (project.findProperty(k) as? String)?.trim()
+                if (!prop.isNullOrBlank()) return prop
+            }
+            for (k in keys) {
+                val env = System.getenv(k)?.trim()
+                if (!env.isNullOrBlank()) return env
+            }
+            for (k in keys) {
+                val sys = System.getProperty(k)?.trim()
+                if (!sys.isNullOrBlank()) return sys
+            }
+            return readDotEnv(keys) ?: officialTestId
+        }
+
+        val officialTestAppId = "ca-app-pub-3940256099942544~3347511713"
+        val officialTestInterstitialId = "ca-app-pub-3940256099942544/1033173712"
+        val officialTestRewardedId = "ca-app-pub-3940256099942544/5224354917"
+
+        val admobAppId = resolveAdMobId(listOf("ADMOB_APP_ID", "admobAppId"), officialTestAppId)
+        val admobInterstitialId = resolveAdMobId(
+            listOf("ADMOB_INTERSTITIAL_AD_UNIT_ID", "admobInterstitialAdUnitId"),
+            officialTestInterstitialId
+        )
+        val admobRewardedId = resolveAdMobId(
+            listOf("ADMOB_REWARDED_AD_UNIT_ID", "admobRewardedAdUnitId"),
+            officialTestRewardedId
+        )
+        val isAdMobTestMode = admobAppId == officialTestAppId ||
+            admobInterstitialId == officialTestInterstitialId ||
+            admobRewardedId == officialTestRewardedId
+
+        manifestPlaceholders["ADMOB_APP_ID"] = admobAppId
+        buildConfigField("String", "ADMOB_APP_ID", "\"$admobAppId\"")
+        buildConfigField("String", "ADMOB_INTERSTITIAL_AD_UNIT_ID", "\"$admobInterstitialId\"")
+        buildConfigField("String", "ADMOB_REWARDED_AD_UNIT_ID", "\"$admobRewardedId\"")
+        buildConfigField("boolean", "ADMOB_TEST_MODE", isAdMobTestMode.toString())
     }
 
     signingConfigs {
@@ -150,6 +205,10 @@ dependencies {
 
     // HTTP Client for Secure Backend Uploader
     implementation(libs.okhttp)
+
+    // Google Mobile Ads (AdMob) & User Messaging Platform (UMP Consent)
+    implementation(libs.play.services.ads)
+    implementation(libs.user.messaging.platform)
 
     // Testing
     testImplementation(libs.junit)
