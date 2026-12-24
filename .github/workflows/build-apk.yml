@@ -149,36 +149,144 @@ jobs:
           print("Firebase configuration successfully validated!")
           '
 
-      - name: Restore Signing Keystore
-        env:
-          RELEASE_KEYSTORE_BASE64_SECRET: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+      - name: Restore Debug Signing Keystore
         run: |
           set -euo pipefail
-          if [ -n "$RELEASE_KEYSTORE_BASE64_SECRET" ]; then
-            echo "Decoding release keystore from RELEASE_KEYSTORE_BASE64 secret..."
-            printf '%s' "$RELEASE_KEYSTORE_BASE64_SECRET" | tr -d '[:space:]' | base64 -d > debug.keystore.tmp
-            if ! keytool -list -keystore debug.keystore.tmp -storepass android -alias androiddebugkey >/dev/null 2>&1; then
-              rm -f debug.keystore.tmp
-              echo "::error::RELEASE_KEYSTORE_BASE64 decoded, but could not be opened with the configured keystore alias/password in app/build.gradle.kts."
+          if [ -f "debug.keystore" ]; then
+            if ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+              echo "::error::Existing debug.keystore could not be opened with the configured debug alias/password (androiddebugkey / android)."
               exit 1
             fi
-            mv debug.keystore.tmp debug.keystore
-            echo "Validated keystore restored from RELEASE_KEYSTORE_BASE64 secret."
-          elif [ -f "debug.keystore.base64" ] && [ ! -f "debug.keystore" ]; then
-            echo "Decoding keystore from debug.keystore.base64..."
+            echo "Validated existing debug.keystore."
+          elif [ -f "debug.keystore.base64" ]; then
+            echo "Decoding debug keystore from debug.keystore.base64..."
             base64 -d debug.keystore.base64 > debug.keystore.tmp
+            chmod 600 debug.keystore.tmp
             if ! keytool -list -keystore debug.keystore.tmp -storepass android -alias androiddebugkey >/dev/null 2>&1; then
               rm -f debug.keystore.tmp
-              echo "::error::debug.keystore.base64 could not be opened with the configured keystore alias/password."
+              echo "::error::debug.keystore.base64 could not be opened with the configured debug alias/password (androiddebugkey / android)."
               exit 1
             fi
             mv debug.keystore.tmp debug.keystore
-            echo "Validated keystore restored from debug.keystore.base64."
-          elif [ -f "debug.keystore" ]; then
-            echo "Found existing debug.keystore."
+            echo "Validated debug.keystore restored from debug.keystore.base64."
           else
-            echo "::error::Missing signing keystore! Set RELEASE_KEYSTORE_BASE64 or commit debug.keystore.base64. Refusing to generate a random replacement key because it would break in-place upgrades."
+            echo "::error::Missing debug signing keystore! Commit debug.keystore.base64 or debug.keystore. Refusing to generate a replacement key because it would break in-place upgrades."
             exit 1
+          fi
+
+      - name: Restore & Validate Release Signing Keystore
+        if: ${{ github.event.inputs.build_type == 'both' || github.event.inputs.build_type == 'release' || github.event_name != 'workflow_dispatch' }}
+        env:
+          RELEASE_KEYSTORE_BASE64_SECRET: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          if [ -z "${RELEASE_KEYSTORE_BASE64_SECRET:-}" ]; then
+            echo "::warning::RELEASE_KEYSTORE_BASE64 secret is not set. Release build will use the existing committed project keystore (debug.keystore.base64) to match app/build.gradle.kts."
+            echo "RELEASE_SIGNING_MODE=committed_default" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          RELEASE_KS_PATH="$RUNNER_TEMP/release.keystore"
+          echo "Decoding RELEASE_KEYSTORE_BASE64 into isolated temporary path (never overwriting debug.keystore)..."
+
+          python3 - "$RELEASE_KS_PATH" <<'PYEOF'
+          import base64, os, re, sys
+
+          out_path = sys.argv[1]
+          raw = os.environ.get("RELEASE_KEYSTORE_BASE64_SECRET", "")
+          cleaned = re.sub(r"\s+", "", raw)
+          if not cleaned:
+              print("::error::RELEASE_KEYSTORE_BASE64 is empty after stripping whitespace.")
+              sys.exit(1)
+          try:
+              data = base64.b64decode(cleaned, validate=True)
+          except Exception:
+              print("::error::RELEASE_KEYSTORE_BASE64 is not valid Base64 data. Re-encode your existing .jks/.keystore file with 'base64 -w 0 <keystore>' (no extra text or quotes).")
+              sys.exit(1)
+
+          if len(data) < 64:
+              print("::error::RELEASE_KEYSTORE_BASE64 decoded to an unexpectedly small file; it cannot be a valid Android keystore.")
+              sys.exit(1)
+
+          magic = data[:4]
+          is_jks = magic == b"\xfe\xed\xfe\xed"
+          is_jceks = magic == b"\xce\xce\xce\xce"
+          is_pkcs12 = data[0] == 0x30 and data[1] in (0x80, 0x81, 0x82, 0x83, 0x84)
+          if is_jks:
+              fmt = "JKS"
+          elif is_jceks:
+              fmt = "JCEKS"
+          elif is_pkcs12:
+              fmt = "PKCS12"
+          else:
+              print("::error::RELEASE_KEYSTORE_BASE64 decoded, but its header does not match JKS, JCEKS, or PKCS12 keystore format.")
+              sys.exit(1)
+
+          with open(out_path, "wb") as f:
+              f.write(data)
+          os.chmod(out_path, 0o600)
+          print(f"Decoded valid {fmt} keystore file ({len(data)} bytes).")
+          PYEOF
+
+          HAS_STORE_PASS=$([ -n "${RELEASE_KEYSTORE_PASSWORD:-}" ] && echo "yes" || echo "no")
+          HAS_KEY_ALIAS=$([ -n "${RELEASE_KEY_ALIAS:-}" ] && echo "yes" || echo "no")
+
+          if [ "$HAS_STORE_PASS" = "yes" ] || [ "$HAS_KEY_ALIAS" = "yes" ]; then
+            if [ "$HAS_STORE_PASS" = "no" ]; then
+              rm -f "$RELEASE_KS_PATH"
+              echo "::error::Missing required GitHub Secret: RELEASE_KEYSTORE_PASSWORD. Set it under Settings -> Secrets and variables -> Actions."
+              exit 1
+            fi
+            if [ "$HAS_KEY_ALIAS" = "no" ]; then
+              rm -f "$RELEASE_KS_PATH"
+              echo "::error::Missing required GitHub Secret: RELEASE_KEY_ALIAS. Set it under Settings -> Secrets and variables -> Actions."
+              exit 1
+            fi
+
+            if ! keytool -list -keystore "$RELEASE_KS_PATH" -storepass:env RELEASE_KEYSTORE_PASSWORD >/dev/null 2>&1; then
+              rm -f "$RELEASE_KS_PATH"
+              echo "::error::RELEASE_KEYSTORE_BASE64 could not be opened with RELEASE_KEYSTORE_PASSWORD. Verify that RELEASE_KEYSTORE_PASSWORD matches your original Release keystore."
+              exit 1
+            fi
+
+            if ! keytool -list -keystore "$RELEASE_KS_PATH" -storepass:env RELEASE_KEYSTORE_PASSWORD -alias "$RELEASE_KEY_ALIAS" >/dev/null 2>&1; then
+              rm -f "$RELEASE_KS_PATH"
+              echo "::error::Keystore opened successfully, but the alias configured in RELEASE_KEY_ALIAS was not found."
+              exit 1
+            fi
+
+            if ! keytool -list -v -keystore "$RELEASE_KS_PATH" -storepass:env RELEASE_KEYSTORE_PASSWORD -alias "$RELEASE_KEY_ALIAS" 2>/dev/null | grep -q "PrivateKeyEntry"; then
+              rm -f "$RELEASE_KS_PATH"
+              echo "::error::The entry specified by RELEASE_KEY_ALIAS is not a PrivateKeyEntry and cannot sign APKs."
+              exit 1
+            fi
+
+            echo "Validated custom Release keystore (public certificate summary only):"
+            keytool -list -v -keystore "$RELEASE_KS_PATH" -storepass:env RELEASE_KEYSTORE_PASSWORD -alias "$RELEASE_KEY_ALIAS" 2>/dev/null | grep -E "Entry type:|Owner:|Valid from:|SHA1:|SHA256:" || true
+
+            if [ -z "${RELEASE_KEY_PASSWORD:-}" ]; then
+              echo "::notice::RELEASE_KEY_PASSWORD is not set; using RELEASE_KEYSTORE_PASSWORD as the key password."
+            fi
+
+            echo "RELEASE_SIGNING_MODE=custom" >> "$GITHUB_ENV"
+            echo "RELEASE_KEYSTORE_PATH=$RELEASE_KS_PATH" >> "$GITHUB_ENV"
+          else
+            # No custom password/alias secrets provided; only accept if it literally matches the committed project keystore format.
+            if keytool -list -keystore "$RELEASE_KS_PATH" -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+              echo "Validated RELEASE_KEYSTORE_BASE64 matches the committed project keystore format (androiddebugkey)."
+              keytool -list -v -keystore "$RELEASE_KS_PATH" -storepass android -alias androiddebugkey 2>/dev/null | grep -E "Entry type:|Owner:|Valid from:|SHA1:|SHA256:" || true
+              echo "RELEASE_SIGNING_MODE=project_default" >> "$GITHUB_ENV"
+              echo "RELEASE_KEYSTORE_PATH=$RELEASE_KS_PATH" >> "$GITHUB_ENV"
+            else
+              rm -f "$RELEASE_KS_PATH"
+              echo "::error::RELEASE_KEYSTORE_BASE64 decoded as a valid keystore, but it does NOT use the default debug credentials (androiddebugkey / android). Add these GitHub Secrets under Settings -> Secrets and variables -> Actions: RELEASE_KEYSTORE_PASSWORD, RELEASE_KEY_ALIAS, and (if different from the store password) RELEASE_KEY_PASSWORD. Refusing to generate a replacement key or overwrite debug.keystore."
+              exit 1
+            fi
           fi
 
       - name: Ensure Gradle Wrapper Executable
@@ -234,7 +342,34 @@ jobs:
           ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
           ADMOB_INTERSTITIAL_AD_UNIT_ID: ${{ secrets.ADMOB_INTERSTITIAL_AD_UNIT_ID }}
           ADMOB_REWARDED_AD_UNIT_ID: ${{ secrets.ADMOB_REWARDED_AD_UNIT_ID }}
-        run: ./gradlew assembleRelease --stacktrace
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          set +x
+          SIGNING_ARGS=()
+          if [ "${RELEASE_SIGNING_MODE:-committed_default}" = "custom" ]; then
+            EFFECTIVE_KEY_PASS="${RELEASE_KEY_PASSWORD:-$RELEASE_KEYSTORE_PASSWORD}"
+            SIGNING_ARGS=(
+              "-Pandroid.injected.signing.store.file=${RELEASE_KEYSTORE_PATH}"
+              "-Pandroid.injected.signing.store.password=${RELEASE_KEYSTORE_PASSWORD}"
+              "-Pandroid.injected.signing.key.alias=${RELEASE_KEY_ALIAS}"
+              "-Pandroid.injected.signing.key.password=${EFFECTIVE_KEY_PASS}"
+            )
+            echo "Building Release APK with validated custom Release keystore (credentials hidden)..."
+          elif [ "${RELEASE_SIGNING_MODE:-committed_default}" = "project_default" ]; then
+            SIGNING_ARGS=(
+              "-Pandroid.injected.signing.store.file=${RELEASE_KEYSTORE_PATH}"
+              "-Pandroid.injected.signing.store.password=android"
+              "-Pandroid.injected.signing.key.alias=androiddebugkey"
+              "-Pandroid.injected.signing.key.password=android"
+            )
+            echo "Building Release APK with validated RELEASE_KEYSTORE_BASE64 (project default alias/password)..."
+          else
+            echo "Building Release APK with committed project keystore (debug.keystore.base64)..."
+          fi
+          ./gradlew assembleRelease "${SIGNING_ARGS[@]}" --stacktrace
 
       - name: Verify APK Generation
         run: |
@@ -482,3 +617,7 @@ jobs:
             release-signing-fingerprints.txt
           if-no-files-found: error
           retention-days: 14
+
+      - name: Clean Up Temporary Release Keystore
+        if: ${{ always() }}
+        run: rm -f "$RUNNER_TEMP/release.keystore"
