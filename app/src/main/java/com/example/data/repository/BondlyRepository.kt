@@ -481,7 +481,7 @@ class BondlyRepository(
             } catch (e: FirebaseFirestoreException) {
                 when (e.code) {
                     FirebaseFirestoreException.Code.PERMISSION_DENIED ->
-                        throw DatabasePermissionException("Cannot access your profile due to database permissions. Please update Firebase rules or sign in again.")
+                        throw DatabasePermissionException("Unable to load your profile right now. Please sign in again and try again.")
                     FirebaseFirestoreException.Code.UNAUTHENTICATED -> throw AuthExpiredException()
                     FirebaseFirestoreException.Code.UNAVAILABLE -> throw ServerUnavailableException()
                     FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> throw ServerTimeoutException()
@@ -708,7 +708,7 @@ class BondlyRepository(
     private fun mapFirestoreWriteException(operation: String, e: FirebaseFirestoreException): Exception {
         return when (e.code) {
             FirebaseFirestoreException.Code.PERMISSION_DENIED ->
-                DatabasePermissionException("Database security rules blocked $operation. Please ensure the latest Firestore rules are deployed.")
+                DatabasePermissionException("Unable to complete $operation right now. Please try again.")
             FirebaseFirestoreException.Code.UNAUTHENTICATED ->
                 AuthExpiredException()
             FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
@@ -976,7 +976,7 @@ class BondlyRepository(
             when (e.code) {
                 FirebaseFirestoreException.Code.PERMISSION_DENIED ->
                     throw DatabasePermissionException(
-                        "Cannot verify your account due to Firestore security permissions. Please ensure updated Firebase rules are deployed or sign in again."
+                        "Unable to verify your account right now. Please sign in again and try again."
                     )
                 FirebaseFirestoreException.Code.UNAUTHENTICATED -> throw AuthExpiredException()
                 FirebaseFirestoreException.Code.UNAVAILABLE -> throw ServerUnavailableException()
@@ -1091,7 +1091,7 @@ class BondlyRepository(
                 when (e.code) {
                     FirebaseFirestoreException.Code.PERMISSION_DENIED -> {
                         throw DatabasePermissionException(
-                            "Member ID registration was rejected by database security rules. Please deploy the latest Firestore rules and try again."
+                            "Unable to register your Member ID right now. Please try again."
                         )
                     }
                     FirebaseFirestoreException.Code.UNAUTHENTICATED -> {
@@ -2774,7 +2774,7 @@ class BondlyRepository(
                 val primaryErr = usersArrayError ?: user1Error ?: user2Error
                 if (primaryErr != null && usersArrayError != null && user1Error != null && user2Error != null) {
                     val friendly = if (primaryErr.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                        "Unable to load your matches due to database permissions. Please ensure the latest Firestore rules are deployed."
+                        "Unable to load your matches right now. Please try again."
                     } else {
                         BondlyErrorClassifier.getUserFriendlyMessage(primaryErr)
                     }
@@ -3956,7 +3956,10 @@ class BondlyRepository(
                 return Result.failure(Exception("Calling is only available for mutually confirmed matches"))
             }
 
-            // Check if receiver is currently on another call
+            // Check if caller or receiver is currently on another call (prevents duplicate calls)
+            if (isUserBusy(myUid)) {
+                return Result.failure(Exception("You are already on another call"))
+            }
             if (isUserBusy(targetUid)) {
                 return Result.failure(Exception("User is currently on another call or unavailable"))
             }
@@ -4146,15 +4149,23 @@ class BondlyRepository(
                 "type" to "answer",
                 "sdp" to sdp
             )
-            firestore.collection("calls").document(callId).update(
-                mapOf(
-                    "answer" to answerMap,
-                    "status" to "accepted",
-                    "acceptedAt" to Timestamp.now()
-                )
-            ).await()
+            val callRef = firestore.collection("calls").document(callId)
+            firestore.runTransaction { tx ->
+                val snap = tx.get(callRef)
+                val currentStatus = snap.getString("status").orEmpty()
+                if (currentStatus in setOf("ended", "rejected", "missed", "busy", "timeout", "failed")) {
+                    throw IllegalStateException("Call is no longer active ($currentStatus)")
+                }
+                val updates = mutableMapOf<String, Any>("answer" to answerMap)
+                if (currentStatus == "ringing" || currentStatus.isBlank()) {
+                    updates["status"] = "accepted"
+                    updates["acceptedAt"] = Timestamp.now()
+                }
+                tx.update(callRef, updates)
+            }.await()
             Result.success(Unit)
         } catch (e: Exception) {
+            Log.w("BondlyRepo", "setCallAnswer($callId) error: ${e.message}")
             Result.failure(e)
         }
     }
@@ -4209,7 +4220,11 @@ class BondlyRepository(
         }
         val reg = firestore.collection("calls").document(callId)
             .collection("callerCandidates")
-            .addSnapshotListener { snapshot, _ ->
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.w("BondlyRepo", "observeCallerCandidates($callId) error: ${error.message}")
+                    return@addSnapshotListener
+                }
                 val list = snapshot?.documents?.mapNotNull { it.toObject(IceCandidateModel::class.java) } ?: emptyList()
                 trySend(list)
             }
@@ -4224,7 +4239,11 @@ class BondlyRepository(
         }
         val reg = firestore.collection("calls").document(callId)
             .collection("receiverCandidates")
-            .addSnapshotListener { snapshot, _ ->
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.w("BondlyRepo", "observeReceiverCandidates($callId) error: ${error.message}")
+                    return@addSnapshotListener
+                }
                 val list = snapshot?.documents?.mapNotNull { it.toObject(IceCandidateModel::class.java) } ?: emptyList()
                 trySend(list)
             }
@@ -4238,7 +4257,11 @@ class BondlyRepository(
             return@callbackFlow
         }
         val reg = firestore.collection("calls").document(callId)
-            .addSnapshotListener { snapshot, _ ->
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.w("BondlyRepo", "observeCallSession($callId) error: ${error.message}")
+                    return@addSnapshotListener
+                }
                 trySend(snapshot?.toObject(CallSession::class.java))
             }
         awaitClose { reg.remove() }
@@ -4467,32 +4490,62 @@ class BondlyRepository(
     // 9. FCM TOKEN MANAGEMENT
     // =========================================================================
 
-    suspend fun registerFcmToken(token: String) {
-        if (!NetworkConnectivityManager.isConnected()) return
+    suspend fun registerFcmToken(token: String): Boolean {
+        val cleanToken = token.trim()
         val uid = currentUid
-        if (uid.isEmpty() || token.isEmpty()) return
-        try {
+        if (uid.isEmpty() || cleanToken.isEmpty()) return false
+        if (!NetworkConnectivityManager.isConnected()) return false
+        return try {
             val nowTs = Timestamp.now()
-            firestore.collection("users").document(uid).set(
+            val userRef = firestore.collection("users").document(uid)
+            val privateRef = userRef.collection("private").document("account")
+
+            // Keep fcmTokens bounded to 20 entries so Firestore rules (max 20) never reject writes
+            val boundedUserTokens = try {
+                val existing = (userRef.get(Source.SERVER).await().get("fcmTokens") as? List<*>)
+                    ?.mapNotNull { it as? String }
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() && it != cleanToken }
+                    .orEmpty()
+                (existing + cleanToken).takeLast(20)
+            } catch (_: Exception) {
+                null
+            }
+
+            userRef.set(
                 mapOf(
                     "userId" to uid,
-                    "fcmTokens" to FieldValue.arrayUnion(token),
+                    "fcmTokens" to (boundedUserTokens ?: FieldValue.arrayUnion(cleanToken)),
                     "fcmTokenUpdatedAt" to nowTs,
                     "lastActiveAt" to nowTs
                 ),
                 SetOptions.merge()
             ).await()
-            firestore.collection("users").document(uid)
-                .collection("private").document("account")
-                .set(
-                    mapOf(
-                        "userId" to uid,
-                        "fcmTokens" to FieldValue.arrayUnion(token),
-                        "updatedAt" to nowTs
-                    ),
-                    SetOptions.merge()
-                ).await()
-        } catch (_: Exception) {}
+
+            val boundedPrivateTokens = try {
+                val existing = (privateRef.get(Source.SERVER).await().get("fcmTokens") as? List<*>)
+                    ?.mapNotNull { it as? String }
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() && it != cleanToken }
+                    .orEmpty()
+                (existing + cleanToken).takeLast(20)
+            } catch (_: Exception) {
+                null
+            }
+
+            privateRef.set(
+                mapOf(
+                    "userId" to uid,
+                    "fcmTokens" to (boundedPrivateTokens ?: FieldValue.arrayUnion(cleanToken)),
+                    "updatedAt" to nowTs
+                ),
+                SetOptions.merge()
+            ).await()
+            true
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "registerFcmToken failed: ${e.message}")
+            false
+        }
     }
 
     suspend fun unregisterCurrentFcmToken(tokenOverride: String = "") {

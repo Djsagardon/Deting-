@@ -253,8 +253,10 @@ class OnboardingViewModel(
                     bio = savedStateHandle.get<String>(KEY_BIO) ?: initialProfile?.bio.orEmpty(),
                     selectedHobbies = savedStateHandle.get<ArrayList<String>>(KEY_HOBBIES)?.toSet()
                         ?: initialProfile?.interests?.toSet().orEmpty(),
-                    datingPreference = savedStateHandle.get<String>(KEY_DATING_PREF)
-                        ?: initialProfile?.datingPreference?.takeIf { it.isNotBlank() } ?: "Everyone",
+                    datingPreference = com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption(
+                        savedStateHandle.get<String>(KEY_DATING_PREF)
+                            ?: initialProfile?.datingPreference
+                    ),
                     mobileNumber = savedStateHandle.get<String>(KEY_MOBILE) ?: initialProfile?.maskedMobileNumber.orEmpty(),
                     isMobileConfirmed = savedStateHandle.get<Boolean>(KEY_MOBILE_CONFIRMED) ?: false,
                     hasAcceptedRules = savedStateHandle.get<Boolean>(KEY_RULES_ACCEPTED) ?: false,
@@ -302,7 +304,9 @@ class OnboardingViewModel(
                 city = initialProfile?.city ?: "",
                 bio = initialProfile?.bio ?: "",
                 selectedHobbies = initialProfile?.interests?.toSet() ?: emptySet(),
-                datingPreference = initialProfile?.datingPreference?.takeIf { it.isNotBlank() } ?: "Everyone",
+                datingPreference = com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption(
+                    initialProfile?.datingPreference
+                ),
                 mobileNumber = initialProfile?.maskedMobileNumber ?: "",
                 isMobileConfirmed = initialMobileConfirmed,
                 hasAcceptedRules = initialProfile?.rulesAccepted ?: false,
@@ -363,7 +367,10 @@ class OnboardingViewModel(
                     bio = savedStateHandle.get<String>(KEY_BIO) ?: initialProfile?.bio.orEmpty(),
                     selectedHobbies = savedStateHandle.get<ArrayList<String>>(KEY_HOBBIES)?.toSet()
                         ?: initialProfile?.interests?.toSet().orEmpty(),
-                    datingPreference = savedStateHandle.get<String>(KEY_DATING_PREF) ?: "Everyone",
+                    datingPreference = com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption(
+                        savedStateHandle.get<String>(KEY_DATING_PREF)
+                            ?: initialProfile?.datingPreference
+                    ),
                     mobileNumber = savedStateHandle.get<String>(KEY_MOBILE) ?: initialProfile?.maskedMobileNumber.orEmpty(),
                     isMobileConfirmed = savedStateHandle.get<Boolean>(KEY_MOBILE_CONFIRMED) ?: false,
                     hasAcceptedRules = savedStateHandle.get<Boolean>(KEY_RULES_ACCEPTED) ?: false,
@@ -392,7 +399,9 @@ class OnboardingViewModel(
                 city = initialProfile?.city ?: "",
                 bio = initialProfile?.bio ?: "",
                 selectedHobbies = initialProfile?.interests?.toSet() ?: emptySet(),
-                datingPreference = initialProfile?.datingPreference?.takeIf { it.isNotBlank() } ?: "Everyone",
+                datingPreference = com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption(
+                    initialProfile?.datingPreference
+                ),
                 mobileNumber = initialProfile?.maskedMobileNumber ?: "",
                 isMobileConfirmed = initialProfile?.mobileConfirmationStatus == "in_app_confirmed" ||
                     initialProfile?.isMobileVerified == true,
@@ -457,6 +466,11 @@ class OnboardingViewModel(
 
     fun updateGender(value: String) {
         mutateAndPersist { it.copy(gender = value, errorMessage = null) }
+    }
+
+    fun updateDatingPreference(value: String) {
+        val normalized = com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption(value)
+        mutateAndPersist { it.copy(datingPreference = normalized, errorMessage = null) }
     }
 
     fun updateSelectedState(value: String) {

@@ -179,5 +179,67 @@ class BondlyUnitTest {
         assertTrue(com.example.util.GenderDiscoveryPolicy.allowedTargetGendersFor("xyz").isEmpty())
         assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("", "Woman"))
     }
+
+    @Test
+    fun testLookingForNormalizationAndFiltering() {
+        // Default on UserProfile and normalizer is "Everyone"
+        assertEquals("Everyone", com.example.data.model.UserProfile().datingPreference)
+        assertEquals("Everyone", com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption(null))
+        assertEquals("Everyone", com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption(""))
+        assertEquals("Everyone", com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption("Anyone"))
+        assertEquals("Everyone", com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption("Everyone"))
+        assertEquals("Women", com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption("Women"))
+        assertEquals("Women", com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption("female"))
+        assertEquals("Men", com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption("Men"))
+        assertEquals("Men", com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption("man"))
+
+        // Explicit Women preference only includes women regardless of viewer's own gender
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Man", "Woman", "Women"))
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Man", "Man", "Women"))
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Man", "Other", "Women"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Woman", "Woman", "Women"))
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Woman", "Man", "Women"))
+
+        // Explicit Men preference only includes men regardless of viewer's own gender
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Woman", "Man", "Men"))
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Woman", "Woman", "Men"))
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Woman", "Other", "Men"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Man", "Man", "Men"))
+        assertFalse(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Man", "Woman", "Men"))
+
+        // Explicit Everyone includes Women, Men, and Non-binary/Other
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Man", "Woman", "Everyone"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Man", "Man", "Everyone"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Man", "Non-binary", "Everyone"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Woman", "Woman", "Everyone"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Woman", "Man", "Everyone"))
+        assertTrue(com.example.util.GenderDiscoveryPolicy.isEligibleDiscoverGender("Woman", "Other", "Everyone"))
+    }
+
+    @Test
+    fun testSanitizeUserFacingMessageHidesTechnicalNames() {
+        assertEquals(
+            "Connection interrupted. Please check your internet connection.",
+            com.example.util.BondlyErrorClassifier.sanitizeUserFacingMessage("WebRTC connection failed")
+        )
+        assertEquals(
+            "Connection interrupted. Please check your internet connection.",
+            com.example.util.BondlyErrorClassifier.sanitizeUserFacingMessage("ICE candidate error")
+        )
+        assertEquals(
+            "Connection interrupted. Please check your internet connection.",
+            com.example.util.BondlyErrorClassifier.sanitizeUserFacingMessage("Failed to set SDP answer")
+        )
+        assertEquals(
+            com.example.util.BondlyErrorClassifier.MSG_GENERIC,
+            com.example.util.BondlyErrorClassifier.sanitizeUserFacingMessage("Firestore security rules blocked request")
+        )
+        assertEquals(
+            "Unable to load profile. Please try again.",
+            com.example.util.BondlyErrorClassifier.sanitizeUserFacingMessage("Unable to load profile. Please try again.")
+        )
+    }
 }
+
+
 

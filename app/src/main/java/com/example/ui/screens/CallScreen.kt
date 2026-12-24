@@ -228,12 +228,36 @@ fun CallScreen(
                     }
                 }
 
+                // 30-second connecting watchdog once receiver accepts, so hung handshakes terminate cleanly
+                var connectingTimeoutStarted = false
+
                 // Listen for receiver's answer and status updates
                 launch {
                     repository.observeCallSession(callId).collect { session ->
                         if (session != null) {
                             remoteMicEnabled = session.receiverMicEnabled
                             remoteCameraEnabled = session.receiverCameraEnabled
+
+                            // Immediately stop caller ringback as soon as receiver accepts
+                            if (session.status == "active" || session.status == "accepted") {
+                                callManager.onCallAcceptedByRemote()
+                                if (!connectingTimeoutStarted && !hasEndedRemotelyOrFinished) {
+                                    connectingTimeoutStarted = true
+                                    launch {
+                                        delay(30_000L)
+                                        if (!hasEndedRemotelyOrFinished &&
+                                            callManager.connectionState.value !is CallConnectionState.Connected
+                                        ) {
+                                            hasEndedRemotelyOrFinished = true
+                                            Toast.makeText(context, "Could not connect the call. Please try again.", Toast.LENGTH_SHORT).show()
+                                            repository.updateCallStatus(callId, "failed", 0, bypassConnectivityCheck = true)
+                                            callManager.endCall("Connection timeout")
+                                            onCallFinished()
+                                        }
+                                    }
+                                }
+                            }
+
                             if (!handledAnswer && session.answer != null) {
                                 val answerSdp = session.answer["sdp"]
                                 if (!answerSdp.isNullOrEmpty()) {
@@ -285,6 +309,20 @@ fun CallScreen(
                     }
                 }
             } else {
+                // Receiver 30-second connecting watchdog so hung calls do not stay stuck forever
+                launch {
+                    delay(30_000L)
+                    if (!hasEndedRemotelyOrFinished &&
+                        callManager.connectionState.value !is CallConnectionState.Connected
+                    ) {
+                        hasEndedRemotelyOrFinished = true
+                        Toast.makeText(context, "Could not connect the call. Please try again.", Toast.LENGTH_SHORT).show()
+                        repository.updateCallStatus(callId, "failed", 0, bypassConnectivityCheck = true)
+                        callManager.endCall("Connection timeout")
+                        onCallFinished()
+                    }
+                }
+
                 // Receiver listens for offer and terminal statuses
                 launch {
                     repository.observeCallSession(callId).collect { session ->
@@ -360,6 +398,9 @@ fun CallScreen(
                         SurfaceViewRenderer(ctx).apply {
                             callManager.setRemoteRenderer(this)
                         }
+                    },
+                    onRelease = { renderer ->
+                        callManager.releaseRemoteRendererIfSame(renderer)
                     },
                     modifier = Modifier.fillMaxSize()
                 )
@@ -451,6 +492,9 @@ fun CallScreen(
                                 SurfaceViewRenderer(ctx).apply {
                                     callManager.setLocalRenderer(this)
                                 }
+                            },
+                            onRelease = { renderer ->
+                                callManager.releaseLocalRendererIfSame(renderer)
                             },
                             modifier = Modifier.fillMaxSize()
                         )
@@ -699,7 +743,7 @@ fun CallScreen(
             }
         }
 
-        // Connection failure notice if STUN is blocked on the network
+        // Connection failure notice
         if (connectionState is CallConnectionState.Failed) {
             Surface(
                 modifier = Modifier
@@ -723,7 +767,7 @@ fun CallScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = (connectionState as CallConnectionState.Failed).message + "\n\nPlease check both internet connections and try calling again.",
+                        text = (connectionState as CallConnectionState.Failed).message,
                         color = TextLightGrey,
                         fontSize = 12.sp,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center
@@ -797,7 +841,9 @@ fun CallScreen(
                             coroutineScope.launch {
                                 val duration = callDuration
                                 callManager.endCall("Call ended by user")
-                                repository.updateCallStatus(callId, "ended", duration, bypassConnectivityCheck = true)
+                                kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                                    repository.updateCallStatus(callId, "ended", duration, bypassConnectivityCheck = true)
+                                }
                                 onCallFinished()
                             }
                         } else {

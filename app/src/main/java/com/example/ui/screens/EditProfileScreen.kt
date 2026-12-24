@@ -79,7 +79,7 @@ fun EditProfileScreen(
         bio = p.bio
         city = p.city
         selectedState = p.state
-        datingPreference = if (p.datingPreference.isNotEmpty()) p.datingPreference else "Everyone"
+        datingPreference = com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption(p.datingPreference)
         selectedHobbies = p.interests.toSet()
     }
 

@@ -444,6 +444,60 @@ fun OnboardingProfileScreen(
                                     }
                                 }
 
+                                // LOOKING FOR SELECTION (Defaults to Everyone, distinct from user's own Gender)
+                                item {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text("Looking For", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BondlyPink)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("(Who you'd like to meet)", fontSize = 11.sp, color = TextMuted)
+                                    }
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        listOf("Women", "Men", "Everyone").forEach { option ->
+                                            val isSelected = datingPreference == option
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 48.dp)
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(if (isSelected) BondlyPink else CharcoalCard)
+                                                    .border(
+                                                        width = if (isSelected) 2.dp else 1.dp,
+                                                        color = if (isSelected) BondlyPink else CharcoalBorder,
+                                                        shape = RoundedCornerShape(14.dp)
+                                                    )
+                                                    .clickable {
+                                                        onboardingViewModel.updateDatingPreference(option)
+                                                    }
+                                                    .padding(vertical = 12.dp)
+                                                    .testTag("looking_for_option_$option"),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    if (isSelected) {
+                                                        Icon(
+                                                            Icons.Default.Check,
+                                                            contentDescription = null,
+                                                            tint = TextWhite,
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(4.dp))
+                                                    }
+                                                    Text(
+                                                        text = option,
+                                                        fontSize = 13.sp,
+                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                        color = if (isSelected) TextWhite else TextLightGrey
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 // Location: City & State (All 28 States + 8 UTs)
                                 item {
                                     Text("City & State (28 States + 8 UTs)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BondlyPink)

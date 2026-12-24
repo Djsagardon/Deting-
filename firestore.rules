@@ -140,6 +140,7 @@ service cloud.firestore {
         optionalIntRange(data, 'age', 0, 120) &&
         optionalString(data, 'bio', 1000) &&
         optionalString(data, 'gender', 40) &&
+        optionalString(data, 'datingPreference', 40) &&
         optionalStringList(data, 'interests', 30) &&
         optionalStringList(data, 'profilePhotoUrls', 5) &&
         optionalString(data, 'primaryPhotoUrl', 1000) &&

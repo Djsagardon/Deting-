@@ -75,7 +75,8 @@ object UserProfileParser {
         }
         val totalPhotoCount = maxOf(coerceInt(raw["totalPhotoCount"], 0), photoUrls.size)
 
-        val datingPreference = firstNonBlankString(raw, "datingPreference", "lookingFor", "preference") ?: "Anyone"
+        val rawDatingPreference = firstNonBlankString(raw, "datingPreference", "lookingFor", "preference")
+        val datingPreference = com.example.util.GenderDiscoveryPolicy.normalizeLookingForOption(rawDatingPreference)
         val rulesAccepted = coerceBooleanNullable(raw["rulesAccepted"])
             ?: coerceBooleanNullable(raw["termsAccepted"])
             ?: coerceBooleanNullable(raw["acceptedRules"])

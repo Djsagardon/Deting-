@@ -370,7 +370,7 @@ private fun AdminOverviewTab(
             ) {
                 Column {
                     Text("Platform Overview", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextWhite)
-                    Text("Live Firebase server count aggregations", fontSize = 11.sp, color = TextMuted)
+                    Text("Live account and activity overview", fontSize = 11.sp, color = TextMuted)
                 }
                 if (isLoadingStats) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), color = BondlyPink, strokeWidth = 2.dp)
@@ -575,7 +575,7 @@ private fun AdminUserManagementTab(
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = if (searchQuery.trim().length >= 2) {
-                "Showing ${filteredUsers.size} search match(es) from Firebase"
+                "Showing ${filteredUsers.size} search match(es)"
             } else {
                 "Loaded ${users.size} of $totalUsersCount registered users"
             },

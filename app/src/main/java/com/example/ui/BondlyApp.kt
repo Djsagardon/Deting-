@@ -175,11 +175,15 @@ fun BondlyApp(
             LaunchedEffect(onboardingUserId, isOnline) {
                 if (onboardingUserId.isNotBlank() && isOnline) {
                     try {
-                        val token = FirebaseMessaging.getInstance().token.await()
-                        if (!token.isNullOrBlank()) {
-                            repository.registerFcmToken(token)
+                        val pending = com.example.service.BondlyFirebaseMessagingService.getPendingToken(context)
+                        val token = FirebaseMessaging.getInstance().token.await()?.trim().orEmpty()
+                            .ifBlank { pending.orEmpty() }
+                        if (token.isNotEmpty() && repository.registerFcmToken(token)) {
+                            com.example.service.BondlyFirebaseMessagingService.clearPendingToken(context)
                         }
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        android.util.Log.w("BondlyApp", "Onboarding FCM token sync deferred: ${e.message}")
+                    }
                 }
             }
             key(onboardingUserId) {
@@ -274,15 +278,19 @@ private fun AuthenticatedAppContent(
         }
     }
 
-    // Sync FCM Token on session start and reconnect
+    // Sync FCM Token on session start and reconnect (also flushes any pending token from onNewToken)
     LaunchedEffect(currentUserId, isOnline) {
         if (currentUserId.isNotEmpty() && isOnline) {
             try {
-                val token = FirebaseMessaging.getInstance().token.await()
-                if (!token.isNullOrBlank()) {
-                    repository.registerFcmToken(token)
+                val pending = com.example.service.BondlyFirebaseMessagingService.getPendingToken(context)
+                val token = FirebaseMessaging.getInstance().token.await()?.trim().orEmpty()
+                    .ifBlank { pending.orEmpty() }
+                if (token.isNotEmpty() && repository.registerFcmToken(token)) {
+                    com.example.service.BondlyFirebaseMessagingService.clearPendingToken(context)
                 }
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                android.util.Log.w("BondlyApp", "FCM token sync deferred: ${e.message}")
+            }
         }
     }
 
@@ -1006,8 +1014,6 @@ private fun AuthenticatedAppContent(
                             userProfile = currentProfile,
                             onNavigateToSettings = { navigateTo(Screen.Settings) },
                             isCurrentAdmin = isCurrentAdmin,
-                            bcoinWalletState = bcoinWalletState,
-                            onNavigateToBcoinCenter = { navigateTo(Screen.BcoinCenter) },
                             onNavigateToEditProfile = { navigateTo(Screen.EditProfile) },
                             onNavigateToPhotoManagement = { navigateTo(Screen.PhotoManagement) },
                             onNavigateToPrivacySafety = { navigateTo(Screen.PrivacySafetySettings) }

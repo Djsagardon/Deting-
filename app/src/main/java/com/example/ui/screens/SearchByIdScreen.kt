@@ -507,7 +507,7 @@ fun SearchByIdScreen(
                             )
                             SearchErrorCategory.PERMISSION -> EmptyState(
                                 title = "Access Restricted",
-                                description = searchError ?: "Security rules prevented searching this member ID.",
+                                description = searchError ?: "Unable to search for this Member ID right now. Please try again.",
                                 icon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = WarningOrange, modifier = Modifier.size(34.dp)) }
                             )
                             SearchErrorCategory.SELF_SEARCH -> EmptyState(

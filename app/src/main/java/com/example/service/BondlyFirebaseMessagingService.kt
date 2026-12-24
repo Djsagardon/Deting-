@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.content.Context
 import android.util.Log
 import com.example.data.repository.BondlyRepository
 import com.example.util.AppLifecycleStateTracker
@@ -10,37 +11,75 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
-import kotlinx.coroutines.CoroutineExceptionHandler
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 
 class BondlyFirebaseMessagingService : FirebaseMessagingService() {
 
     private val repository by lazy { BondlyRepository() }
-    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
-        Log.e(TAG, "Unhandled error in BondlyFirebaseMessagingService: ${throwable.message}", throwable)
-    }
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
     companion object {
         private const val TAG = "BondlyFCMService"
+        private const val PREFS_NAME = "bondly_fcm_prefs"
+        private const val KEY_PENDING_TOKEN = "pending_fcm_token"
+        private const val WORKER_TIMEOUT_MS = 8_000L
+
         const val CHANNEL_CALLS = BondlyNotificationManager.CHANNEL_CALLS
         const val CHANNEL_MATCHES = BondlyNotificationManager.CHANNEL_MATCHES
         const val CHANNEL_MESSAGES = BondlyNotificationManager.CHANNEL_MESSAGES
         const val CHANNEL_ANNOUNCEMENTS = BondlyNotificationManager.CHANNEL_ANNOUNCEMENTS
         const val CHANNEL_GENERAL = BondlyNotificationManager.CHANNEL_GENERAL
+
+        fun savePendingToken(context: Context, token: String) {
+            val clean = token.trim()
+            if (clean.isEmpty()) return
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_PENDING_TOKEN, clean)
+                .apply()
+        }
+
+        fun getPendingToken(context: Context): String? {
+            return context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_PENDING_TOKEN, null)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }
+
+        fun clearPendingToken(context: Context) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_PENDING_TOKEN)
+                .apply()
+        }
     }
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        if (token.isBlank()) return
+        val cleanToken = token.trim()
+        if (cleanToken.isEmpty()) return
         NetworkConnectivityManager.initialize(applicationContext)
+
+        // Persist immediately so token sync retries on next launch/sign-in if offline or signed out
+        savePendingToken(applicationContext, cleanToken)
+
         if (Firebase.auth.currentUser != null) {
-            serviceScope.launch {
-                repository.registerFcmToken(token)
+            // Execute synchronously on FCM worker thread so the OS doesn't freeze/kill before write finishes
+            val synced = try {
+                runBlocking {
+                    withTimeoutOrNull(WORKER_TIMEOUT_MS) {
+                        repository.registerFcmToken(cleanToken)
+                    } ?: false
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "onNewToken sync deferred: ${e.message}")
+                false
+            }
+            if (synced) {
+                clearPendingToken(applicationContext)
             }
         }
     }
@@ -48,6 +87,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         super.onMessageReceived(remoteMessage)
         NetworkConnectivityManager.initialize(applicationContext)
+        BondlyNotificationManager.createNotificationChannels(applicationContext)
 
         val data = remoteMessage.data
         val notification = remoteMessage.notification
@@ -121,9 +161,19 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                 isOnCallScreen = isOnCallScreen,
                 activeCallId = activeCallId
             )
-            serviceScope.launch {
+
+            // Execute synchronously on FCM worker thread so Android does NOT kill/freeze the process
+            // before the call session check finishes and the incoming call notification is posted.
+            runBlocking {
                 if (targetId.isNotBlank()) {
-                    val liveSession = repository.getCallSession(targetId)
+                    val liveSession = try {
+                        withTimeoutOrNull(4_000L) {
+                            repository.getCallSession(targetId)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "getCallSession check skipped: ${e.message}")
+                        null
+                    }
                     if (liveSession != null) {
                         val ageMs = liveSession.createdAt?.toDate()?.time?.let { System.currentTimeMillis() - it } ?: 0L
                         val stillValid = liveSession.receiverUid == signedInUid &&
@@ -131,7 +181,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                             ageMs <= 65_000L
                         if (!stillValid) {
                             BondlyNotificationManager.cancelCallNotification(applicationContext, targetId)
-                            return@launch
+                            return@runBlocking
                         }
                     }
                 }
@@ -151,7 +201,11 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                     )
                 }
                 if (notificationDocId.isNotBlank()) {
-                    repository.markNotificationAsDelivered(notificationDocId, signedInUid)
+                    try {
+                        withTimeoutOrNull(3_000L) {
+                            repository.markNotificationAsDelivered(notificationDocId, signedInUid)
+                        }
+                    } catch (_: Exception) {}
                 }
             }
             return
@@ -181,14 +235,13 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
         }
 
         if (notificationDocId.isNotBlank()) {
-            serviceScope.launch {
-                repository.markNotificationAsDelivered(notificationDocId, signedInUid)
-            }
+            try {
+                runBlocking {
+                    withTimeoutOrNull(3_000L) {
+                        repository.markNotificationAsDelivered(notificationDocId, signedInUid)
+                    }
+                }
+            } catch (_: Exception) {}
         }
-    }
-
-    override fun onDestroy() {
-        serviceScope.cancel()
-        super.onDestroy()
     }
 }

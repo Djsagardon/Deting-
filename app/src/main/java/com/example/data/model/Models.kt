@@ -25,7 +25,7 @@ data class UserProfile(
     val primaryPhotoUrl: String = "",
     val primaryPhotoIndex: Int = 0,
     val totalPhotoCount: Int = 0,
-    val datingPreference: String = "Anyone",
+    val datingPreference: String = "Everyone",
     val rulesAccepted: Boolean = false,
     val profileCompleted: Boolean = false,
     val verificationStatus: String = "unverified",

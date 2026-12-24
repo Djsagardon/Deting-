@@ -88,8 +88,8 @@ object BondlyErrorClassifier {
                     FirebaseFunctionsException.Code.ABORTED -> MSG_BUSY
                     FirebaseFunctionsException.Code.PERMISSION_DENIED -> MSG_PERMISSION_DENIED
                     FirebaseFunctionsException.Code.UNAUTHENTICATED -> MSG_AUTH_EXPIRED
-                    FirebaseFunctionsException.Code.RESOURCE_EXHAUSTED -> rawMsg.ifBlank { MSG_MEMBER_ID_FAILED }
-                    else -> rawMsg.ifBlank { MSG_SERVER_UNAVAILABLE }
+                    FirebaseFunctionsException.Code.RESOURCE_EXHAUSTED -> sanitizeUserFacingMessage(rawMsg, MSG_MEMBER_ID_FAILED)
+                    else -> sanitizeUserFacingMessage(rawMsg, MSG_SERVER_UNAVAILABLE)
                 }
             }
 
@@ -101,8 +101,29 @@ object BondlyErrorClassifier {
             rawMsg.contains("timeout", ignoreCase = true) -> MSG_TIMEOUT
             rawMsg.contains("session", ignoreCase = true) || rawMsg.contains("unauthenticated", ignoreCase = true) -> MSG_AUTH_EXPIRED
 
-            else -> rawMsg.ifBlank { MSG_GENERIC }
+            else -> sanitizeUserFacingMessage(rawMsg, MSG_GENERIC)
         }
+    }
+
+    private val CALL_TECH_REGEX = Regex(
+        "\\b(webrtc|web\\s*tcr|ice|sdp|stun|turn|peerconnection)\\b",
+        RegexOption.IGNORE_CASE
+    )
+    private val INTERNAL_TECH_REGEX = Regex(
+        "\\b(firestore|firebase|fcm|imgbb|admob|agora|sdk|ssv|ml\\s*kit|security\\s*rules|database\\s*permissions)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun sanitizeUserFacingMessage(rawMsg: String?, fallback: String = MSG_GENERIC): String {
+        val clean = rawMsg?.trim().orEmpty()
+        if (clean.isEmpty()) return fallback
+        if (CALL_TECH_REGEX.containsMatchIn(clean)) {
+            return "Connection interrupted. Please check your internet connection."
+        }
+        if (INTERNAL_TECH_REGEX.containsMatchIn(clean)) {
+            return fallback
+        }
+        return clean
     }
 }
 

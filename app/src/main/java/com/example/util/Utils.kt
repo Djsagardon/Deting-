@@ -170,23 +170,51 @@ object GenderDiscoveryPolicy {
     }
 
     /**
-     * Bondly Discover gender policy:
-     * - Male users discover eligible Female + Other/Non-binary profiles.
-     * - Female users discover eligible Male + Other/Non-binary profiles.
-     * - Other/Non-binary users discover eligible Male + Female + Other profiles by default,
-     *   or Female+Other / Male+Other if they explicitly set datingPreference to Women / Men.
-     * - Blank, missing, or unknown genders return an empty list and are excluded from Discover.
+     * Normalizes raw Looking For / datingPreference values into one of the three UI options:
+     * "Women", "Men", or "Everyone" (default for blank/missing/legacy "Anyone").
+     */
+    fun normalizeLookingForOption(rawPreference: String?): String {
+        return when (rawPreference?.trim()?.lowercase(java.util.Locale.ROOT)) {
+            "women", "woman", "female" -> "Women"
+            "men", "man", "male" -> "Men"
+            else -> "Everyone"
+        }
+    }
+
+    private fun normalizePreferenceCategory(rawPreference: String?): String {
+        return when (rawPreference?.trim()?.lowercase(java.util.Locale.ROOT)) {
+            "women", "woman", "female" -> "women"
+            "men", "man", "male" -> "men"
+            "everyone", "anyone", "all" -> "everyone"
+            else -> ""
+        }
+    }
+
+    /**
+     * Bondly Discover gender & Looking For policy:
+     * - If the viewer has explicitly selected datingPreference:
+     *   - "Women" -> Female profiles
+     *   - "Men" -> Male profiles
+     *   - "Everyone" -> Male + Female + Other/Non-binary profiles
+     * - If datingPreference is blank/missing (legacy callers), preserves default behavior:
+     *   - Male -> Female + Other/Non-binary
+     *   - Female -> Male + Other/Non-binary
+     *   - Other/Non-binary -> Male + Female + Other/Non-binary
+     * - Blank, missing, or unknown viewer genders return an empty list.
      */
     fun allowedTargetGendersFor(viewerGender: String?, viewerPreference: String? = null): List<String> {
-        return when (normalizeGenderCategory(viewerGender)) {
-            "male" -> FEMALE_VALUES + OTHER_VALUES
-            "female" -> MALE_VALUES + OTHER_VALUES
-            "other" -> when (viewerPreference?.trim()?.lowercase(java.util.Locale.ROOT)) {
-                "women", "woman", "female" -> FEMALE_VALUES + OTHER_VALUES
-                "men", "man", "male" -> MALE_VALUES + OTHER_VALUES
-                else -> MALE_VALUES + FEMALE_VALUES + OTHER_VALUES
+        val viewer = normalizeGenderCategory(viewerGender)
+        if (viewer.isEmpty()) return emptyList()
+        return when (normalizePreferenceCategory(viewerPreference)) {
+            "women" -> FEMALE_VALUES
+            "men" -> MALE_VALUES
+            "everyone" -> MALE_VALUES + FEMALE_VALUES + OTHER_VALUES
+            else -> when (viewer) {
+                "male" -> FEMALE_VALUES + OTHER_VALUES
+                "female" -> MALE_VALUES + OTHER_VALUES
+                "other" -> MALE_VALUES + FEMALE_VALUES + OTHER_VALUES
+                else -> emptyList()
             }
-            else -> emptyList()
         }
     }
 
@@ -198,15 +226,16 @@ object GenderDiscoveryPolicy {
         val viewer = normalizeGenderCategory(viewerGender)
         val candidate = normalizeGenderCategory(candidateGender)
         if (viewer.isEmpty() || candidate.isEmpty()) return false
-        return when (viewer) {
-            "male" -> candidate == "female" || candidate == "other"
-            "female" -> candidate == "male" || candidate == "other"
-            "other" -> when (viewerPreference?.trim()?.lowercase(java.util.Locale.ROOT)) {
-                "women", "woman", "female" -> candidate == "female" || candidate == "other"
-                "men", "man", "male" -> candidate == "male" || candidate == "other"
-                else -> candidate == "male" || candidate == "female" || candidate == "other"
+        return when (normalizePreferenceCategory(viewerPreference)) {
+            "women" -> candidate == "female"
+            "men" -> candidate == "male"
+            "everyone" -> candidate == "male" || candidate == "female" || candidate == "other"
+            else -> when (viewer) {
+                "male" -> candidate == "female" || candidate == "other"
+                "female" -> candidate == "male" || candidate == "other"
+                "other" -> candidate == "male" || candidate == "female" || candidate == "other"
+                else -> false
             }
-            else -> false
         }
     }
 }

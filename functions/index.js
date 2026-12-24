@@ -95,25 +95,28 @@ const OTHER_GENDER_VALUES = ["Other", "other", "Non-binary", "non-binary", "Nonb
 /**
  * Returns the Firestore gender strings eligible for discovery by a caller with `callerGender`
  * and optional `callerPreference`.
- * - Male -> eligible Female + Other profiles
- * - Female -> eligible Male + Other profiles
- * - Other/Non-binary -> Male + Female + Other (or filtered by explicit Women/Men preference)
- * - Blank/missing/unknown -> []
+ * - Explicit "Women" -> Female profiles
+ * - Explicit "Men" -> Male profiles
+ * - Explicit "Everyone"/"Anyone"/"All" -> Male + Female + Other profiles
+ * - Blank/missing preference -> preserves legacy default (Male->Female+Other, Female->Male+Other, Other->All)
+ * - Blank/missing/unknown gender -> []
  */
 function getTargetGenderValues(callerGender, callerPreference = "") {
   const cat = normalizeGenderCategory(callerGender);
-  if (cat === "male") return [...FEMALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
-  if (cat === "female") return [...MALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
-  if (cat === "other") {
-    const pref = typeof callerPreference === "string" ? callerPreference.trim().toLowerCase() : "";
-    if (pref === "women" || pref === "woman" || pref === "female") {
-      return [...FEMALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
-    }
-    if (pref === "men" || pref === "man" || pref === "male") {
-      return [...MALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
-    }
+  if (!cat) return [];
+  const pref = typeof callerPreference === "string" ? callerPreference.trim().toLowerCase() : "";
+  if (pref === "women" || pref === "woman" || pref === "female") {
+    return [...FEMALE_GENDER_VALUES];
+  }
+  if (pref === "men" || pref === "man" || pref === "male") {
+    return [...MALE_GENDER_VALUES];
+  }
+  if (pref === "everyone" || pref === "anyone" || pref === "all") {
     return [...MALE_GENDER_VALUES, ...FEMALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
   }
+  if (cat === "male") return [...FEMALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
+  if (cat === "female") return [...MALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
+  if (cat === "other") return [...MALE_GENDER_VALUES, ...FEMALE_GENDER_VALUES, ...OTHER_GENDER_VALUES];
   return [];
 }
 

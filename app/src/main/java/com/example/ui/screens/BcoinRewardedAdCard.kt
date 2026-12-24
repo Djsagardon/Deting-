@@ -301,7 +301,7 @@ internal fun BcoinRewardedAdCard(
             }
 
             Text(
-                text = "Production Bcoin credits from video ads require server-side verification (AdMob SSV) before enabling real wallet additions.",
+                text = "Real Bcoin rewards from video ads require verification before credits are added to your wallet.",
                 style = MaterialTheme.typography.labelSmall,
                 color = palette.textMuted
             )

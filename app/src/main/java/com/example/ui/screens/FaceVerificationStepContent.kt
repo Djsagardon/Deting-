@@ -269,7 +269,7 @@ fun FaceVerificationStepContent(
                         }
                         Text(
                             "• Purpose: Confirm a real person is present and roughly matches the faces in your 5 uploaded photos.\n" +
-                                "• On-device processing: Your live selfie is analyzed temporarily in device memory using Google ML Kit Face Detection.\n" +
+                                "• On-device processing: Your live selfie is analyzed temporarily in device memory.\n" +
                                 "• Zero retention: Bondly does NOT upload or store your raw live selfie photo or facial measurements.\n" +
                                 "• Limitation notice: This free on-device check helps deter impersonation, but is not equivalent to certified server-side biometric verification or bank-grade liveness detection.\n" +
                                 "• Deletion & alternative: You can delete your account anytime in Settings or request manual review if you cannot use the camera.",

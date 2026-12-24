@@ -88,15 +88,15 @@ fun LegalDocumentScreen(
         listOf(
             LegalSection(
                 "1. Information We Collect",
-                "When you use Bondly, we process your Google account identifier, display name, date of birth/age, gender, dating preferences, city/state, bio, interests, Member ID, uploaded profile photos (up to 5), match and chat records, call session metadata, and device push notification token (FCM)."
+                "When you use Bondly, we process your Google account identifier, display name, date of birth/age, gender, dating preferences, city/state, bio, interests, Member ID, uploaded profile photos (up to 5), match and chat records, call session details, and device notification identifier."
             ),
             LegalSection(
                 "2. Live Selfie & Face Check Processing",
-                "With your explicit consent during registration, Bondly uses on-device camera processing (Google ML Kit Face Detection) to perform a preliminary liveness challenge and compare basic facial landmark proportions against your uploaded profile photos. Raw selfie camera frames are processed only in temporary memory on your device and are NOT saved to device storage or uploaded to Bondly servers or cloud storage. Only minimal verification status metadata (status, method, reason, attempt count, and timestamps) is stored with your account profile."
+                "With your explicit consent during registration, Bondly uses on-device camera processing to perform a preliminary liveness check and compare basic facial proportions against your uploaded profile photos. Raw selfie camera frames are processed only in temporary memory on your device and are NOT saved to device storage or uploaded to Bondly servers or cloud storage. Only minimal verification status information (status, method, reason, attempt count, and timestamps) is stored with your account profile."
             ),
             LegalSection(
                 "3. Voice & Video Calls and Permissions",
-                "Audio and camera permissions are requested only when you place, answer, or join a voice or video call, or complete the live selfie step. Voice and video call metadata (call participants, type, status, timestamps, and duration) is stored in Firestore to manage call history and notifications. Bondly does not record voice or video calls."
+                "Audio and camera permissions are requested only when you place, answer, or join a voice or video call, or complete the live selfie step. Voice and video call details (call participants, type, status, timestamps, and duration) are stored securely by Bondly to manage call history and notifications. Bondly does not record voice or video calls."
             ),
             LegalSection(
                 "4. Notifications",
@@ -108,7 +108,7 @@ fun LegalDocumentScreen(
             ),
             LegalSection(
                 "6. Data Security & Public vs. Private Fields",
-                "Your private account fields (such as contact info, notification tokens, date of birth, and face-check metadata) are kept out of public discovery profiles and restricted by Firestore Security Rules."
+                "Your private account fields (such as contact info, notification identifiers, date of birth, and face-check status) are kept out of public discovery profiles and protected by strict account access controls."
             ),
             LegalSection(
                 "7. Retention & Your Rights",
