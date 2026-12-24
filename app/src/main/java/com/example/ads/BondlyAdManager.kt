@@ -13,6 +13,7 @@ import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.FullScreenContentCallback
 import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
+import com.google.android.gms.ads.RequestConfiguration
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
 import com.google.android.gms.ads.rewarded.RewardedAd
@@ -48,8 +49,18 @@ object BondlyAdManager {
     private val isRewardedLoading = AtomicBoolean(false)
     private val pendingShowRewarded = AtomicBoolean(false)
 
+    private const val MAX_RETRY_ATTEMPTS = 3
+    private val RETRY_DELAYS_MS = longArrayOf(30_000L, 60_000L, 120_000L)
+
     private val frequencyTracker = InterstitialFrequencyTracker()
     private val rewardDeduplicator = RewardCallbackDeduplicator()
+
+    @Volatile
+    private var interstitialRetryAttempt = 0
+    @Volatile
+    private var rewardedRetryAttempt = 0
+    private var interstitialRetryRunnable: Runnable? = null
+    private var rewardedRetryRunnable: Runnable? = null
 
     @Volatile
     private var appContext: Context? = null
@@ -156,6 +167,12 @@ object BondlyAdManager {
                 "AdMob SDK initialization started (testMode=${AdConfig.isTestMode}, npa=${ConsentManager.useNonPersonalizedAds.value})."
             )
             try {
+                if (AdConfig.isTestMode) {
+                    val requestConfig = RequestConfiguration.Builder()
+                        .setTestDeviceIds(listOf(AdRequest.DEVICE_ID_EMULATOR))
+                        .build()
+                    MobileAds.setRequestConfiguration(requestConfig)
+                }
                 MobileAds.initialize(context) { initStatus ->
                     runOnMain {
                         isSdkReady.set(true)
@@ -225,6 +242,8 @@ object BondlyAdManager {
                     object : InterstitialAdLoadCallback() {
                         override fun onAdLoaded(ad: InterstitialAd) {
                             isInterstitialLoading.set(false)
+                            interstitialRetryAttempt = 0
+                            cancelInterstitialRetry()
                             loadedInterstitial = ad
                             _interstitialState.value = AdLoadState.Ready
                             Log.i(TAG, "Interstitial ad loaded successfully.")
@@ -234,13 +253,21 @@ object BondlyAdManager {
                             isInterstitialLoading.set(false)
                             loadedInterstitial = null
                             _interstitialState.value = AdLoadState.Failed(
-                                message = error.message,
+                                message = friendlyAdLoadMessage(error.code, error.message),
                                 errorCode = error.code
                             )
-                            Log.e(
-                                TAG,
-                                "Interstitial ad failed to load (code=${error.code}, domain=${error.domain}): ${error.message}"
-                            )
+                            if (isTransientNoFillOrNetwork(error.code)) {
+                                Log.w(
+                                    TAG,
+                                    "Interstitial ad currently unavailable (code=${error.code}, domain=${error.domain}): ${error.message}"
+                                )
+                                scheduleInterstitialRetry(ctx)
+                            } else {
+                                Log.e(
+                                    TAG,
+                                    "Interstitial ad failed to load (code=${error.code}, domain=${error.domain}): ${error.message}"
+                                )
+                            }
                         }
                     }
                 )
@@ -307,6 +334,8 @@ object BondlyAdManager {
                     object : RewardedAdLoadCallback() {
                         override fun onAdLoaded(ad: RewardedAd) {
                             isRewardedLoading.set(false)
+                            rewardedRetryAttempt = 0
+                            cancelRewardedRetry()
                             loadedRewarded = ad
                             _rewardedState.value = AdLoadState.Ready
                             Log.i(TAG, "Rewarded ad loaded successfully.")
@@ -326,18 +355,25 @@ object BondlyAdManager {
                             loadedRewarded = null
                             val wasPendingShow = pendingShowRewarded.getAndSet(false)
                             pendingRewardedActivityRef = null
+                            val friendlyMessage = friendlyAdLoadMessage(error.code, error.message)
                             _rewardedState.value = AdLoadState.Failed(
-                                message = error.message,
+                                message = friendlyMessage,
                                 errorCode = error.code
                             )
-                            Log.e(
-                                TAG,
-                                "Rewarded ad failed to load (code=${error.code}, domain=${error.domain}): ${error.message}"
-                            )
-                            if (wasPendingShow) {
-                                _lastRewardFeedback.value = RewardUiFeedback.Unavailable(
-                                    "Video ad failed to load (code ${error.code}): ${error.message}"
+                            if (isTransientNoFillOrNetwork(error.code)) {
+                                Log.w(
+                                    TAG,
+                                    "Rewarded ad currently unavailable (code=${error.code}, domain=${error.domain}): ${error.message}"
                                 )
+                                scheduleRewardedRetry(ctx)
+                            } else {
+                                Log.e(
+                                    TAG,
+                                    "Rewarded ad failed to load (code=${error.code}, domain=${error.domain}): ${error.message}"
+                                )
+                            }
+                            if (wasPendingShow) {
+                                _lastRewardFeedback.value = RewardUiFeedback.Unavailable(friendlyMessage)
                             }
                         }
                     }
@@ -628,10 +664,63 @@ object BondlyAdManager {
         Log.d(TAG, "Recorded call end timestamp for post-call interstitial gap protection.")
     }
 
+    private fun isTransientNoFillOrNetwork(errorCode: Int): Boolean =
+        errorCode == AdRequest.ERROR_CODE_NO_FILL || errorCode == AdRequest.ERROR_CODE_NETWORK_ERROR
+
+    private fun friendlyAdLoadMessage(errorCode: Int, fallback: String?): String = when (errorCode) {
+        AdRequest.ERROR_CODE_NO_FILL -> "No video ad is available right now. Please try again in a moment."
+        AdRequest.ERROR_CODE_NETWORK_ERROR -> "Unable to load an ad right now. Please check your internet connection."
+        else -> fallback?.takeIf { it.isNotBlank() } ?: "Ad unavailable right now. Please try again later."
+    }
+
+    private fun cancelInterstitialRetry() {
+        interstitialRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        interstitialRetryRunnable = null
+    }
+
+    private fun cancelRewardedRetry() {
+        rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        rewardedRetryRunnable = null
+    }
+
+    private fun scheduleInterstitialRetry(context: Context) {
+        if (interstitialRetryAttempt >= MAX_RETRY_ATTEMPTS || interstitialRetryRunnable != null) return
+        val delayMs = RETRY_DELAYS_MS[interstitialRetryAttempt.coerceAtMost(RETRY_DELAYS_MS.lastIndex)]
+        interstitialRetryAttempt += 1
+        val runnable = Runnable {
+            interstitialRetryRunnable = null
+            if (loadedInterstitial == null && !isInterstitialLoading.get()) {
+                Log.d(TAG, "Retrying interstitial ad preload (attempt $interstitialRetryAttempt/$MAX_RETRY_ATTEMPTS).")
+                preloadInterstitial(context)
+            }
+        }
+        interstitialRetryRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
+    private fun scheduleRewardedRetry(context: Context) {
+        if (rewardedRetryAttempt >= MAX_RETRY_ATTEMPTS || rewardedRetryRunnable != null) return
+        val delayMs = RETRY_DELAYS_MS[rewardedRetryAttempt.coerceAtMost(RETRY_DELAYS_MS.lastIndex)]
+        rewardedRetryAttempt += 1
+        val runnable = Runnable {
+            rewardedRetryRunnable = null
+            if (loadedRewarded == null && !isRewardedLoading.get()) {
+                Log.d(TAG, "Retrying rewarded ad preload (attempt $rewardedRetryAttempt/$MAX_RETRY_ATTEMPTS).")
+                preloadRewarded(context)
+            }
+        }
+        rewardedRetryRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
     fun resetSessionState() {
         frequencyTracker.resetSession()
         rewardDeduplicator.reset()
         cancelPendingRewardedShow()
+        cancelInterstitialRetry()
+        cancelRewardedRetry()
+        interstitialRetryAttempt = 0
+        rewardedRetryAttempt = 0
         _lastRewardFeedback.value = null
     }
 }

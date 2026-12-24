@@ -123,8 +123,7 @@ internal fun BcoinRewardedAdCard(
                 isReady -> "Official test video ad is ready to watch."
                 isLoading -> "Loading video ad..."
                 rewardedState is AdLoadState.Failed -> {
-                    val codeSuffix = rewardedState.errorCode?.let { " (code $it)" } ?: ""
-                    "Video ad unavailable$codeSuffix: ${rewardedState.message}. Tap Retry or Watch Video Ad."
+                    rewardedState.message
                 }
                 else -> "Tap to load and watch a short video ad."
             }

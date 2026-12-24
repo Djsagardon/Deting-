@@ -26,6 +26,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -106,27 +107,21 @@ fun BondlyApp(
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(
+                    Image(
+                        painter = painterResource(
+                            id = if (palette.isDark) {
+                                R.drawable.img_mini_match_logo_dark
+                            } else {
+                                R.drawable.img_mini_match_logo_light
+                            }
+                        ),
+                        contentDescription = "Mini Match Logo",
+                        contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .size(88.dp)
-                            .clip(RoundedCornerShape(24.dp))
-                            .border(2.dp, BondlyGradient, RoundedCornerShape(24.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Image(
-                            painter = painterResource(id = R.drawable.img_mini_match_icon),
-                            contentDescription = "Mini Match Logo",
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Text(
-                        text = "Mini Match",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = palette.textPrimary
+                            .size(210.dp)
+                            .testTag("mini_match_splash_logo")
                     )
-                    Spacer(modifier = Modifier.height(20.dp))
+                    Spacer(modifier = Modifier.height(16.dp))
                     CircularProgressIndicator(color = palette.brandPrimary, strokeWidth = 3.dp)
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(

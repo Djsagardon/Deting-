@@ -150,27 +150,113 @@ jobs:
           '
 
       - name: Restore Debug Signing Keystore
+        env:
+          DEBUG_KEYSTORE_BASE64_SECRET: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
-          if [ -f "debug.keystore" ]; then
-            if ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
-              echo "::error::Existing debug.keystore could not be opened with the configured debug alias/password (androiddebugkey / android)."
+          set +x
+
+          EXPECTED_SHA256="67:B4:FF:F8:B2:A5:31:BE:83:EE:24:CA:1C:FF:F3:CF:EC:D6:DB:E2:0B:E1:FC:E2:1C:36:1F:6A:FD:09:7F:74"
+          TEMP_KEYSTORE="debug.keystore.tmp"
+          trap 'rm -f "$TEMP_KEYSTORE"' EXIT
+
+          decode_b64_keystore() {
+            local source_mode="$1"
+            python3 - "$source_mode" "$TEMP_KEYSTORE" <<'PYEOF'
+          import base64, os, re, sys
+
+          source_mode, out_path = sys.argv[1], sys.argv[2]
+          if source_mode == "secret":
+              raw = os.environ.get("DEBUG_KEYSTORE_BASE64_SECRET", "")
+              label = "DEBUG_KEYSTORE_BASE64 secret"
+          else:
+              with open("debug.keystore.base64", "r", encoding="utf-8") as src:
+                  raw = src.read()
+              label = "debug.keystore.base64"
+
+          cleaned = re.sub(r"\s+", "", raw)
+          if not cleaned:
+              print(f"::error::{label} is empty after stripping whitespace.")
+              sys.exit(1)
+
+          try:
+              data = base64.b64decode(cleaned, validate=True)
+          except Exception:
+              print(f"::error::{label} is not valid Base64 data. Use the exact contents of debug.keystore.base64 with no extra text or quotes.")
+              sys.exit(1)
+
+          if len(data) < 64:
+              print(f"::error::{label} decoded to an unexpectedly small file; it cannot be a valid Android keystore.")
+              sys.exit(1)
+
+          magic = data[:4]
+          if magic == b"\xfe\xed\xfe\xed":
+              fmt = "JKS"
+          elif magic == b"\xce\xce\xce\xce":
+              fmt = "JCEKS"
+          elif data[0] == 0x30 and data[1] in (0x80, 0x81, 0x82, 0x83, 0x84):
+              fmt = "PKCS12"
+          else:
+              print(f"::error::{label} decoded, but its header does not match JKS, JCEKS, or PKCS12 keystore format.")
+              sys.exit(1)
+
+          with open(out_path, "wb") as f:
+              f.write(data)
+          os.chmod(out_path, 0o600)
+          print(f"Decoded valid {fmt} Debug keystore from {label} ({len(data)} bytes).")
+          PYEOF
+          }
+
+          validate_debug_keystore() {
+            local ks_path="$1"
+            local source_label="$2"
+
+            if ! keytool -list -keystore "$ks_path" -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+              echo "::error::${source_label} could not be opened with the configured debug alias/password (androiddebugkey / android)."
               exit 1
             fi
-            echo "Validated existing debug.keystore."
+
+            local cert_info
+            cert_info="$(keytool -list -v -keystore "$ks_path" -storepass android -alias androiddebugkey 2>/dev/null || true)"
+
+            if ! printf '%s\n' "$cert_info" | grep -q "PrivateKeyEntry"; then
+              echo "::error::The androiddebugkey entry inside ${source_label} is not a PrivateKeyEntry and cannot sign APKs."
+              exit 1
+            fi
+
+            local actual_sha256
+            actual_sha256="$(printf '%s\n' "$cert_info" | awk '/SHA256:/ {print $2; exit}' | tr '[:lower:]' '[:upper:]')"
+            if [ -z "$actual_sha256" ]; then
+              echo "::error::Could not read SHA-256 certificate fingerprint from ${source_label}."
+              exit 1
+            fi
+
+            if [ "$actual_sha256" != "$EXPECTED_SHA256" ]; then
+              echo "::error::Signing identity mismatch in ${source_label}! Expected SHA-256 ${EXPECTED_SHA256}, got ${actual_sha256}. Refusing to replace the original debug signing key."
+              exit 1
+            fi
+
+            echo "Validated Debug keystore from ${source_label} (public certificate summary only):"
+            printf '%s\n' "$cert_info" | grep -E "Entry type:|Owner:|Valid from:|SHA1:|SHA256:" || true
+          }
+
+          if [ -n "${DEBUG_KEYSTORE_BASE64_SECRET:-}" ]; then
+            echo "DEBUG_KEYSTORE_BASE64 secret detected. Restoring original debug.keystore..."
+            decode_b64_keystore "secret"
+            validate_debug_keystore "$TEMP_KEYSTORE" "DEBUG_KEYSTORE_BASE64 secret"
+            mv -f "$TEMP_KEYSTORE" debug.keystore
+            echo "Restored and verified debug.keystore from DEBUG_KEYSTORE_BASE64 secret."
           elif [ -f "debug.keystore.base64" ]; then
-            echo "Decoding debug keystore from debug.keystore.base64..."
-            base64 -d debug.keystore.base64 > debug.keystore.tmp
-            chmod 600 debug.keystore.tmp
-            if ! keytool -list -keystore debug.keystore.tmp -storepass android -alias androiddebugkey >/dev/null 2>&1; then
-              rm -f debug.keystore.tmp
-              echo "::error::debug.keystore.base64 could not be opened with the configured debug alias/password (androiddebugkey / android)."
-              exit 1
-            fi
-            mv debug.keystore.tmp debug.keystore
-            echo "Validated debug.keystore restored from debug.keystore.base64."
+            echo "DEBUG_KEYSTORE_BASE64 secret not set. Falling back to debug.keystore.base64..."
+            decode_b64_keystore "file"
+            validate_debug_keystore "$TEMP_KEYSTORE" "debug.keystore.base64"
+            mv -f "$TEMP_KEYSTORE" debug.keystore
+            echo "Restored and verified debug.keystore from debug.keystore.base64."
+          elif [ -f "debug.keystore" ]; then
+            echo "DEBUG_KEYSTORE_BASE64 secret not set. Falling back to existing debug.keystore..."
+            validate_debug_keystore "debug.keystore" "existing debug.keystore"
           else
-            echo "::error::Missing debug signing keystore! Commit debug.keystore.base64 or debug.keystore. Refusing to generate a replacement key because it would break in-place upgrades."
+            echo "::error::Missing Debug signing keystore! Add the DEBUG_KEYSTORE_BASE64 secret under Settings -> Secrets and variables -> Actions (using the exact contents of debug.keystore.base64), or restore debug.keystore.base64 / debug.keystore. Refusing to generate a replacement key because it would break in-place upgrades."
             exit 1
           fi
 
@@ -186,7 +272,7 @@ jobs:
           set +x
 
           if [ -z "${RELEASE_KEYSTORE_BASE64_SECRET:-}" ]; then
-            echo "::warning::RELEASE_KEYSTORE_BASE64 secret is not set. Release build will use the existing committed project keystore (debug.keystore.base64) to match app/build.gradle.kts."
+            echo "::notice::RELEASE_KEYSTORE_BASE64 secret is not set. Release build will use the validated project keystore (debug.keystore) to match app/build.gradle.kts and keep Debug/Release signing identity consistent."
             echo "RELEASE_SIGNING_MODE=committed_default" >> "$GITHUB_ENV"
             exit 0
           fi

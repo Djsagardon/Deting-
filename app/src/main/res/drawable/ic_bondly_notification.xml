@@ -1,22 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- Left interlocking heart outline -->
+    <!-- Left person head -->
     <path
-        android:fillColor="#00000000"
-        android:pathData="M9,18.2 C9,18.2 3.2,14.1 3.2,9.7 C3.2,7.5 4.9,5.8 6.9,5.8 C8.1,5.8 9.1,6.4 9.7,7.3 C10.3,6.4 11.3,5.8 12.5,5.8 C14.5,5.8 16.2,7.5 16.2,9.7 C16.2,11.8 14.8,13.9 12.7,15.7"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeWidth="2.0" />
-    <!-- Right interlocking heart outline -->
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M6.2,6.4 A2.0,2.0 0 1,0 6.2,10.4 A2.0,2.0 0 1,0 6.2,6.4 Z" />
+    <!-- Right person head -->
     <path
-        android:fillColor="#00000000"
-        android:pathData="M15,18.2 C15,18.2 20.8,14.1 20.8,9.7 C20.8,7.5 19.1,5.8 17.1,5.8 C15.9,5.8 14.9,6.4 14.3,7.3 C13.7,6.4 12.7,5.8 11.5,5.8 C9.5,5.8 7.8,7.5 7.8,9.7 C7.8,11.8 9.2,13.9 11.3,15.7"
-        android:strokeColor="#FFFFFFFF"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeWidth="2.0" />
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M17.8,6.4 A2.0,2.0 0 1,0 17.8,10.4 A2.0,2.0 0 1,0 17.8,6.4 Z" />
+    <!-- Left person body (M left side) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4.2,19.1 C3.3,19.1 2.9,18.4 3.1,17.4 C3.5,14.5 4.4,11.8 6.1,11.0 C7.5,10.3 9.2,10.8 10.3,12.5 C11.1,13.7 11.7,15.3 12.2,16.8 C12.4,17.4 12.0,18.1 11.4,18.3 C10.8,18.5 10.1,18.1 9.9,17.5 C9.3,16.0 8.6,14.5 7.9,13.5 C7.5,12.9 6.9,12.9 6.6,13.4 C5.9,14.3 5.5,16.2 5.3,17.9 C5.2,18.7 4.8,19.1 4.2,19.1 Z" />
+    <!-- Right person body (M right side) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M19.8,19.1 C20.7,19.1 21.1,18.4 20.9,17.4 C20.5,14.5 19.6,11.8 17.9,11.0 C16.5,10.3 14.8,10.8 13.7,12.5 C12.9,13.7 12.3,15.3 11.8,16.8 C11.6,17.4 12.0,18.1 12.6,18.3 C13.2,18.5 13.9,18.1 14.1,17.5 C14.7,16.0 15.4,14.5 16.1,13.5 C16.5,12.9 17.1,12.9 17.4,13.4 C18.1,14.3 18.5,16.2 18.7,17.9 C18.8,18.7 19.2,19.1 19.8,19.1 Z" />
+    <!-- Center heart -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12.0,13.8 C11.8,13.8 11.6,13.7 11.4,13.6 C10.3,12.7 9.4,11.7 9.4,10.5 C9.4,9.6 10.1,9.0 10.9,9.0 C11.4,9.0 11.8,9.2 12.0,9.6 C12.2,9.2 12.6,9.0 13.1,9.0 C13.9,9.0 14.6,9.6 14.6,10.5 C14.6,11.7 13.7,12.7 12.6,13.6 C12.4,13.7 12.2,13.8 12.0,13.8 Z" />
 </vector>
