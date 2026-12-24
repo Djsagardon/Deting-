@@ -547,7 +547,7 @@ fun IncomingCallDialog(
                     border = BorderStroke(0.5.dp, palette.border)
                 ) {
                     Text(
-                        text = if (call.callType == "video") "Incoming Video Call • Bondly" else "Incoming Voice Call • Bondly",
+                        text = if (call.callType == "video") "Incoming Video Call • Mini Match" else "Incoming Voice Call • Mini Match",
                         style = MaterialTheme.typography.labelMedium,
                         color = palette.brandPrimary,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
@@ -557,7 +557,7 @@ fun IncomingCallDialog(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Text(
-                    text = call.callerName.ifBlank { "Bondly Member" },
+                    text = call.callerName.ifBlank { "Mini Match Member" },
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary

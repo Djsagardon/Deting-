@@ -39,9 +39,9 @@ const NOTIFICATION_EXPIRATION_MS = 48 * 60 * 60 * 1000; // Exactly 48 hours
 const NEW_USER_BOOST_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // First 7 days
 const MEMBER_ID_REGEX = /^BD[0-9]{6,8}$/;
 const DECLINED_REQUEST_MESSAGE = "Your match request was declined by the user.";
-const WELCOME_NOTIFICATION_TITLE = "Welcome to Bondly!";
+const WELCOME_NOTIFICATION_TITLE = "Welcome to Mini Match!";
 const WELCOME_NOTIFICATION_MESSAGE =
-  "Welcome to Bondly! Your journey starts here. Complete your profile and discover new connections.";
+  "Welcome to Mini Match! Your journey starts here. Complete your profile and discover new connections.";
 
 function buildNotificationLifecycleFields(type, actionStatus = "", nowMs = Date.now()) {
   const normalizedType = String(type || "system").trim().toLowerCase();
@@ -1912,7 +1912,7 @@ exports.onUserDocumentWritten = onDocumentWritten("users/{userId}", async (event
           message: WELCOME_NOTIFICATION_MESSAGE,
           type: "welcome",
           targetId: userId,
-          senderName: "Bondly",
+          senderName: "Mini Match",
           senderPhotoUrl: "",
           read: false,
           delivered: false,
@@ -2013,7 +2013,7 @@ function buildCallDataOnlyMulticastMessage(tokens, payload = {}) {
     data: {
       type: String(payload.type || "voice_call"),
       title: String(payload.title || "Incoming Call").slice(0, 160),
-      body: String(payload.body || payload.message || "Incoming call on Bondly").slice(0, 500),
+      body: String(payload.body || payload.message || "Incoming call on Mini Match").slice(0, 500),
       targetId: String(payload.targetId || payload.callId || ""),
       callId: String(payload.callId || payload.targetId || ""),
       callerUid: String(payload.callerUid || ""),
@@ -2182,12 +2182,12 @@ async function sendPushToUser(userId, payload) {
     const multicastMessage = {
       tokens: tokenChunk,
       notification: {
-        title: String(payload.title || "Bondly").slice(0, 160),
+        title: String(payload.title || "Mini Match").slice(0, 160),
         body: String(payload.message || "").slice(0, 500),
       },
       data: {
         type: String(payload.type || "general"),
-        title: String(payload.title || "Bondly").slice(0, 160),
+        title: String(payload.title || "Mini Match").slice(0, 160),
         body: String(payload.message || "").slice(0, 500),
         targetId: String(payload.targetId || ""),
         notificationId: String(payload.notificationId || ""),
@@ -2407,7 +2407,7 @@ exports.onNotificationCreated = onDocumentCreated(
       const result = await sendPushToUser(userId, {
         notificationId,
         type: data.type || "system",
-        title: data.title || "Bondly",
+        title: data.title || "Mini Match",
         message: data.message || "",
         targetId: data.targetId || "",
         senderName: data.senderName || "",
@@ -2528,7 +2528,7 @@ async function dispatchBroadcast(broadcastRef, broadcastData) {
     message,
     targetAudience = "all",
     targetUserIds = [],
-    adminName = "Bondly Official",
+    adminName = "Mini Match Official",
   } = broadcastData;
 
   let recipientDocs = [];
@@ -2712,7 +2712,7 @@ exports.sendAdminBroadcast = onCall(async (request) => {
   const payload = {
     broadcastId: broadcastRef.id,
     adminUid: request.auth.uid,
-    adminName: "Bondly Official",
+    adminName: "Mini Match Official",
     title: title.trim(),
     message: message.trim(),
     targetAudience,

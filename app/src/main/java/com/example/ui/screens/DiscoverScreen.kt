@@ -421,7 +421,7 @@ fun DiscoverScreen(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "You and ${match.displayName} connected on Bondly.",
+                            text = "You and ${match.displayName} connected on Mini Match.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.textSecondary,
                             textAlign = TextAlign.Center

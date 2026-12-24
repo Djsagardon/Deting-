@@ -91,7 +91,7 @@ fun PrivacySafetySettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Show Online Activity", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                             Spacer(modifier = Modifier.height(2.dp))
-                            Text("Let matches see when you are active on Bondly", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
+                            Text("Let matches see when you are active on Mini Match", style = MaterialTheme.typography.bodySmall, color = palette.textMuted)
                         }
                         Spacer(modifier = Modifier.width(12.dp))
                         Switch(
@@ -175,7 +175,7 @@ fun PrivacySafetySettingsScreen(
                     Text("Zero Contact Sharing Protection", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.brandPrimary)
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        "Bondly's safety filter protects community members by blocking external contact info (phone numbers, WhatsApp links, payment handles) in early chats.",
+                        "Mini Match's safety filter protects community members by blocking external contact info (phone numbers, WhatsApp links, payment handles) in early chats.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary
                     )

@@ -21,9 +21,9 @@ object NotificationExpirationPolicy {
     const val EXPIRATION_DURATION_MS: Long = EXPIRATION_HOURS * 60L * 60L * 1000L
 
     const val WELCOME_TYPE: String = "welcome"
-    const val WELCOME_TITLE: String = "Welcome to Bondly!"
+    const val WELCOME_TITLE: String = "Welcome to Mini Match!"
     const val WELCOME_MESSAGE: String =
-        "Welcome to Bondly! Your journey starts here. Complete your profile and discover new connections."
+        "Welcome to Mini Match! Your journey starts here. Complete your profile and discover new connections."
 
     private val PERMANENT_MATCH_TYPES: Set<String> = setOf("match", "match_accepted")
 

@@ -105,7 +105,7 @@ fun SearchByIdScreen(
             ) {
             item {
                 Text(
-                    text = "Enter an exact Bondly Member ID (e.g. BD979241) to view their public profile and send a match request.",
+                    text = "Enter an exact Mini Match Member ID (e.g. BD979241) to view their public profile and send a match request.",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.textMuted
                 )
@@ -517,7 +517,7 @@ fun SearchByIdScreen(
                             )
                             else -> EmptyState(
                                 title = "No Member Found",
-                                description = searchError ?: "Double check the Bondly Member ID (e.g. BD979241) and try again.",
+                                description = searchError ?: "Double check the Mini Match Member ID (e.g. BD979241) and try again.",
                                 icon = { Icon(Icons.Filled.SearchOff, contentDescription = null, tint = palette.textMuted, modifier = Modifier.size(34.dp)) }
                             )
                         }

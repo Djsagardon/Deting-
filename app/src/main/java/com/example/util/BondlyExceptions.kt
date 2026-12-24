@@ -199,7 +199,7 @@ object BondlyMatchKeyHelper {
     fun resolveParticipantDisplayName(profileName: String?, fallbackName: String?): String {
         return profileName?.trim()?.takeIf { it.isNotBlank() }?.take(80)
             ?: fallbackName?.trim()?.takeIf { it.isNotBlank() }?.take(80)
-            ?: "Bondly Member"
+            ?: "Mini Match Member"
     }
 
     fun resolveParticipantPhotoUrl(profilePhotos: List<String>?, fallbackPhoto: String?): String {

@@ -270,7 +270,7 @@ fun FaceVerificationStepContent(
                         Text(
                             "• Purpose: Confirm a real person is present and roughly matches the faces in your 5 uploaded photos.\n" +
                                 "• On-device processing: Your live selfie is analyzed temporarily in device memory.\n" +
-                                "• Zero retention: Bondly does NOT upload or store your raw live selfie photo or facial measurements.\n" +
+                                "• Zero retention: Mini Match does NOT upload or store your raw live selfie photo or facial measurements.\n" +
                                 "• Limitation notice: This free on-device check helps deter impersonation, but is not equivalent to certified server-side biometric verification or bank-grade liveness detection.\n" +
                                 "• Deletion & alternative: You can delete your account anytime in Settings or request manual review if you cannot use the camera.",
                             fontSize = 12.sp,
@@ -585,7 +585,7 @@ fun FaceVerificationStepContent(
                             lineHeight = 18.sp
                         )
                         Text(
-                            text = "Note: Final verified badge status is reviewed by Bondly admins. Your raw selfie was discarded from memory.",
+                            text = "Note: Final verified badge status is reviewed by Mini Match admins. Your raw selfie was discarded from memory.",
                             color = TextMuted,
                             fontSize = 11.sp
                         )
@@ -677,7 +677,7 @@ fun FaceVerificationStepContent(
                             Text("Manual Review Requested", color = TextWhite, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         }
                         Text(
-                            "Your profile is marked for alternative manual review by the Bondly team. You can continue registration now and retry the live selfie check later if needed.",
+                            "Your profile is marked for alternative manual review by the Mini Match team. You can continue registration now and retry the live selfie check later if needed.",
                             color = TextLightGrey,
                             fontSize = 12.sp,
                             lineHeight = 18.sp

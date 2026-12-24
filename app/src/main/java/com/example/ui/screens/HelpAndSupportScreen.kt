@@ -79,7 +79,7 @@ fun HelpAndSupportScreen(
                             }
                             Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                "Bondly is designed to foster genuine bonds with dignity and privacy. Our multi-level trust progression and anti-harassment safeguards protect every member.",
+                                "Mini Match is designed to foster genuine bonds with dignity and privacy. Our multi-level trust progression and anti-harassment safeguards protect every member.",
                                 fontSize = 13.sp,
                                 color = palette.textSecondary,
                                 lineHeight = 19.sp
@@ -101,14 +101,14 @@ fun HelpAndSupportScreen(
                 item {
                     FaqCard(
                         question = "How do I unlock Voice and Video Calls?",
-                        answer = "Bondly uses trust progression. Complete your profile with 5 photos and stay active for 5 days to reach Level 2 (Voice Calling). Reach 15 active days to unlock Level 3 (Video Calling)."
+                        answer = "Mini Match uses trust progression. Complete your profile with 5 photos and stay active for 5 days to reach Level 2 (Voice Calling). Reach 15 active days to unlock Level 3 (Video Calling)."
                     )
                 }
 
                 item {
                     FaqCard(
                         question = "Why are external phone numbers masked?",
-                        answer = "For your safety, our automated filter prevents sharing phone numbers and payment links in chats. Continue communicating through Bondly's protected in-app chat, voice, and video channels."
+                        answer = "For your safety, our automated filter prevents sharing phone numbers and payment links in chats. Continue communicating through Mini Match's protected in-app chat, voice, and video channels."
                     )
                 }
 
@@ -122,7 +122,7 @@ fun HelpAndSupportScreen(
                 item {
                     FaqCard(
                         question = "How do I search for friends?",
-                        answer = "Every Bondly profile has a permanent Member ID (e.g. BD979241). Use 'Search by Member ID' in Discover or Settings to look up someone directly."
+                        answer = "Every Mini Match profile has a permanent Member ID (e.g. BD979241). Use 'Search by Member ID' in Discover or Settings to look up someone directly."
                     )
                 }
             }

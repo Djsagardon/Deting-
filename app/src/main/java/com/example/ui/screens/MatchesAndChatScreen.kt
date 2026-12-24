@@ -589,7 +589,7 @@ private fun MatchConversationRow(
     val fallbackMemberId = match.partnerMemberId(currentUserId)
     val partnerProfile by repository.observePublicProfile(partnerUid).collectAsState(initial = null)
 
-    val displayName = partnerProfile?.displayName?.ifBlank { fallbackName }?.ifBlank { "Bondly Member" } ?: fallbackName.ifBlank { "Bondly Member" }
+    val displayName = partnerProfile?.displayName?.ifBlank { fallbackName }?.ifBlank { "Mini Match Member" } ?: fallbackName.ifBlank { "Mini Match Member" }
     val photoUrl = partnerProfile?.effectivePrimaryPhotoUrl?.ifBlank { fallbackPhoto } ?: fallbackPhoto
     val memberId = partnerProfile?.effectiveMemberId?.ifBlank { fallbackMemberId } ?: fallbackMemberId
     val partnerAge = partnerProfile?.age ?: 0
@@ -829,7 +829,7 @@ private fun MatchedProfileActionSheet(
     val fallbackMemberId = match.partnerMemberId(currentUserId)
     val partnerProfile by repository.observePublicProfile(partnerUid).collectAsState(initial = null)
 
-    val displayName = partnerProfile?.displayName?.ifBlank { fallbackName }?.ifBlank { "Bondly Member" } ?: fallbackName.ifBlank { "Bondly Member" }
+    val displayName = partnerProfile?.displayName?.ifBlank { fallbackName }?.ifBlank { "Mini Match Member" } ?: fallbackName.ifBlank { "Mini Match Member" }
     val photoUrl = partnerProfile?.effectivePrimaryPhotoUrl?.ifBlank { fallbackPhoto } ?: fallbackPhoto
     val memberId = partnerProfile?.effectiveMemberId?.ifBlank { fallbackMemberId } ?: fallbackMemberId
     val partnerAge = partnerProfile?.age ?: 0

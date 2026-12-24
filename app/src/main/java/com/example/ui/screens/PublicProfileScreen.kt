@@ -317,7 +317,7 @@ fun PublicProfileScreen(
                                         ) {
                                             Text(
                                                 text = buildString {
-                                                    append(profile.displayName.ifBlank { "Bondly Member" })
+                                                    append(profile.displayName.ifBlank { "Mini Match Member" })
                                                     if (profile.age > 0) append(", ${profile.age}")
                                                 },
                                                 style = MaterialTheme.typography.headlineMedium,

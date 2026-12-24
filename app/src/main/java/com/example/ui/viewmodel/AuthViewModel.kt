@@ -165,7 +165,7 @@ class AuthViewModel(
             if (result == null) {
                 if (!isProfileAlreadyCompleted) {
                     _authState.value = AppAuthState.RequestFailed(
-                        message = "Connection timed out while verifying your Bondly profile. Please check your internet connection.",
+                        message = "Connection timed out while verifying your Mini Match profile. Please check your internet connection.",
                         canRetry = true
                     )
                 }

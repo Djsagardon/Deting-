@@ -149,7 +149,7 @@ fun CallHistoryScreen(
 
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = partnerName.ifEmpty { "Bondly Member" },
+                                        text = partnerName.ifEmpty { "Mini Match Member" },
                                         fontSize = 15.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = palette.textPrimary

@@ -673,7 +673,7 @@ class BondlyRepository(
                 "message" to NotificationExpirationPolicy.WELCOME_MESSAGE,
                 "type" to NotificationExpirationPolicy.WELCOME_TYPE,
                 "targetId" to cleanUid,
-                "senderName" to "Bondly",
+                "senderName" to "Mini Match",
                 "senderPhotoUrl" to "",
                 "read" to false,
                 "delivered" to false,
@@ -1109,7 +1109,7 @@ class BondlyRepository(
                         if (e.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED) {
                             throw ServerTimeoutException("Member ID registration timed out. Please check your connection and try again.")
                         } else {
-                            throw ServerUnavailableException("Unable to reach Bondly servers for Member ID registration. Please try again.")
+                            throw ServerUnavailableException("Unable to reach Mini Match servers for Member ID registration. Please try again.")
                         }
                     }
                     else -> {
@@ -4938,7 +4938,7 @@ class BondlyRepository(
                 return Result.failure(Exception("Recipient user ID cannot be empty."))
             }
 
-            val finalTitle = if (title.isNotBlank()) title else "Official Bondly Announcement"
+            val finalTitle = if (title.isNotBlank()) title else "Official Mini Match Announcement"
 
             // 1. Save notification to user's database inbox in Firestore
             val notifId = createNotification(
@@ -4947,7 +4947,7 @@ class BondlyRepository(
                 message = messageText,
                 type = "admin_announcement",
                 targetId = "admin_announcement",
-                senderName = "Bondly Official",
+                senderName = "Mini Match Official",
                 senderPhotoUrl = ""
             )
 

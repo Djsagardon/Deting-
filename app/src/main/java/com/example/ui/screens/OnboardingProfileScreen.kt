@@ -636,7 +636,7 @@ fun OnboardingProfileScreen(
                             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                                 Text("Mobile Number Confirmation", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextWhite)
                                 Text(
-                                    "Used for account safety and recovery on Bondly. This in-app confirmation validates your entered number.",
+                                    "Used for account safety and recovery on Mini Match. This in-app confirmation validates your entered number.",
                                     fontSize = 13.sp,
                                     color = TextMuted
                                 )
@@ -1122,7 +1122,7 @@ fun OnboardingProfileScreen(
                             // STEP 5: COMMUNITY RULES, LIVE BACKGROUND UPLOAD STATUS & FINAL ACTIVATION
                             // =========================================================================
                             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                                Text("Bondly Community Code", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextWhite)
+                                Text("Mini Match Community Code", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextWhite)
                                 Text("To ensure a respectful and secure space, all members agree to the following standards:", fontSize = 13.sp, color = TextMuted)
 
                                 Card(
@@ -1133,7 +1133,7 @@ fun OnboardingProfileScreen(
                                 ) {
                                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                         RuleItem("1. Zero Tolerance for Harassment", "Inappropriate messages, unsolicited media, and hate speech lead to permanent immediate bans.")
-                                        RuleItem("2. Keep Communications on Bondly", "Do not share phone numbers, social handles, or UPI links in public bios.")
+                                        RuleItem("2. Keep Communications on Mini Match", "Do not share phone numbers, social handles, or UPI links in public bios.")
                                         RuleItem("3. Mutual Consent & Respect", "Calling features unlock as you build genuine interaction. Respect each other's boundaries at all times.")
                                     }
                                 }
@@ -1249,7 +1249,7 @@ fun OnboardingProfileScreen(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        "I agree to follow the Bondly Community Code and Safety Rules.",
+                                        "I agree to follow the Mini Match Community Code and Safety Rules.",
                                         fontSize = 13.sp,
                                         color = TextWhite,
                                         fontWeight = FontWeight.SemiBold
@@ -1568,7 +1568,7 @@ fun OnboardingProfileScreen(
                             }
                             Spacer(modifier = Modifier.width(10.dp))
                             Column {
-                                Text("Bondly In-App Code", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = TextWhite)
+                                Text("Mini Match In-App Code", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = TextWhite)
                                 Text("Enter the code below to confirm your number", fontSize = 10.sp, color = TextMuted)
                             }
                         }

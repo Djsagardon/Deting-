@@ -116,7 +116,7 @@ fun ContactUsScreen(
                                     color = palette.textPrimary
                                 )
                                 Text(
-                                    text = "Bondly's verified support email, website, and support hours have not been added yet. Configure them in AppLinksConfig before public release so users can reach you directly.",
+                                    text = "Mini Match's verified support email, website, and support hours have not been added yet. Configure them in AppLinksConfig before public release so users can reach you directly.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.textSecondary
                                 )
@@ -141,7 +141,7 @@ fun ContactUsScreen(
                                         try {
                                             val intent = Intent(Intent.ACTION_SENDTO).apply {
                                                 data = Uri.parse("mailto:$supportEmail")
-                                                putExtra(Intent.EXTRA_SUBJECT, "Bondly Support Request")
+                                                putExtra(Intent.EXTRA_SUBJECT, "Mini Match Support Request")
                                             }
                                             context.startActivity(intent)
                                         } catch (_: Exception) {
@@ -261,7 +261,7 @@ fun ContactUsScreen(
                                     color = palette.textPrimary
                                 )
                                 Text(
-                                    text = "Open any member's profile and tap Report to send a confidential safety report directly to Bondly moderation.",
+                                    text = "Open any member's profile and tap Report to send a confidential safety report directly to Mini Match moderation.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.textMuted
                                 )

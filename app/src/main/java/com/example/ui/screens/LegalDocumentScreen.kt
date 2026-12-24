@@ -49,19 +49,19 @@ fun LegalDocumentScreen(
         listOf(
             LegalSection(
                 "1. Eligibility (18+ Only)",
-                "You must be at least 18 years old and legally able to enter into a binding agreement to create or use a Bondly account."
+                "You must be at least 18 years old and legally able to enter into a binding agreement to create or use a Mini Match account."
             ),
             LegalSection(
                 "2. Respectful Conduct & Community Safety",
-                "Bondly is built for genuine, respectful connections. Harassment, hate speech, impersonation, scams, unsolicited explicit content, threats, spam, and unlawful activity are strictly prohibited."
+                "Mini Match is built for genuine, respectful connections. Harassment, hate speech, impersonation, scams, unsolicited explicit content, threats, spam, and unlawful activity are strictly prohibited."
             ),
             LegalSection(
                 "3. Account Security & Member IDs",
-                "You are responsible for safeguarding your Google account sign-in and all activity under your Bondly profile. Member IDs are permanently assigned to protect account identity and prevent abuse."
+                "You are responsible for safeguarding your Google account sign-in and all activity under your Mini Match profile. Member IDs are permanently assigned to protect account identity and prevent abuse."
             ),
             LegalSection(
                 "4. Photos & Verification Checks",
-                "You must upload genuine photographs of yourself that you have the right to share. During onboarding, Bondly runs an on-device live selfie check as a preliminary anti-impersonation step. This free-tier check is not a guarantee of another member's identity."
+                "You must upload genuine photographs of yourself that you have the right to share. During onboarding, Mini Match runs an on-device live selfie check as a preliminary anti-impersonation step. This free-tier check is not a guarantee of another member's identity."
             ),
             LegalSection(
                 "5. Service Availability & Usage Limits",
@@ -73,38 +73,38 @@ fun LegalDocumentScreen(
             ),
             LegalSection(
                 "7. Disclaimers & Liability",
-                "Bondly is provided on an \"as is\" basis without warranties of uninterrupted availability, match outcomes, or verification accuracy. Always exercise caution when communicating with or meeting people in person."
+                "Mini Match is provided on an \"as is\" basis without warranties of uninterrupted availability, match outcomes, or verification accuracy. Always exercise caution when communicating with or meeting people in person."
             ),
             LegalSection(
                 "8. Updates to These Terms",
-                "These Terms may be revised prior to public release and periodically thereafter. Continued use of Bondly after updated Terms are published signifies acceptance."
+                "These Terms may be revised prior to public release and periodically thereafter. Continued use of Mini Match after updated Terms are published signifies acceptance."
             ),
             LegalSection(
                 "9. Contact Information",
-                "For legal or policy questions once published, contact Bondly support at: $contactLine"
+                "For legal or policy questions once published, contact Mini Match support at: $contactLine"
             )
         )
     } else {
         listOf(
             LegalSection(
                 "1. Information We Collect",
-                "When you use Bondly, we process your Google account identifier, display name, date of birth/age, gender, dating preferences, city/state, bio, interests, Member ID, uploaded profile photos (up to 5), match and chat records, call session details, and device notification identifier."
+                "When you use Mini Match, we process your Google account identifier, display name, date of birth/age, gender, dating preferences, city/state, bio, interests, Member ID, uploaded profile photos (up to 5), match and chat records, call session details, and device notification identifier."
             ),
             LegalSection(
                 "2. Live Selfie & Face Check Processing",
-                "With your explicit consent during registration, Bondly uses on-device camera processing to perform a preliminary liveness check and compare basic facial proportions against your uploaded profile photos. Raw selfie camera frames are processed only in temporary memory on your device and are NOT saved to device storage or uploaded to Bondly servers or cloud storage. Only minimal verification status information (status, method, reason, attempt count, and timestamps) is stored with your account profile."
+                "With your explicit consent during registration, Mini Match uses on-device camera processing to perform a preliminary liveness check and compare basic facial proportions against your uploaded profile photos. Raw selfie camera frames are processed only in temporary memory on your device and are NOT saved to device storage or uploaded to Mini Match servers or cloud storage. Only minimal verification status information (status, method, reason, attempt count, and timestamps) is stored with your account profile."
             ),
             LegalSection(
                 "3. Voice & Video Calls and Permissions",
-                "Audio and camera permissions are requested only when you place, answer, or join a voice or video call, or complete the live selfie step. Voice and video call details (call participants, type, status, timestamps, and duration) are stored securely by Bondly to manage call history and notifications. Bondly does not record voice or video calls."
+                "Audio and camera permissions are requested only when you place, answer, or join a voice or video call, or complete the live selfie step. Voice and video call details (call participants, type, status, timestamps, and duration) are stored securely by Mini Match to manage call history and notifications. Mini Match does not record voice or video calls."
             ),
             LegalSection(
                 "4. Notifications",
-                "If granted, notification permissions allow Bondly to display alerts for match requests, messages, incoming calls, and important updates. Missed or ended call alerts open Call Details rather than reconnecting automatically."
+                "If granted, notification permissions allow Mini Match to display alerts for match requests, messages, incoming calls, and important updates. Missed or ended call alerts open Call Details rather than reconnecting automatically."
             ),
             LegalSection(
                 "5. How We Use Information",
-                "We use your information strictly to operate Bondly's core dating, matching, messaging, calling, safety moderation, and abuse-prevention features. Bondly does not sell your personal information."
+                "We use your information strictly to operate Mini Match's core dating, matching, messaging, calling, safety moderation, and abuse-prevention features. Mini Match does not sell your personal information."
             ),
             LegalSection(
                 "6. Data Security & Public vs. Private Fields",
@@ -216,7 +216,7 @@ fun LegalDocumentScreen(
                     }
                     Column {
                         Text(
-                            text = "Bondly $title",
+                            text = "Mini Match $title",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = palette.textPrimary

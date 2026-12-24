@@ -131,7 +131,7 @@ class MatchAcceptanceRegressionTest {
 
         // Blank profile & blank fallback still produces safe bounded label
         assertEquals(
-            "Bondly Member",
+            "Mini Match Member",
             BondlyMatchKeyHelper.resolveParticipantDisplayName(profileName = "   ", fallbackName = "")
         )
         val longName = "A".repeat(120)

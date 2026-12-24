@@ -105,8 +105,8 @@ fun AuthScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.bondly_logo),
-                    contentDescription = "Bondly Logo",
+                    painter = painterResource(id = R.drawable.img_mini_match_icon),
+                    contentDescription = "Mini Match Logo",
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -114,7 +114,7 @@ fun AuthScreen(
             Spacer(modifier = Modifier.height(14.dp))
 
             Text(
-                text = "Bondly",
+                text = "Mini Match",
                 style = MaterialTheme.typography.displayMedium,
                 fontWeight = FontWeight.ExtraBold,
                 color = palette.textPrimary
@@ -188,7 +188,7 @@ fun AuthScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "I accept Bondly's Safety Rules & Community Guidelines",
+                            text = "I accept Mini Match's Safety Rules & Community Guidelines",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.textPrimary
                         )

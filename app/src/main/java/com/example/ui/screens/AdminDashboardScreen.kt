@@ -824,7 +824,7 @@ private fun AdminCustomMessageTab(
 ) {
     var searchUserText by remember { mutableStateOf("") }
     var selectedUser by remember { mutableStateOf<UserProfile?>(null) }
-    var messageTitle by remember { mutableStateOf("Official Bondly Announcement") }
+    var messageTitle by remember { mutableStateOf("Official Mini Match Announcement") }
     var messageBody by remember { mutableStateOf("") }
     var showPreview by remember { mutableStateOf(false) }
     var deliveryReport by remember { mutableStateOf<AdminMessageDeliveryReport?>(null) }
@@ -865,7 +865,7 @@ private fun AdminCustomMessageTab(
         item {
             Text("Send Official Announcement to Any User", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextWhite)
             Spacer(modifier = Modifier.height(4.dp))
-            Text("Messages sent here appear as an official Bondly Announcement in the user's Alerts.", fontSize = 12.sp, color = TextMuted)
+            Text("Messages sent here appear as an official Mini Match Announcement in the user's Alerts.", fontSize = 12.sp, color = TextMuted)
         }
 
         // Search user to select
@@ -882,7 +882,7 @@ private fun AdminCustomMessageTab(
                     OutlinedTextField(
                         value = searchUserText,
                         onValueChange = { searchUserText = it },
-                        placeholder = { Text("Search recipient by name or Bondly ID...", color = TextMuted) },
+                        placeholder = { Text("Search recipient by name or Mini Match ID...", color = TextMuted) },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
@@ -1061,7 +1061,7 @@ private fun AdminCustomMessageTab(
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(messageBody.ifBlank { "Preview text..." }, fontSize = 13.sp, color = TextLightGrey)
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text("Sent officially by Bondly Trust & Safety Team", fontSize = 10.sp, color = TextMuted)
+                        Text("Sent officially by Mini Match Trust & Safety Team", fontSize = 10.sp, color = TextMuted)
                     }
                 }
             }

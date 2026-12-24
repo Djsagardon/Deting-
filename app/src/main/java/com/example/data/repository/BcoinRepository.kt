@@ -180,7 +180,7 @@ class BcoinRepository(
                         "type" to BcoinTransactionType.WELCOME_BONUS.key,
                         "amount" to bonusAmount,
                         "direction" to "credit",
-                        "reason" to "Welcome bonus for completing your Bondly profile",
+                        "reason" to "Welcome bonus for completing your Mini Match profile",
                         "balanceAfter" to bonusAmount,
                         "referenceId" to cleanUid,
                         "createdAt" to nowTs

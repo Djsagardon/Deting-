@@ -280,7 +280,7 @@ fun ReportUserScreen(
                                     isSubmitting = false
                                     Toast.makeText(
                                         context,
-                                        "Report submitted successfully. Thank you for keeping Bondly safe.",
+                                        "Report submitted successfully. Thank you for keeping Mini Match safe.",
                                         Toast.LENGTH_LONG
                                     ).show()
                                     onBack()

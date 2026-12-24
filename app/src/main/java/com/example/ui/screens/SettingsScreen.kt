@@ -152,7 +152,7 @@ fun SettingsScreen(
                                     color = palette.textPrimary
                                 )
                                 Text(
-                                    text = "Choose how Bondly looks on your device",
+                                    text = "Choose how Mini Match looks on your device",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.textMuted
                                 )
@@ -438,7 +438,7 @@ fun SettingsScreen(
                         HorizontalDivider(color = palette.border.copy(alpha = 0.7f), thickness = 0.6.dp)
                         SettingsNavigationRow(
                             title = "Sign Out",
-                            subtitle = "Log out of Bondly on this device",
+                            subtitle = "Log out of Mini Match on this device",
                             icon = Icons.AutoMirrored.Filled.ExitToApp,
                             iconTint = palette.textMuted,
                             onClick = { showSignOutDialog = true }
@@ -449,7 +449,7 @@ fun SettingsScreen(
 
             // Follow Bondly Social Media Section
             item {
-                SectionHeader("Follow Bondly")
+                SectionHeader("Follow Mini Match")
                 Spacer(modifier = Modifier.height(8.dp))
                 Card(
                     shape = RoundedCornerShape(22.dp),
@@ -468,7 +468,7 @@ fun SettingsScreen(
                         ) {
                             SocialFollowButton(
                                 label = "Follow",
-                                contentDesc = "Follow Bondly on Instagram",
+                                contentDesc = "Follow Mini Match on Instagram",
                                 onClick = {
                                     openSocialPage(
                                         context = context,
@@ -484,7 +484,7 @@ fun SettingsScreen(
                             )
                             SocialFollowButton(
                                 label = "Follow",
-                                contentDesc = "Follow Bondly on Facebook",
+                                contentDesc = "Follow Mini Match on Facebook",
                                 onClick = {
                                     openSocialPage(
                                         context = context,
@@ -500,7 +500,7 @@ fun SettingsScreen(
                             )
                             SocialFollowButton(
                                 label = "Follow",
-                                contentDesc = "Follow Bondly on YouTube",
+                                contentDesc = "Follow Mini Match on YouTube",
                                 onClick = {
                                     openSocialPage(
                                         context = context,
@@ -538,7 +538,7 @@ fun SettingsScreen(
     if (showSignOutDialog) {
         AlertDialog(
             onDismissRequest = { showSignOutDialog = false },
-            title = { Text("Sign Out of Bondly?", color = palette.textPrimary, fontWeight = FontWeight.Bold) },
+            title = { Text("Sign Out of Mini Match?", color = palette.textPrimary, fontWeight = FontWeight.Bold) },
             text = { Text("You can sign back in at any time with your Google account.", color = palette.textSecondary) },
             confirmButton = {
                 Button(

@@ -351,7 +351,7 @@ fun ProfileScreen(
                                     ) {
                                         Text(
                                             text = buildString {
-                                                append(profile.displayName.ifBlank { "Bondly Member" })
+                                                append(profile.displayName.ifBlank { "Mini Match Member" })
                                                 if (profile.age > 0) append(", ${profile.age}")
                                             },
                                             style = MaterialTheme.typography.headlineMedium,
@@ -660,7 +660,7 @@ fun ProfileScreen(
                             )
                         } else {
                             Text(
-                                text = "Share a bit about your personality, passions, or what you're looking for on Bondly.",
+                                text = "Share a bit about your personality, passions, or what you're looking for on Mini Match.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = palette.textMuted
                             )
@@ -812,7 +812,7 @@ fun ProfileScreen(
                         Spacer(modifier = Modifier.height(10.dp))
 
                         Text(
-                            text = if (isCurrentAdmin) "Bondly Exclusive Account" else progression.currentLevelName,
+                            text = if (isCurrentAdmin) "Mini Match Exclusive Account" else progression.currentLevelName,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = if (isCurrentAdmin) BondlyGold else palette.brandPrimary

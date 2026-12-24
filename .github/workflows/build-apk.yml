@@ -153,17 +153,32 @@ jobs:
         env:
           RELEASE_KEYSTORE_BASE64_SECRET: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
         run: |
+          set -euo pipefail
           if [ -n "$RELEASE_KEYSTORE_BASE64_SECRET" ]; then
             echo "Decoding release keystore from RELEASE_KEYSTORE_BASE64 secret..."
-            echo "$RELEASE_KEYSTORE_BASE64_SECRET" | base64 -d > debug.keystore
+            printf '%s' "$RELEASE_KEYSTORE_BASE64_SECRET" | tr -d '[:space:]' | base64 -d > debug.keystore.tmp
+            if ! keytool -list -keystore debug.keystore.tmp -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+              rm -f debug.keystore.tmp
+              echo "::error::RELEASE_KEYSTORE_BASE64 decoded, but could not be opened with the configured keystore alias/password in app/build.gradle.kts."
+              exit 1
+            fi
+            mv debug.keystore.tmp debug.keystore
+            echo "Validated keystore restored from RELEASE_KEYSTORE_BASE64 secret."
           elif [ -f "debug.keystore.base64" ] && [ ! -f "debug.keystore" ]; then
             echo "Decoding keystore from debug.keystore.base64..."
-            base64 -d debug.keystore.base64 > debug.keystore
+            base64 -d debug.keystore.base64 > debug.keystore.tmp
+            if ! keytool -list -keystore debug.keystore.tmp -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+              rm -f debug.keystore.tmp
+              echo "::error::debug.keystore.base64 could not be opened with the configured keystore alias/password."
+              exit 1
+            fi
+            mv debug.keystore.tmp debug.keystore
+            echo "Validated keystore restored from debug.keystore.base64."
           elif [ -f "debug.keystore" ]; then
             echo "Found existing debug.keystore."
           else
-            echo "Generating fallback debug keystore..."
-            keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            echo "::error::Missing signing keystore! Set RELEASE_KEYSTORE_BASE64 or commit debug.keystore.base64. Refusing to generate a random replacement key because it would break in-place upgrades."
+            exit 1
           fi
 
       - name: Ensure Gradle Wrapper Executable
@@ -357,24 +372,94 @@ jobs:
           retention-days: 14
 
       - name: Verify Release APK Signing Fingerprint
-        if: ${{ always() && hashFiles('app/build/outputs/apk/release/*.apk') != '' }}
+        if: ${{ success() && (github.event.inputs.build_type == 'both' || github.event.inputs.build_type == 'release' || github.event_name != 'workflow_dispatch') }}
         run: |
-          RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          if [ -n "$RELEASE_APK" ] && [ -f "$RELEASE_APK" ]; then
-            ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-            APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-            if [ ! -x "$APKSIGNER" ]; then
-              APKSIGNER="$(which apksigner 2>/dev/null || true)"
-            fi
-            if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
-              echo "Verifying signing certificate for $RELEASE_APK..."
-              "$APKSIGNER" verify --print-certs -v "$RELEASE_APK" | tee -a release-signing-info.txt
-              echo "### 📦 Release APK Signing Verification" >> $GITHUB_STEP_SUMMARY
-              echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-              grep -E "Signer #1 certificate (DN|SHA-1|SHA-256)|Verified using" release-signing-info.txt >> $GITHUB_STEP_SUMMARY || true
-              echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-            fi
+          set -euo pipefail
+          RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1 || true)
+          if [ -z "$RELEASE_APK" ] || [ ! -f "$RELEASE_APK" ]; then
+            echo "::error::Expected Release APK was not generated under app/build/outputs/apk/release/."
+            exit 1
           fi
+
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || which apksigner || true)"
+          fi
+          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          if [ ! -x "$AAPT2" ]; then
+            AAPT2="$(find "$ANDROID_HOME/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1 || which aapt2 || true)"
+          fi
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found; cannot verify Release APK signature."
+            exit 1
+          fi
+
+          python3 -c '
+          import os, re, subprocess, sys
+
+          apk_path, apksigner_cmd, aapt2_cmd = sys.argv[1], sys.argv[2], sys.argv[3]
+          expected_pkg = "com.dating.bondly.app"
+          repo_default_sha256 = "67:B4:FF:F8:B2:A5:31:BE:83:EE:24:CA:1C:FF:F3:CF:EC:D6:DB:E2:0B:E1:FC:E2:1C:36:1F:6A:FD:09:7F:74"
+
+          verify_out = subprocess.check_output([apksigner_cmd, "verify", "--print-certs", "-v", apk_path], text=True)
+          if "Verifies" not in verify_out:
+              print(f"::error::{apk_path} failed apksigner verification!")
+              sys.exit(1)
+
+          pkg_name, version_code, version_name = "UNKNOWN", "UNKNOWN", "UNKNOWN"
+          if aapt2_cmd and os.path.exists(aapt2_cmd):
+              badging = subprocess.check_output([aapt2_cmd, "dump", "badging", apk_path], text=True)
+              m = re.search(r"package:\s+name=\x27([^\x27]+)\x27\s+versionCode=\x27([^\x27]+)\x27\s+versionName=\x27([^\x27]+)\x27", badging)
+              if m:
+                  pkg_name, version_code, version_name = m.group(1), m.group(2), m.group(3)
+              if pkg_name != expected_pkg:
+                  print(f"::error::Release APK applicationId mismatch: expected {expected_pkg}, got {pkg_name}")
+                  sys.exit(1)
+
+          sha1_match = re.search(r"Signer #1 certificate SHA-1 digest:\s*([a-fA-F0-9]+)", verify_out)
+          sha256_match = re.search(r"Signer #1 certificate SHA-256 digest:\s*([a-fA-F0-9]+)", verify_out)
+          dn_match = re.search(r"Signer #1 certificate DN:\s*(.+)", verify_out)
+          sha1 = ":".join(re.findall("..", sha1_match.group(1).upper())) if sha1_match else "UNKNOWN"
+          sha256 = ":".join(re.findall("..", sha256_match.group(1).upper())) if sha256_match else "UNKNOWN"
+          cert_dn = dn_match.group(1).strip() if dn_match else "UNKNOWN"
+
+          print("================================================================")
+          print("          BONDLY RELEASE APK SIGNING VERIFICATION               ")
+          print("================================================================")
+          print(f"Application ID: {pkg_name}")
+          print(f"Version Code:   {version_code}")
+          print(f"Version Name:   {version_name}")
+          print(f"Target APK:     {os.path.basename(apk_path)}")
+          print(f"Certificate DN: {cert_dn}")
+          print(f"SHA-1:          {sha1}")
+          print(f"SHA-256:        {sha256}")
+          print("================================================================")
+
+          if sha256 != repo_default_sha256:
+              print(f"::warning::Release APK SHA-256 ({sha256}) differs from committed debug.keystore.base64 ({repo_default_sha256}). Confirm this matches the previously distributed APK before shipping.")
+
+          with open("release-signing-fingerprints.txt", "w") as f:
+              f.write("Build type: release\n")
+              f.write(f"Application ID: {pkg_name}\n")
+              f.write(f"Version Code: {version_code}\n")
+              f.write(f"Version Name: {version_name}\n")
+              f.write(f"Target APK: {os.path.basename(apk_path)}\n")
+              f.write(f"Certificate DN: {cert_dn}\n")
+              f.write(f"SHA-1: {sha1}\n")
+              f.write(f"SHA-256: {sha256}\n")
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a") as f:
+                  f.write("\n### 📦 Release APK Signing Verification\n")
+                  f.write(f"- **Application ID:** `{pkg_name}`\n")
+                  f.write(f"- **Version:** `{version_name}` (code `{version_code}`)\n")
+                  f.write(f"- **Target APK:** `{os.path.basename(apk_path)}`\n")
+                  f.write(f"- **Certificate DN:** `{cert_dn}`\n")
+                  f.write(f"- **SHA-1:** `{sha1}`\n")
+                  f.write(f"- **SHA-256:** `{sha256}`\n\n")
+          ' "$RELEASE_APK" "$APKSIGNER" "$AAPT2"
 
       - name: Upload Debug APK
         if: ${{ success() && (github.event.inputs.build_type == 'both' || github.event.inputs.build_type == 'debug' || github.event_name != 'workflow_dispatch') }}
@@ -392,6 +477,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Bondly-Release-APK
-          path: app/build/outputs/apk/release/*.apk
-          if-no-files-found: warn
+          path: |
+            app/build/outputs/apk/release/*.apk
+            release-signing-fingerprints.txt
+          if-no-files-found: error
           retention-days: 14

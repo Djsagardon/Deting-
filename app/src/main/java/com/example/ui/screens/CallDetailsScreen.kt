@@ -187,7 +187,7 @@ fun CallDetailsScreen(
                     val call = callSession!!
                     val isOutgoing = call.callerUid == currentUserId
                     val partnerUid = if (isOutgoing) call.receiverUid else call.callerUid
-                    val partnerName = (if (isOutgoing) call.receiverName else call.callerName).ifBlank { "Bondly Member" }
+                    val partnerName = (if (isOutgoing) call.receiverName else call.callerName).ifBlank { "Mini Match Member" }
                     val partnerPhoto = if (isOutgoing) call.receiverPhotoUrl else call.callerPhotoUrl
                     val isVideo = call.callType.equals("video", ignoreCase = true)
 

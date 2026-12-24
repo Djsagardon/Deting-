@@ -385,7 +385,7 @@ fun NotificationsScreen(
                         }
                         Spacer(modifier = Modifier.height(14.dp))
                         Text(
-                            text = announcement.title.ifBlank { "Official Bondly Announcement" },
+                            text = announcement.title.ifBlank { "Official Mini Match Announcement" },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                             color = palette.textPrimary,
@@ -501,7 +501,7 @@ private fun NotificationCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = item.title.ifBlank { "Bondly Notification" },
+                            text = item.title.ifBlank { "Mini Match Notification" },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = if (!item.isRead) FontWeight.Bold else FontWeight.SemiBold,
                             color = if (item.type == "admin_announcement") BondlyGold else palette.textPrimary

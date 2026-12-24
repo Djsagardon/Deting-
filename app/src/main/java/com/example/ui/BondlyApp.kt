@@ -6,8 +6,11 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.outlined.Chat
@@ -22,8 +25,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -31,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.NotificationPayload
+import com.example.R
 import com.example.data.model.CallSession
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
@@ -100,12 +106,33 @@ fun BondlyApp(
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = palette.brandPrimary, strokeWidth = 3.dp)
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(88.dp)
+                            .clip(RoundedCornerShape(24.dp))
+                            .border(2.dp, BondlyGradient, RoundedCornerShape(24.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.img_mini_match_icon),
+                            contentDescription = "Mini Match Logo",
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
                     Text(
-                        text = "Connecting to Bondly...",
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = "Mini Match",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.ExtraBold,
                         color = palette.textPrimary
+                    )
+                    Spacer(modifier = Modifier.height(20.dp))
+                    CircularProgressIndicator(color = palette.brandPrimary, strokeWidth = 3.dp)
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Connecting to Mini Match...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textMuted
                     )
                 }
             }
@@ -144,7 +171,7 @@ fun BondlyApp(
                 ) {
                     Icon(Icons.Filled.Warning, contentDescription = null, tint = ErrorRed, modifier = Modifier.size(48.dp))
                     Text(
-                        text = "Could not connect to Bondly",
+                        text = "Could not connect to Mini Match",
                         style = MaterialTheme.typography.titleMedium,
                         color = palette.textPrimary,
                         fontWeight = FontWeight.Bold
@@ -714,7 +741,7 @@ private fun AuthenticatedAppContent(
                 if (!progression.isVideoCallAllowed) {
                     Toast.makeText(
                         context,
-                        "Video Calling unlocks at Level 3 (Trusted): 30+ days on Bondly and 15 active days.",
+                        "Video Calling unlocks at Level 3 (Trusted): 30+ days on Mini Match and 15 active days.",
                         Toast.LENGTH_LONG
                     ).show()
                     return
@@ -723,7 +750,7 @@ private fun AuthenticatedAppContent(
                 if (!progression.isVoiceCallAllowed) {
                     Toast.makeText(
                         context,
-                        "Voice Calling unlocks at Level 2 (Member): 7+ days on Bondly and 5 active days.",
+                        "Voice Calling unlocks at Level 2 (Member): 7+ days on Mini Match and 5 active days.",
                         Toast.LENGTH_LONG
                     ).show()
                     return

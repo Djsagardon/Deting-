@@ -124,7 +124,7 @@ object DobValidator {
         )
 
         if (exactAge < MIN_AGE_YEARS) {
-            return DobValidationResult.Invalid("You must be at least $MIN_AGE_YEARS years old to use Bondly.")
+            return DobValidationResult.Invalid("You must be at least $MIN_AGE_YEARS years old to use Mini Match.")
         }
         if (exactAge > MAX_AGE_YEARS) {
             return DobValidationResult.Invalid("Please enter a valid date of birth.")

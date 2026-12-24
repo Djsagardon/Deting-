@@ -35,10 +35,10 @@ object ContactSharingFilter {
         }
         if (userLevel < 2) {
             if (PHONE_PATTERN.matcher(text).find()) {
-                return CheckResult(true, "Sharing mobile numbers is unlocked at Level 2. Keep conversations on Bondly for your safety!")
+                return CheckResult(true, "Sharing mobile numbers is unlocked at Level 2. Keep conversations on Mini Match for your safety!")
             }
             if (INSTA_PATTERN.matcher(text).find()) {
-                return CheckResult(true, "Sharing external handles requires Level 2. Bondly protects your privacy until trust is built.")
+                return CheckResult(true, "Sharing external handles requires Level 2. Mini Match protects your privacy until trust is built.")
             }
         }
         return CheckResult(false)
@@ -58,7 +58,7 @@ object UserLevelManager {
         LevelInfo(2, "Verified Bond", "Unlock voice/video calling & contact sharing", 3),
         LevelInfo(3, "Active Connector", "Priority in discovery & daily match boost", 7),
         LevelInfo(4, "Trusted Companion", "Unlimited daily likes & profile badge", 14),
-        LevelInfo(5, "Bondly Star", "VIP badge, premium discovery & all perks", 30)
+        LevelInfo(5, "Mini Match Star", "VIP badge, premium discovery & all perks", 30)
     )
 
     data class ProgressionStatus(
@@ -73,7 +73,7 @@ object UserLevelManager {
         if (profile.isAdmin) {
             return ProgressionStatus(
                 currentLevel = 5,
-                currentLevelName = "Level 5 · Bondly Exclusive Account",
+                currentLevelName = "Level 5 · Mini Match Exclusive Account",
                 overallProgressFraction = 1f,
                 isVoiceCallAllowed = true,
                 isVideoCallAllowed = true
@@ -85,7 +85,7 @@ object UserLevelManager {
             2 -> "Level 2 · Verified Member"
             3 -> "Level 3 · Trusted Connector"
             4 -> "Level 4 · Companion"
-            else -> "Level 5 · Bondly Star"
+            else -> "Level 5 · Mini Match Star"
         }
         val progress = (profile.activeDaysCount / 15f).coerceIn(0.1f, 1f)
         return ProgressionStatus(

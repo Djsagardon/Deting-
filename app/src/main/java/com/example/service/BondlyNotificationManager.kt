@@ -58,7 +58,7 @@ object BondlyNotificationManager {
                 "Incoming Calls",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Urgent incoming voice and video calls on Bondly"
+                description = "Urgent incoming voice and video calls on Mini Match"
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0L, 800L, 600L, 800L, 600L)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
@@ -99,7 +99,7 @@ object BondlyNotificationManager {
                 "General & Community Updates",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Official Bondly announcements and account notifications"
+                description = "Official Mini Match announcements and account notifications"
                 enableVibration(true)
             }
 
@@ -182,7 +182,7 @@ object BondlyNotificationManager {
             }
 
             val safeType = type.trim().ifBlank { "system" }
-            val safeTitle = title.trim().ifBlank { "Bondly" }
+            val safeTitle = title.trim().ifBlank { "Mini Match" }
             val safeMessage = message.trim().ifBlank { "You have a new notification." }
             val safeTargetId = targetId.trim()
             val safeSenderName = senderName.trim()

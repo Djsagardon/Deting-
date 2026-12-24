@@ -173,17 +173,17 @@ class MajorUpdateUnitTest {
     fun shareMessageFormatter_includesDownloadLinkOnlyWhenValidHttpUrl() {
         val withoutLink = ShareMessageFormatter.formatMemberIdInvite("BD123456", "")
         assertTrue(withoutLink.contains("BD123456"))
-        assertFalse(withoutLink.contains("Download Bondly:"))
+        assertFalse(withoutLink.contains("Download Mini Match:"))
 
         val invalidLink = ShareMessageFormatter.formatMemberIdInvite("BD123456", "ftp://invalid.example")
-        assertFalse(invalidLink.contains("Download Bondly:"))
+        assertFalse(invalidLink.contains("Download Mini Match:"))
 
         val withValidLink = ShareMessageFormatter.formatMemberIdInvite(
             "BD123456",
             "https://play.google.com/store/apps/details?id=com.dating.bondly.app"
         )
         assertTrue(withValidLink.contains("BD123456"))
-        assertTrue(withValidLink.contains("Download Bondly: https://play.google.com/store/apps/details?id=com.dating.bondly.app"))
+        assertTrue(withValidLink.contains("Download Mini Match: https://play.google.com/store/apps/details?id=com.dating.bondly.app"))
 
         assertTrue(AppLinksConfig.isValidHttpUrl("https://bondly.example"))
         assertTrue(AppLinksConfig.isValidHttpUrl("http://bondly.example"))

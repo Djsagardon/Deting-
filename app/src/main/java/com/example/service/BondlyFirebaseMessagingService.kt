@@ -134,7 +134,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
 
         val title = data["title"]?.takeIf { it.isNotBlank() }
             ?: notification?.title?.takeIf { it.isNotBlank() }
-            ?: "Bondly"
+            ?: "Mini Match"
         val body = data["body"]?.takeIf { it.isNotBlank() }
             ?: data["message"]?.takeIf { it.isNotBlank() }
             ?: notification?.body?.takeIf { it.isNotBlank() }

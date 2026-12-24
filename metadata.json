@@ -1,6 +1,6 @@
 {
-  "name": "Bondly",
-  "description": "Bondly - Modern dating and social connection Android app",
+  "name": "Mini Match",
+  "description": "Mini Match - Modern dating and social connection Android app",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

@@ -14,15 +14,15 @@ object ShareMessageFormatter {
         val cleanUrl = downloadUrl.trim().takeIf { AppLinksConfig.isValidHttpUrl(it) }.orEmpty()
 
         return buildString {
-            append("Join me on Bondly!\n\n")
+            append("Join me on Mini Match!\n\n")
             if (cleanId.isNotEmpty()) {
-                append("My Bondly Member ID: ")
+                append("My Mini Match Member ID: ")
                 append(cleanId)
                 append("\n")
             }
             append("Connect with me directly using Search by Member ID inside the app.")
             if (cleanUrl.isNotEmpty()) {
-                append("\n\nDownload Bondly: ")
+                append("\n\nDownload Mini Match: ")
                 append(cleanUrl)
             }
         }

@@ -137,9 +137,9 @@ class FourUpdatesRegressionTest {
     @Test
     fun testD_WelcomeNotificationDeterministicIdAndExactCopy() {
         assertEquals("welcome_user123", NotificationExpirationPolicy.welcomeNotificationId("user123"))
-        assertEquals("Welcome to Bondly!", NotificationExpirationPolicy.WELCOME_TITLE)
+        assertEquals("Welcome to Mini Match!", NotificationExpirationPolicy.WELCOME_TITLE)
         assertEquals(
-            "Welcome to Bondly! Your journey starts here. Complete your profile and discover new connections.",
+            "Welcome to Mini Match! Your journey starts here. Complete your profile and discover new connections.",
             NotificationExpirationPolicy.WELCOME_MESSAGE
         )
         assertEquals("welcome", NotificationExpirationPolicy.WELCOME_TYPE)
