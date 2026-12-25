@@ -8,10 +8,12 @@ rules_version = '2';
 // Security Guarantees:
 // 1. Default-deny catch-all at root — every collection must be explicitly matched.
 // 2. Zero-trust authentication — no unauthenticated reads or writes anywhere.
-// 3. Trusted admin verification — NEVER trusts client-writable /users/{uid}.role.
-//    Verifies Firebase Auth custom claims (role == 'admin' or admin == true),
-//    verified primary admin email (email_verified == true), or server-managed
-//    /admins/{uid} allowlist document (locked from all client writes).
+// 3. Trusted admin RBAC verification — NEVER trusts client-writable /users/{uid}.role
+//    and NEVER relies on hardcoded email addresses.
+//    Verifies Firebase Auth custom claims (role in ['super_admin','admin','moderator',
+//    'finance_admin','analyst'] or admin == true) OR server/console-managed
+//    /admins/{uid} allowlist document where active is missing or true (revoking
+//    access immediately when active == false).
 // 4. Mutual match enforcement — normal users cannot fabricate matches, send chat
 //    messages, initiate calls, or forge match/call/chat notifications without
 //    verified mutual interest / confirmed match and no active block.
@@ -41,18 +43,72 @@ service cloud.firestore {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
+    // Trusted RBAC role helpers (Spark & Blaze compatible — zero email-only bypass).
+    // Valid roles: 'super_admin' (or legacy 'admin'), 'moderator', 'finance_admin', 'analyst'.
+    // Note: Clients can NEVER write custom claims or /admins/{uid}.
+    function hasActiveAdminDoc() {
+      let adminPath = /databases/$(database)/documents/admins/$(request.auth.uid);
+      return isAuthenticated() &&
+        exists(adminPath) &&
+        get(adminPath).data.get('active', true) == true;
+    }
+
+    function activeAdminDocRole() {
+      let role = get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', 'super_admin');
+      return role == null
+        ? 'super_admin'
+        : (role in ['super_admin', 'admin', 'moderator', 'finance_admin', 'analyst'] ? role : '');
+    }
+
+    function tokenAdminRole() {
+      let role = request.auth.token.get('role', '');
+      return role in ['super_admin', 'admin', 'moderator', 'finance_admin', 'analyst']
+        ? role
+        : (request.auth.token.get('admin', false) == true ? 'super_admin' : '');
+    }
+
+    function currentAdminRole() {
+      let tRole = tokenAdminRole();
+      return tRole != ''
+        ? tRole
+        : (hasActiveAdminDoc() ? activeAdminDocRole() : '');
+    }
+
+    function hasAnyAdminRole(allowedRoles) {
+      return isAuthenticated() && currentAdminRole() in allowedRoles;
+    }
+
+    function isSuperAdmin() {
+      return hasAnyAdminRole(['super_admin', 'admin']);
+    }
+
+    function isModerator() {
+      return hasAnyAdminRole(['super_admin', 'admin', 'moderator']);
+    }
+
+    function canManageFinance() {
+      return hasAnyAdminRole(['super_admin', 'admin', 'finance_admin']);
+    }
+
+    function canReadFinance() {
+      return hasAnyAdminRole(['super_admin', 'admin', 'finance_admin', 'analyst']);
+    }
+
+    function canReadReports() {
+      return hasAnyAdminRole(['super_admin', 'admin', 'moderator', 'analyst']);
+    }
+
+    function canReadAdminData() {
+      return hasAnyAdminRole(['super_admin', 'admin', 'moderator', 'finance_admin', 'analyst']);
+    }
+
+    function isAnyAdmin() {
+      return canReadAdminData();
+    }
+
+    // Legacy alias — strictly resolves to super_admin/admin only (never widens write access).
     function isAdmin() {
-      return isAuthenticated() && (
-        ('role' in request.auth.token && request.auth.token.role == 'admin') ||
-        ('admin' in request.auth.token && request.auth.token.admin == true) ||
-        (
-          'email' in request.auth.token &&
-          'email_verified' in request.auth.token &&
-          request.auth.token.email_verified == true &&
-          request.auth.token.email in ['ckdbengalhoney@gmail.com']
-        ) ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+      return isSuperAdmin();
     }
 
     function isActiveAccount() {
@@ -439,15 +495,78 @@ service cloud.firestore {
     // =========================================================================
 
     match /admins/{adminUid} {
-      // Strictly server-managed via Firebase Admin SDK / Firebase Console only.
-      // Clients can never read or write the admin allowlist.
-      allow read, write: if false;
+      // Strictly server/console-managed — clients can never write admin roles.
+      // Signed-in users may read ONLY their own entry to verify their assigned role
+      // on Spark plan without requiring Cloud Functions; super_admins may list entries.
+      allow get: if isOwner(adminUid) || isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow write: if false;
     }
 
     match /admin_stats/{statId} {
-      // Aggregated stats are readable only by verified admins and written by backend Functions.
-      allow read: if isAdmin();
+      // Aggregated stats are readable only by active admins and written by backend Functions / Console.
+      allow read: if canReadAdminData();
       allow write: if false;
+    }
+
+    // =========================================================================
+    // 0B. Global App Remote Config & Ad Configuration (Non-Secret Settings Only)
+    // =========================================================================
+    // IMPORTANT: Never store API secrets, service account keys, or private credentials
+    // in /app_config or /ad_config because authenticated app clients may read them.
+
+    function isValidAppConfig(data) {
+      return data is map &&
+        data.keys().size() <= 100 &&
+        optionalBool(data, 'maintenanceMode') &&
+        optionalString(data, 'maintenanceMessage', 1000) &&
+        optionalBool(data, 'forceUpdate') &&
+        optionalIntRange(data, 'minVersionCode', 1, 1000000) &&
+        optionalIntRange(data, 'latestVersionCode', 1, 1000000) &&
+        optionalString(data, 'minVersionName', 40) &&
+        optionalString(data, 'latestVersionName', 40) &&
+        optionalString(data, 'updateUrl', 1000) &&
+        optionalBool(data, 'welcomeBonusEnabled') &&
+        optionalIntRange(data, 'welcomeBonusAmount', 0, 10000) &&
+        optionalBool(data, 'matchRequestDeductionsEnabled') &&
+        optionalBool(data, 'messageDeductionsEnabled') &&
+        optionalBool(data, 'callDeductionsEnabled') &&
+        optionalString(data, 'updatedBy', 128) &&
+        optionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidAdConfig(data) {
+      return data is map &&
+        data.keys().size() <= 100 &&
+        optionalBool(data, 'adsEnabled') &&
+        optionalBool(data, 'testMode') &&
+        optionalBool(data, 'appOpenEnabled') &&
+        optionalBool(data, 'interstitialEnabled') &&
+        optionalBool(data, 'rewardedEnabled') &&
+        optionalBool(data, 'bannerEnabled') &&
+        optionalString(data, 'appId', 128) &&
+        optionalString(data, 'appOpenAdUnitId', 128) &&
+        optionalString(data, 'interstitialAdUnitId', 128) &&
+        optionalString(data, 'rewardedAdUnitId', 128) &&
+        optionalString(data, 'bannerAdUnitId', 128) &&
+        optionalString(data, 'updatedBy', 128) &&
+        optionalTimestamp(data, 'updatedAt');
+    }
+
+    match /app_config/{docId} {
+      // Authenticated users may read non-secret remote config (e.g. 'global');
+      // active admins may read all config documents. Only super_admins may write.
+      allow read: if isAuthenticated() && (docId == 'global' || canReadAdminData());
+      allow create, update: if isSuperAdmin() && isValidId(docId) && isValidAppConfig(incoming());
+      allow delete: if false;
+    }
+
+    match /ad_config/{docId} {
+      // Authenticated users may read non-secret AdMob client config (e.g. 'global');
+      // active admins may read all ad config documents. Only super_admins may write.
+      allow read: if isAuthenticated() && (docId == 'global' || canReadAdminData());
+      allow create, update: if isSuperAdmin() && isValidId(docId) && isValidAdConfig(incoming());
+      allow delete: if false;
     }
 
     // =========================================================================
@@ -537,10 +656,10 @@ service cloud.firestore {
         );
       }
 
-      // Strictly private: only the account owner or verified admins can read /users/{userId}
+      // Strictly private: only the account owner or active admins can read /users/{userId}
       // (contains private mobile number, DOB, FCM tokens).
       // Public discovery & Member ID lookups use /public_profiles and /public_user_index.
-      allow read: if isOwner(userId) || isAdmin();
+      allow read: if isOwner(userId) || canReadAdminData();
 
       // Users can only create their own document; cannot self-assign admin, premium, verified, banned status,
       // or arbitrary unreserved Member IDs.
@@ -562,21 +681,45 @@ service cloud.firestore {
       // Owner can update own profile, online presence (isOnline/lastActiveAt), photos, and fcmTokens.
       // Cannot tamper with role, accountStatus, isPremium, verificationStatus, userId, or an already-assigned Member ID.
       // Suspended/banned users cannot modify their profile document.
-      allow update: if (
+      // Moderators may update ONLY moderation/photo fields on other users' accounts.
+      // Super admins may update any valid profile field on other users' accounts.
+      function canNonOwnerUpdateUser() {
+        let role = currentAdminRole();
+        return role in ['super_admin', 'admin'] || (
+          role == 'moderator' &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'accountStatus',
+            'verificationStatus',
+            'faceVerificationStatus',
+            'faceVerificationReason',
+            'faceVerificationUpdatedAt',
+            'profilePhotoUrls',
+            'primaryPhotoUrl',
+            'primaryPhotoIndex',
+            'totalPhotoCount',
+            'updatedAt'
+          ])
+        );
+      }
+
+      allow update: if resource != null && isAuthenticated() && (
         (
           isOwner(userId) &&
-          resource != null &&
           (!('accountStatus' in existing()) || existing().accountStatus == 'active') &&
           userIdPreserved(incoming(), existing()) &&
           privilegedFieldsProtected(incoming(), existing()) &&
           memberIdImmutableOnceSet(incoming(), existing()) &&
           validMemberIdAssignmentOnUpdate(userId, incoming(), existing()) &&
           isValidUserProfile(incoming(), userId)
-        ) || (!isOwner(userId) && isAdmin() && isValidUserProfile(incoming(), userId))
+        ) || (
+          !isOwner(userId) &&
+          canNonOwnerUpdateUser() &&
+          isValidUserProfile(incoming(), userId)
+        )
       );
 
-      // Only the profile owner or a verified admin can delete the user document.
-      allow delete: if isOwner(userId) || isAdmin();
+      // Only the profile owner or a super admin can delete the user document.
+      allow delete: if isOwner(userId) || isSuperAdmin();
 
       // -----------------------------------------------------------------------
       // Private Account Details Subcollection (Mobile, Verification, Tokens)
@@ -595,7 +738,7 @@ service cloud.firestore {
       // Clients can NEVER decrement, reset, exceed caps, or delete daily_usage.
       // -----------------------------------------------------------------------
       match /daily_usage/{dateKey} {
-        allow read: if isOwner(userId) || isAdmin();
+        allow read: if isOwner(userId) || canReadAdminData();
         allow create: if isOwner(userId) &&
           isActiveAccount() &&
           dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
@@ -687,7 +830,7 @@ service cloud.firestore {
       // Server-Managed Discover Rotation History
       // -----------------------------------------------------------------------
       match /discover_history/{targetUid} {
-        allow read: if isOwner(userId) || isAdmin();
+        allow read: if isOwner(userId) || canReadAdminData();
         allow write: if false;
       }
 
@@ -695,8 +838,8 @@ service cloud.firestore {
       // User In-App Notifications Subcollection
       // -----------------------------------------------------------------------
       match /notifications/{notificationId} {
-        // Strictly private: only the recipient owner or a verified admin can read.
-        allow read: if isOwner(userId) || isAdmin();
+        // Strictly private: only the recipient owner or active admins can read.
+        allow read: if isOwner(userId) || canReadAdminData();
 
         // Notification creation rules:
         // - 'welcome': owner ONLY, once per account at deterministic ID welcome_{userId},
@@ -771,11 +914,11 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'read', 'delivered', 'deliveryStatus', 'readAt', 'deliveredAt', 'actionStatus'
             ])
-          ) || isAdmin()
+          ) || isModerator()
         );
 
-        // Only recipient owner or verified admin can delete notifications.
-        allow delete: if isOwner(userId) || isAdmin();
+        // Only recipient owner or moderator/super admin can delete notifications.
+        allow delete: if isOwner(userId) || isModerator();
       }
     }
 
@@ -841,7 +984,22 @@ service cloud.firestore {
           incoming().userId == existing().userId &&
           publicPrivilegedFieldsProtected() &&
           publicMemberIdImmutableOnceSet()
-        ) || isAdmin()
+        ) ||
+        isSuperAdmin() ||
+        (
+          isModerator() &&
+          resource != null &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'accountStatus',
+            'verificationStatus',
+            'profilePhotoUrls',
+            'primaryPhotoUrl',
+            'primaryPhotoIndex',
+            'photoUrl',
+            'totalPhotoCount',
+            'updatedAt'
+          ])
+        )
       );
 
       allow delete: if isOwner(userId) || isAdmin();
@@ -870,7 +1028,7 @@ service cloud.firestore {
       }
 
       allow get: if isAuthenticated();
-      allow list: if isAdmin();
+      allow list: if canReadAdminData();
 
       // A user can reserve ONE unique Member ID only if:
       // 1) The ID matches ^BD[0-9]{6,8}$ and does not already exist (create-only).
@@ -923,7 +1081,13 @@ service cloud.firestore {
             request.auth.uid == existing().userId &&
             incoming().userId == existing().userId &&
             isActiveAccount()
-          ) || isAdmin()
+          ) ||
+          isSuperAdmin() ||
+          (
+            isModerator() &&
+            incoming().userId == existing().userId &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['photoUrl', 'lastActiveAt'])
+          )
         );
 
       allow delete: if isAuthenticated() && (
@@ -940,7 +1104,7 @@ service cloud.firestore {
       allow read: if isAuthenticated() && (
         resource == null ||
         request.auth.uid == existing().rejectorUid ||
-        isAdmin()
+        canReadAdminData()
       );
 
       allow create: if isValidId(rejectionId) &&
@@ -978,7 +1142,7 @@ service cloud.firestore {
         resource == null ||
         request.auth.uid == existing().senderId ||
         request.auth.uid == existing().receiverId ||
-        isAdmin()
+        canReadAdminData()
       );
 
       allow create: if isValidId(requestId) &&
@@ -1035,7 +1199,7 @@ service cloud.firestore {
         resource == null ||
         request.auth.uid == existing().fromUserId ||
         request.auth.uid == existing().toUserId ||
-        isAdmin()
+        canReadAdminData()
       );
 
       allow create: if isValidId(likeId) &&
@@ -1077,19 +1241,19 @@ service cloud.firestore {
           request.auth.uid == data.user2Id;
       }
 
-      // Strictly private: only match participants or verified admins can read.
+      // Strictly private: only match participants or active admins can read match metadata.
       // Split get vs list so Firestore's query analyzer statically authorizes
       // whereArrayContains("users", uid) queries without tripping on `users is list`.
       allow get: if isAuthenticated() && (
         resource == null ||
         isMatchMemberData(existing()) ||
-        isAdmin()
+        canReadAdminData()
       );
       allow list: if isAuthenticated() && (
         request.auth.uid in resource.data.users ||
         request.auth.uid == resource.data.user1Id ||
         request.auth.uid == resource.data.user2Id ||
-        isAdmin()
+        canReadAdminData()
       );
 
       // Normal users can ONLY create a match when:
@@ -1104,7 +1268,7 @@ service cloud.firestore {
         incoming().user1Id in incoming().users &&
         incoming().user2Id in incoming().users &&
         (
-          isAdmin() ||
+          isSuperAdmin() ||
           (
             isActiveAccount() &&
             (incoming().user1Id == request.auth.uid || incoming().user2Id == request.auth.uid) &&
@@ -1120,7 +1284,7 @@ service cloud.firestore {
       // Participants can ONLY update conversation metadata (lastMessage, timestamps, display snapshots).
       // Participant lists and IDs (user1Id, user2Id, users, id, createdAt) are immutable.
       allow update: if isValidMatch(incoming()) && (
-        isAdmin() ||
+        isModerator() ||
         (
           isActiveAccount() &&
           resource != null &&
@@ -1140,7 +1304,7 @@ service cloud.firestore {
         )
       );
 
-      allow delete: if isAdmin();
+      allow delete: if isModerator();
 
       // -----------------------------------------------------------------------
       // Real-Time Chat Messages Subcollection
@@ -1164,10 +1328,10 @@ service cloud.firestore {
             isBlockedPair(getParentMatch().user1Id, getParentMatch().user2Id);
         }
 
-        // Only confirmed match participants or verified admins can read messages.
-        allow read: if isAuthenticated() && (isParentMatchParticipant() || isAdmin());
+        // Only confirmed match participants or moderators/super admins can read private chat messages.
+        allow read: if isAuthenticated() && (isParentMatchParticipant() || isModerator());
 
-        // Only confirmed, non-blocked match participants (or verified admins) can create messages,
+        // Only confirmed, non-blocked match participants (or super admins) can create messages,
         // and senderId MUST match request.auth.uid (no impersonation).
         allow create: if isValidId(messageId) &&
           isAuthenticated() &&
@@ -1177,7 +1341,7 @@ service cloud.firestore {
           (!('deletedFor' in incoming()) || incoming().deletedFor == null || incoming().deletedFor.size() == 0) &&
           (!('status' in incoming()) || incoming().status == null || incoming().status in ['sending', 'sent']) &&
           (
-            isAdmin() ||
+            isSuperAdmin() ||
             (
               isActiveAccount() &&
               isParentMatchParticipant() &&
@@ -1189,14 +1353,14 @@ service cloud.firestore {
         // 1. Delivery/Seen receipts: recipient ONLY (senderId != auth.uid), status -> delivered/seen.
         // 2. Delete for me: either participant may append ONLY their own UID to deletedFor.
         // 3. Delete for everyone: original sender ONLY, sets deletedForEveryone = true.
-        // 4. Verified admin moderation override.
+        // 4. Moderator/super admin safety override.
         allow update: if isAuthenticated() &&
           resource != null &&
           isValidChatMessage(incoming(), matchId) &&
           incoming().senderId == existing().senderId &&
           incoming().matchId == existing().matchId &&
           (
-            isAdmin() ||
+            isModerator() ||
             (
               isActiveAccount() &&
               isParentMatchParticipant() &&
@@ -1225,8 +1389,8 @@ service cloud.firestore {
             )
           );
 
-        // Hard delete: original sender or verified admin only.
-        allow delete: if isAdmin() || (
+        // Hard delete: original sender or moderator/super admin only.
+        allow delete: if isModerator() || (
           isAuthenticated() &&
           resource != null &&
           isParentMatchParticipant() &&
@@ -1252,11 +1416,11 @@ service cloud.firestore {
         return status in ['ended', 'rejected', 'missed', 'busy', 'timeout', 'failed'];
       }
 
-      // Only caller, receiver, or verified admin can read call records.
+      // Only caller, receiver, or active admins can read call records.
       allow read: if isAuthenticated() && (
         resource == null ||
         isCallParticipantData(existing()) ||
-        isAdmin()
+        canReadAdminData()
       );
 
       // Only active matched user (not blocked) or verified admin can initiate a call.
@@ -1399,7 +1563,7 @@ service cloud.firestore {
         resource == null ||
         request.auth.uid == existing().blockerUid ||
         request.auth.uid == existing().blockedUid ||
-        isAdmin()
+        canReadAdminData()
       );
 
       allow create: if isValidId(blockId) &&
@@ -1445,10 +1609,12 @@ service cloud.firestore {
           ) || isAdmin()
         );
 
-      // Reports are strictly confidential: ONLY verified admins can read, review, update, or dismiss.
-      allow read, delete: if isAdmin();
+      // Reports are strictly confidential: only active moderators/analysts/super admins can read.
+      allow read: if canReadReports();
 
-      allow update: if isAdmin() && isValidReport(incoming());
+      // Only moderators/super admins can update or dismiss reports.
+      allow update: if isModerator() && isValidReport(incoming());
+      allow delete: if isModerator();
     }
 
     // =========================================================================
@@ -1461,13 +1627,13 @@ service cloud.firestore {
         isValidUserSession(incoming()) &&
         (request.auth.uid == incoming().userId || isAdmin());
 
-      allow read: if isAdmin() || (
+      allow read: if canReadAdminData() || (
         isAuthenticated() &&
         resource != null &&
         request.auth.uid == existing().userId
       );
 
-      allow update, delete: if isAdmin();
+      allow update, delete: if isSuperAdmin();
     }
 
     // =========================================================================
@@ -1475,10 +1641,10 @@ service cloud.firestore {
     // =========================================================================
 
     match /admin_audit_logs/{logId} {
-      allow read: if isAdmin();
+      allow read: if canReadAdminData();
 
       allow create: if isValidId(logId) &&
-        isAdmin() &&
+        isAnyAdmin() &&
         isValidAdminAuditLog(incoming()) &&
         incoming().adminUid == request.auth.uid;
 
@@ -1492,7 +1658,7 @@ service cloud.firestore {
 
     match /broadcasts/{broadcastId} {
       // Users can ONLY read published/sent broadcasts intended for 'all' or explicitly targeting their UID.
-      allow read: if isAdmin() || (
+      allow read: if canReadAdminData() || (
         isAuthenticated() &&
         resource != null &&
         (!('status' in existing()) || existing().status in ['published', 'sent']) &&
@@ -1502,19 +1668,19 @@ service cloud.firestore {
         )
       );
 
-      // Strictly restricted to verified admins.
+      // Strictly restricted to super admins.
       allow create: if isValidId(broadcastId) &&
-        isAdmin() &&
+        isSuperAdmin() &&
         isValidBroadcast(incoming()) &&
         incoming().adminUid == request.auth.uid;
 
-      allow update: if isAdmin() && isValidBroadcast(incoming());
+      allow update: if isSuperAdmin() && isValidBroadcast(incoming());
 
-      allow delete: if isAdmin();
+      allow delete: if isSuperAdmin();
     }
 
     match /admin_broadcasts/{broadcastId} {
-      allow read: if isAdmin() || (
+      allow read: if canReadAdminData() || (
         isAuthenticated() &&
         resource != null &&
         (!('status' in existing()) || existing().status in ['published', 'sent']) &&
@@ -1525,13 +1691,13 @@ service cloud.firestore {
       );
 
       allow create: if isValidId(broadcastId) &&
-        isAdmin() &&
+        isSuperAdmin() &&
         isValidBroadcast(incoming()) &&
         incoming().adminUid == request.auth.uid;
 
-      allow update: if isAdmin() && isValidBroadcast(incoming());
+      allow update: if isSuperAdmin() && isValidBroadcast(incoming());
 
-      allow delete: if isAdmin();
+      allow delete: if isSuperAdmin();
     }
 
     // =========================================================================
@@ -1575,14 +1741,45 @@ service cloud.firestore {
         optionalTimestamp(data, 'createdAt');
     }
 
+    function isValidAdminBcoinTransaction(data, userId, txId) {
+      return data.keys().hasOnly([
+          'id', 'userId', 'type', 'amount', 'direction',
+          'reason', 'balanceAfter', 'referenceId',
+          'adminUid', 'adminEmail', 'note', 'createdAt'
+        ]) &&
+        data.id == txId &&
+        data.userId == userId &&
+        data.type in [
+          'welcome_bonus', 'match_request', 'message_sent', 'audio_call', 'video_call', 'future_reward',
+          'admin_credit', 'admin_debit', 'admin_adjustment', 'refund', 'reward'
+        ] &&
+        data.direction in ['credit', 'debit'] &&
+        data.amount is int && data.amount > 0 && data.amount <= 100000 &&
+        data.balanceAfter is int && data.balanceAfter >= 0 &&
+        data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 180 &&
+        optionalString(data, 'referenceId', 128) &&
+        (!('adminUid' in data) || data.adminUid == request.auth.uid) &&
+        optionalString(data, 'adminEmail', 160) &&
+        optionalString(data, 'note', 500) &&
+        optionalTimestamp(data, 'createdAt');
+    }
+
+    // Allows authorized finance admins / analysts / super admins to run
+    // collectionGroup('transactions') queries across wallets in the Admin Panel.
+    // Normal users remain strictly blocked from collectionGroup reads.
+    match /{path=**}/transactions/{txId} {
+      allow read: if canReadFinance();
+    }
+
     match /bcoin_wallets/{userId} {
-      allow read: if isOwner(userId) || isAdmin();
+      allow read: if isOwner(userId) || canReadFinance();
 
       // Wallet creation: normal users can initialize their own wallet EXACTLY ONCE
       // with the 10 Bcoin welcome bonus ONLY after completing their profile, paired
       // atomically with deterministic ledger entry welcome_{userId}.
+      // Finance admins & super admins may initialize wallets with valid accounting invariants.
       allow create: if isValidId(userId) && (
-        (isAdmin() && isValidBcoinWallet(incoming(), userId)) ||
+        (canManageFinance() && isValidBcoinWallet(incoming(), userId)) ||
         (
           isOwner(userId) &&
           isActiveAccount() &&
@@ -1604,8 +1801,9 @@ service cloud.firestore {
       // Wallet updates: normal users can NEVER increase balance, increase totalEarned,
       // replay welcomeBonusClaimed, go negative, or skip creating a matching immutable
       // ledger record. Only exact valid deduction amounts (1, 3, 5) are allowed.
+      // Finance admins & super admins may adjust balances while preserving accounting invariants.
       allow update: if isValidId(userId) && (
-        (isAdmin() && isValidBcoinWallet(incoming(), userId)) ||
+        (canManageFinance() && isValidBcoinWallet(incoming(), userId)) ||
         (
           isOwner(userId) &&
           isActiveAccount() &&
@@ -1628,14 +1826,14 @@ service cloud.firestore {
         )
       );
 
-      // Never allow deleting wallets from clients.
+      // Never allow deleting wallets from clients (even by admins).
       allow delete: if false;
 
       match /transactions/{txId} {
-        allow read: if isOwner(userId) || isAdmin();
+        allow read: if isOwner(userId) || canReadFinance();
 
         allow create: if isValidId(userId) && isValidId(txId) && (
-          (isAdmin() && isValidBcoinTransaction(incoming(), userId, txId)) ||
+          (canManageFinance() && isValidAdminBcoinTransaction(incoming(), userId, txId)) ||
           (
             isOwner(userId) &&
             isActiveAccount() &&

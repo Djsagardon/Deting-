@@ -52,11 +52,22 @@ test("1. Unauthenticated access is denied across all collections", async () => {
   await assertFails(unauthedDb.collection("unknown_collection").doc("x").get());
 });
 
-test("2. Authenticated users are denied access to unknown collections and server-only /admins", async () => {
+test("2. Authenticated users are denied access to unknown collections, /admins writes/lists, and /admin_stats", async () => {
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context.firestore().collection("admins").doc("otherAdmin").set({
+      active: true,
+      role: "super_admin",
+    });
+  });
   const userADb = testEnv.authenticatedContext("userA").firestore();
   await assertFails(userADb.collection("unknown_collection").doc("x").set({ a: 1 }));
   await assertFails(userADb.collection("admins").doc("userA").set({ active: true }));
-  await assertFails(userADb.collection("admins").doc("userA").get());
+  // Owner can get own /admins/{uid} (returns non-existent for regular users) for Spark role discovery
+  const ownAdminSnap = await assertSucceeds(userADb.collection("admins").doc("userA").get());
+  assert.strictEqual(ownAdminSnap.exists, false);
+  // Cannot read other admins or list /admins collection
+  await assertFails(userADb.collection("admins").doc("otherAdmin").get());
+  await assertFails(userADb.collection("admins").get());
   await assertFails(userADb.collection("admin_stats").doc("daily").get());
 });
 
@@ -163,40 +174,46 @@ test("6. User A cannot escalate role, premium, or unban themselves on update", a
   await assertFails(bannedDb.collection("users").doc("bannedUser").update({ bio: "Still active" }));
 });
 
-test("7. Admin email check enforces email_verified == true (blocks unverified email spoofing)", async () => {
-  const spoofedDb = testEnv.authenticatedContext("spoofUid", {
-    email: "ckdbengalhoney@gmail.com",
-    email_verified: false,
-  }).firestore();
-  await assertFails(
-    spoofedDb.collection("broadcasts").doc("b1").set({
-      broadcastId: "b1",
-      adminUid: "spoofUid",
-      title: "Fake",
-      message: "Spoofed",
-      targetAudience: "all",
-    })
-  );
-
-  const verifiedAdminDb = testEnv.authenticatedContext("realAdminUid", {
+test("7. Email-only admin access is denied; only custom claims or active /admins/{uid} docs grant admin access", async () => {
+  // Even a verified email matching the former hardcoded email is DENIED without trusted claim or /admins/{uid}
+  const emailOnlyDb = testEnv.authenticatedContext("emailOnlyUid", {
     email: "ckdbengalhoney@gmail.com",
     email_verified: true,
   }).firestore();
-  await assertSucceeds(
-    verifiedAdminDb.collection("broadcasts").doc("b1").set({
-      broadcastId: "b1",
-      adminUid: "realAdminUid",
-      title: "Official",
-      message: "Verified admin broadcast",
+  await assertFails(
+    emailOnlyDb.collection("broadcasts").doc("b0").set({
+      broadcastId: "b0",
+      adminUid: "emailOnlyUid",
+      title: "Email Only",
+      message: "Should be blocked without /admins doc or custom claim",
       targetAudience: "all",
       status: "published",
     })
   );
 
-  // Server-managed /admins/{uid} allowlist grants admin access even when email_verified is absent
+  // Trusted custom claim (role: "super_admin") grants admin access
+  const claimAdminDb = testEnv.authenticatedContext("claimAdminUid", {
+    role: "super_admin",
+  }).firestore();
+  await assertSucceeds(
+    claimAdminDb.collection("broadcasts").doc("b1").set({
+      broadcastId: "b1",
+      adminUid: "claimAdminUid",
+      title: "Official",
+      message: "Claim-verified super_admin broadcast",
+      targetAudience: "all",
+      status: "published",
+    })
+  );
+
+  // Server/Console-managed active /admins/{uid} allowlist grants admin access (legacy missing role defaults to super_admin)
   await testEnv.withSecurityRulesDisabled(async (context) => {
     await context.firestore().collection("admins").doc("allowlistedAdmin").set({
       active: true,
+    });
+    await context.firestore().collection("admins").doc("revokedAdmin").set({
+      active: false,
+      role: "super_admin",
     });
   });
   const allowlistedDb = testEnv.authenticatedContext("allowlistedAdmin", {
@@ -212,6 +229,22 @@ test("7. Admin email check enforces email_verified == true (blocks unverified em
       status: "published",
     })
   );
+
+  // Revoked /admins/{uid} (active == false) is strictly DENIED
+  const revokedDb = testEnv.authenticatedContext("revokedAdmin").firestore();
+  await assertFails(
+    revokedDb.collection("broadcasts").doc("b3").set({
+      broadcastId: "b3",
+      adminUid: "revokedAdmin",
+      title: "Revoked",
+      message: "Should fail",
+      targetAudience: "all",
+      status: "published",
+    })
+  );
+  await assertFails(revokedDb.collection("admins").get());
+  // Super admin can list /admins
+  await assertSucceeds(allowlistedDb.collection("admins").get());
 });
 
 test("8. Legacy user document without userId/role/accountStatus can be backfilled safely by owner", async () => {
@@ -1559,10 +1592,15 @@ test("33. Atomic batch match acceptance creates canonical match, updates request
 });
 
 test("34. Admin-sent match request accepted via atomic batch connects Admin and User cleanly", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("admins").doc("adminUid").set({
+      active: true,
+      role: "super_admin",
+    });
+  });
   const adminDb = testEnv
     .authenticatedContext("adminUid", {
-      email: "ckdbengalhoney@gmail.com",
-      email_verified: true,
+      email: "admin@bondly.app",
     })
     .firestore();
   const userBDb = testEnv.authenticatedContext("userB").firestore();
@@ -2488,3 +2526,336 @@ test("Bcoin: Valid atomic deductions (1, 3, 5) succeed and invalid/negative/unma
   // Updating ledger entry is denied
   await assertFails(walletRef.collection("transactions").doc("msg_m1").update({ reason: "edited" }));
 });
+
+// =============================================================================
+// Admin Panel RBAC, Global Config, Ad Config & Bcoin Finance Tests
+// =============================================================================
+
+async function seedRbacAdmins() {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("admins").doc("superAdminUid").set({ active: true, role: "super_admin" });
+    await db.collection("admins").doc("modUid").set({ active: true, role: "moderator" });
+    await db.collection("admins").doc("financeUid").set({ active: true, role: "finance_admin" });
+    await db.collection("admins").doc("analystUid").set({ active: true, role: "analyst" });
+    await db.collection("admins").doc("inactiveAdminUid").set({ active: false, role: "super_admin" });
+  });
+}
+
+test("RBAC: app_config/global and ad_config/global enforce super_admin writes and safe authenticated reads", async () => {
+  await seedRbacAdmins();
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("app_config").doc("global").set({
+      maintenanceMode: false,
+      minVersionCode: 2,
+      latestVersionCode: 3,
+      welcomeBonusEnabled: true,
+    });
+    await ctx.firestore().collection("app_config").doc("internal_draft").set({
+      maintenanceMode: true,
+    });
+    await ctx.firestore().collection("ad_config").doc("global").set({
+      adsEnabled: true,
+      testMode: false,
+      appOpenEnabled: true,
+    });
+  });
+
+  const unauthedDb = testEnv.unauthenticatedContext().firestore();
+  const userDb = testEnv.authenticatedContext("normalUser").firestore();
+  const superDb = testEnv.authenticatedContext("superAdminUid").firestore();
+  const modDb = testEnv.authenticatedContext("modUid").firestore();
+  const financeDb = testEnv.authenticatedContext("financeUid").firestore();
+  const analystDb = testEnv.authenticatedContext("analystUid").firestore();
+  const inactiveDb = testEnv.authenticatedContext("inactiveAdminUid").firestore();
+
+  // Unauthenticated denied
+  await assertFails(unauthedDb.collection("app_config").doc("global").get());
+  await assertFails(unauthedDb.collection("ad_config").doc("global").get());
+
+  // Normal authenticated users can read 'global' only, cannot read other config docs, cannot list or write
+  await assertSucceeds(userDb.collection("app_config").doc("global").get());
+  await assertSucceeds(userDb.collection("ad_config").doc("global").get());
+  await assertFails(userDb.collection("app_config").doc("internal_draft").get());
+  await assertFails(userDb.collection("app_config").get());
+  await assertFails(userDb.collection("app_config").doc("global").update({ maintenanceMode: true }));
+  await assertFails(userDb.collection("ad_config").doc("global").update({ adsEnabled: false }));
+
+  // Inactive admin denied non-global reads and writes
+  await assertFails(inactiveDb.collection("app_config").doc("internal_draft").get());
+  await assertFails(inactiveDb.collection("app_config").doc("global").update({ maintenanceMode: true }));
+
+  // Moderator, finance_admin, analyst can read all config docs but CANNOT write
+  for (const db of [modDb, financeDb, analystDb]) {
+    await assertSucceeds(db.collection("app_config").doc("global").get());
+    await assertSucceeds(db.collection("app_config").doc("internal_draft").get());
+    await assertSucceeds(db.collection("ad_config").doc("global").get());
+    await assertFails(db.collection("app_config").doc("global").update({ forceUpdate: true }));
+    await assertFails(db.collection("ad_config").doc("global").update({ adsEnabled: false }));
+  }
+
+  // Super admin can create/update with valid fields, cannot set wrong types, cannot delete
+  await assertSucceeds(
+    superDb.collection("app_config").doc("global").set({
+      maintenanceMode: true,
+      maintenanceMessage: "Scheduled upgrade",
+      forceUpdate: false,
+      minVersionCode: 3,
+      welcomeBonusAmount: 10,
+      customNonSecretFlag: "ok",
+    }, { merge: true })
+  );
+  await assertSucceeds(
+    superDb.collection("ad_config").doc("global").set({
+      adsEnabled: true,
+      appOpenEnabled: true,
+      interstitialEnabled: false,
+      appOpenAdUnitId: "ca-app-pub-123/456",
+    }, { merge: true })
+  );
+  await assertFails(superDb.collection("app_config").doc("global").update({ maintenanceMode: "yes" }));
+  await assertFails(superDb.collection("app_config").doc("global").update({ minVersionCode: 0 }));
+  await assertFails(superDb.collection("ad_config").doc("global").update({ adsEnabled: 1 }));
+  await assertFails(superDb.collection("app_config").doc("global").delete());
+  await assertFails(superDb.collection("ad_config").doc("global").delete());
+});
+
+test("RBAC: Bcoin wallets, collectionGroup('transactions'), and admin adjustments enforce finance permissions", async () => {
+  await seedRbacAdmins();
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("bcoin_wallets").doc("alice").set({
+      userId: "alice",
+      balance: 10,
+      totalEarned: 10,
+      totalSpent: 0,
+      welcomeBonusClaimed: true,
+      lastTxId: "welcome_alice",
+    });
+    await db.collection("bcoin_wallets").doc("alice").collection("transactions").doc("welcome_alice").set({
+      id: "welcome_alice",
+      userId: "alice",
+      type: "welcome_bonus",
+      amount: 10,
+      direction: "credit",
+      reason: "Welcome bonus",
+      balanceAfter: 10,
+    });
+    await db.collection("bcoin_wallets").doc("bob").set({
+      userId: "bob",
+      balance: 5,
+      totalEarned: 10,
+      totalSpent: 5,
+      welcomeBonusClaimed: true,
+      lastTxId: "call_1",
+    });
+    await db.collection("bcoin_wallets").doc("bob").collection("transactions").doc("call_1").set({
+      id: "call_1",
+      userId: "bob",
+      type: "video_call",
+      amount: 5,
+      direction: "debit",
+      reason: "Video call",
+      balanceAfter: 5,
+    });
+  });
+
+  const aliceDb = testEnv.authenticatedContext("alice").firestore();
+  const modDb = testEnv.authenticatedContext("modUid").firestore();
+  const financeDb = testEnv.authenticatedContext("financeUid").firestore();
+  const analystDb = testEnv.authenticatedContext("analystUid").firestore();
+  const superDb = testEnv.authenticatedContext("superAdminUid").firestore();
+
+  // Normal user denied other wallet, wallet list, and collectionGroup('transactions')
+  await assertFails(aliceDb.collection("bcoin_wallets").doc("bob").get());
+  await assertFails(aliceDb.collection("bcoin_wallets").get());
+  await assertFails(aliceDb.collectionGroup("transactions").get());
+
+  // Moderator CANNOT read or modify Bcoin wallets or transaction ledger
+  await assertFails(modDb.collection("bcoin_wallets").doc("alice").get());
+  await assertFails(modDb.collection("bcoin_wallets").get());
+  await assertFails(modDb.collectionGroup("transactions").get());
+  await assertFails(modDb.collection("bcoin_wallets").doc("alice").update({ balance: 20, totalEarned: 20 }));
+
+  // Analyst can read wallets & collectionGroup('transactions') but CANNOT mutate
+  const analystWallets = await assertSucceeds(analystDb.collection("bcoin_wallets").get());
+  assert.strictEqual(analystWallets.size, 2);
+  const analystTxs = await assertSucceeds(analystDb.collectionGroup("transactions").get());
+  assert.strictEqual(analystTxs.size, 2);
+  await assertFails(analystDb.collection("bcoin_wallets").doc("alice").update({ balance: 20, totalEarned: 20 }));
+
+  // Finance admin can read all wallets & collectionGroup('transactions') and apply atomic admin_credit
+  const finTxs = await assertSucceeds(financeDb.collectionGroup("transactions").get());
+  assert.strictEqual(finTxs.size, 2);
+
+  const creditBatch = financeDb.batch();
+  creditBatch.update(financeDb.collection("bcoin_wallets").doc("alice"), {
+    balance: 1010,
+    totalEarned: 1010,
+    lastTxId: "adj_credit_1",
+  });
+  creditBatch.set(
+    financeDb.collection("bcoin_wallets").doc("alice").collection("transactions").doc("adj_credit_1"),
+    {
+      id: "adj_credit_1",
+      userId: "alice",
+      type: "admin_credit",
+      amount: 1000,
+      direction: "credit",
+      reason: "Customer support compensation",
+      balanceAfter: 1010,
+      adminUid: "financeUid",
+      note: "Ticket #101",
+    }
+  );
+  await assertSucceeds(creditBatch.commit());
+
+  // Finance admin CANNOT violate accounting invariant (balance != totalEarned - totalSpent)
+  await assertFails(
+    financeDb.collection("bcoin_wallets").doc("alice").update({
+      balance: 9999,
+      totalEarned: 1010,
+    })
+  );
+
+  // Finance admin CANNOT spoof another admin's adminUid in ledger
+  await assertFails(
+    financeDb.collection("bcoin_wallets").doc("alice").collection("transactions").doc("spoof_tx").set({
+      id: "spoof_tx",
+      userId: "alice",
+      type: "admin_credit",
+      amount: 50,
+      direction: "credit",
+      reason: "Spoof",
+      balanceAfter: 1060,
+      adminUid: "superAdminUid",
+    })
+  );
+
+  // Wallet delete and ledger update/delete are strictly DENIED even for super_admin
+  await assertFails(superDb.collection("bcoin_wallets").doc("alice").delete());
+  await assertFails(
+    superDb.collection("bcoin_wallets").doc("alice").collection("transactions").doc("adj_credit_1").update({ reason: "tampered" })
+  );
+  await assertFails(
+    superDb.collection("bcoin_wallets").doc("alice").collection("transactions").doc("adj_credit_1").delete()
+  );
+});
+
+test("RBAC: Role isolation across moderator, finance_admin, analyst, and super_admin", async () => {
+  await seedRbacAdmins();
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("users").doc("target").set({
+      userId: "target",
+      displayName: "Target User",
+      role: "user",
+      accountStatus: "active",
+      verificationStatus: "pending",
+      profilePhotoUrls: ["https://i.ibb.co/a.jpg"],
+      totalPhotoCount: 1,
+    });
+    await db.collection("users").doc("target").collection("private").doc("contact").set({
+      userId: "target",
+      maskedMobileNumber: "9876543210",
+    });
+    await db.collection("public_profiles").doc("target").set({
+      userId: "target",
+      displayName: "Target User",
+      accountStatus: "active",
+      verificationStatus: "pending",
+      profilePhotoUrls: ["https://i.ibb.co/a.jpg"],
+      totalPhotoCount: 1,
+    });
+    await db.collection("public_user_index").doc("BD123456").set({
+      memberId: "BD123456",
+      publicUserId: "BD123456",
+      userId: "target",
+      displayName: "Target User",
+      photoUrl: "https://i.ibb.co/a.jpg",
+    });
+    await db.collection("matches").doc("target_other").set({
+      id: "target_other",
+      user1Id: "target",
+      user2Id: "other",
+      users: ["target", "other"],
+      lastMessage: "Hi",
+    });
+    await db.collection("matches").doc("target_other").collection("messages").doc("m1").set({
+      id: "m1",
+      matchId: "target_other",
+      senderId: "target",
+      text: "Hello there",
+      status: "sent",
+    });
+    await db.collection("reports").doc("rep1").set({
+      id: "rep1",
+      reporterUid: "other",
+      reportedUid: "target",
+      reason: "Spam",
+      status: "pending",
+    });
+  });
+
+  const modDb = testEnv.authenticatedContext("modUid").firestore();
+  const financeDb = testEnv.authenticatedContext("financeUid").firestore();
+  const analystDb = testEnv.authenticatedContext("analystUid").firestore();
+  const superDb = testEnv.authenticatedContext("superAdminUid").firestore();
+
+  // Moderator can moderate status, verification, photos, reports, and read/delete matches/messages
+  await assertSucceeds(modDb.collection("users").doc("target").update({
+    accountStatus: "suspended",
+    verificationStatus: "rejected",
+    profilePhotoUrls: [],
+    totalPhotoCount: 0,
+  }));
+  await assertSucceeds(modDb.collection("public_profiles").doc("target").update({
+    accountStatus: "suspended",
+    verificationStatus: "rejected",
+    profilePhotoUrls: [],
+    totalPhotoCount: 0,
+  }));
+  await assertSucceeds(modDb.collection("public_user_index").doc("BD123456").update({ photoUrl: "" }));
+  await assertSucceeds(modDb.collection("reports").doc("rep1").update({ status: "resolved", adminNotes: "Actioned" }));
+  await assertSucceeds(modDb.collection("matches").doc("target_other").collection("messages").doc("m1").get());
+
+  // Moderator CANNOT change user role, read private contact data, delete users, or send broadcasts
+  await assertFails(modDb.collection("users").doc("target").update({ role: "admin" }));
+  await assertFails(modDb.collection("users").doc("target").collection("private").doc("contact").get());
+  await assertFails(modDb.collection("users").doc("target").delete());
+  await assertFails(modDb.collection("broadcasts").doc("b_mod").set({
+    broadcastId: "b_mod",
+    adminUid: "modUid",
+    title: "Nope",
+    message: "Blocked",
+    targetAudience: "all",
+  }));
+
+  // Finance admin CANNOT read private chats, reports, or users/private
+  await assertFails(financeDb.collection("matches").doc("target_other").collection("messages").doc("m1").get());
+  await assertFails(financeDb.collection("reports").doc("rep1").get());
+  await assertFails(financeDb.collection("users").doc("target").collection("private").doc("contact").get());
+
+  // Analyst is read-only for reports & matches, denied private chats & mutations, allowed own audit log append
+  await assertSucceeds(analystDb.collection("reports").doc("rep1").get());
+  await assertSucceeds(analystDb.collection("matches").doc("target_other").get());
+  await assertFails(analystDb.collection("matches").doc("target_other").collection("messages").doc("m1").get());
+  await assertFails(analystDb.collection("reports").doc("rep1").update({ status: "dismissed" }));
+  await assertSucceeds(analystDb.collection("admin_audit_logs").doc("log_analyst").set({
+    logId: "log_analyst",
+    adminUid: "analystUid",
+    action: "viewed_analytics",
+  }));
+
+  // Non-super_admin cannot list /admins; super_admin can read private contact and list /admins
+  await assertFails(modDb.collection("admins").get());
+  await assertFails(financeDb.collection("admins").get());
+  await assertSucceeds(superDb.collection("admins").get());
+  await assertSucceeds(superDb.collection("users").doc("target").collection("private").doc("contact").get());
+
+  // Each active admin can read ONLY their own /admins/{uid} doc
+  const modOwnDoc = await assertSucceeds(modDb.collection("admins").doc("modUid").get());
+  assert.strictEqual(modOwnDoc.data().role, "moderator");
+  await assertFails(modDb.collection("admins").doc("superAdminUid").get());
+});
+

@@ -325,10 +325,57 @@
       "properties": {
         "uid": { "type": "string" },
         "email": { "type": "string" },
+        "role": {
+          "type": "string",
+          "enum": ["super_admin", "admin", "moderator", "finance_admin", "analyst"],
+          "description": "RBAC role; omitted/null defaults to super_admin for legacy allowlist entries"
+        },
         "active": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["active"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Non-secret global application remote configuration (super_admin writable, authenticated readable for docId 'global')",
+      "type": "object",
+      "properties": {
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string" },
+        "forceUpdate": { "type": "boolean" },
+        "minVersionCode": { "type": "integer" },
+        "latestVersionCode": { "type": "integer" },
+        "minVersionName": { "type": "string" },
+        "latestVersionName": { "type": "string" },
+        "updateUrl": { "type": "string" },
+        "welcomeBonusEnabled": { "type": "boolean" },
+        "welcomeBonusAmount": { "type": "integer" },
+        "matchRequestDeductionsEnabled": { "type": "boolean" },
+        "messageDeductionsEnabled": { "type": "boolean" },
+        "callDeductionsEnabled": { "type": "boolean" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "AdConfig": {
+      "title": "AdConfig",
+      "description": "Non-secret global AdMob configuration (super_admin writable, authenticated readable for docId 'global')",
+      "type": "object",
+      "properties": {
+        "adsEnabled": { "type": "boolean" },
+        "testMode": { "type": "boolean" },
+        "appOpenEnabled": { "type": "boolean" },
+        "interstitialEnabled": { "type": "boolean" },
+        "rewardedEnabled": { "type": "boolean" },
+        "bannerEnabled": { "type": "boolean" },
+        "appId": { "type": "string" },
+        "appOpenAdUnitId": { "type": "string" },
+        "interstitialAdUnitId": { "type": "string" },
+        "rewardedAdUnitId": { "type": "string" },
+        "bannerAdUnitId": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
     },
     "AdminStats": {
       "title": "AdminStats",
@@ -448,13 +495,28 @@
         "userId": { "type": "string" },
         "type": {
           "type": "string",
-          "enum": ["welcome_bonus", "match_request", "message_sent", "audio_call", "video_call", "future_reward"]
+          "enum": [
+            "welcome_bonus",
+            "match_request",
+            "message_sent",
+            "audio_call",
+            "video_call",
+            "future_reward",
+            "admin_credit",
+            "admin_debit",
+            "admin_adjustment",
+            "refund",
+            "reward"
+          ]
         },
         "amount": { "type": "integer" },
         "direction": { "type": "string", "enum": ["credit", "debit"] },
         "reason": { "type": "string" },
         "balanceAfter": { "type": "integer" },
         "referenceId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "note": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "type", "amount", "direction", "reason", "balanceAfter"]
@@ -556,6 +618,14 @@
     "/admin_stats/{statId}": {
       "schema": { "$ref": "#/entities/AdminStats" },
       "description": "Server-managed platform analytics counters"
+    },
+    "/app_config/{docId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Non-secret global remote configuration (authenticated read for 'global', active admin read all, super_admin write)"
+    },
+    "/ad_config/{docId}": {
+      "schema": { "$ref": "#/entities/AdConfig" },
+      "description": "Non-secret global AdMob configuration (authenticated read for 'global', active admin read all, super_admin write)"
     },
     "/bcoin_wallets/{userId}": {
       "schema": { "$ref": "#/entities/BcoinWallet" },
