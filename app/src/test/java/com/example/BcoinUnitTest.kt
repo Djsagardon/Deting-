@@ -109,4 +109,27 @@ class BcoinUnitTest {
         assertTrue(err.message!!.contains("Required: 5 Bcoin"))
         assertTrue(err.message!!.contains("Available: 2 Bcoin"))
     }
+
+    @Test
+    fun errorMappingAndTransactionStates_distinguishPermissionAuthNetworkAndPrecondition() {
+        val permMsg = com.example.data.repository.BcoinRepository.mapFirestoreErrorMessage("PERMISSION_DENIED")
+        assertTrue(permMsg.contains("permission", ignoreCase = true))
+
+        val authMsg = com.example.data.repository.BcoinRepository.mapFirestoreErrorMessage("UNAUTHENTICATED")
+        assertTrue(authMsg.contains("sign", ignoreCase = true))
+
+        val netMsg = com.example.data.repository.BcoinRepository.mapFirestoreErrorMessage("UNAVAILABLE")
+        assertTrue(netMsg.contains("internet", ignoreCase = true))
+
+        val txErr = com.example.data.model.BcoinTransactionsState.Error(
+            message = com.example.data.repository.BcoinRepository.mapFirestoreErrorMessage("PERMISSION_DENIED", isTransactions = true),
+            errorCode = "PERMISSION_DENIED"
+        )
+        assertEquals("PERMISSION_DENIED", txErr.errorCode)
+        assertTrue(txErr.message.contains("Bcoin activity"))
+
+        val walletErr = BcoinWalletState.Error(message = permMsg, errorCode = "PERMISSION_DENIED")
+        assertEquals("PERMISSION_DENIED", walletErr.errorCode)
+        assertEquals(0L, walletErr.displayBalance)
+    }
 }

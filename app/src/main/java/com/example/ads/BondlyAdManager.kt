@@ -14,6 +14,7 @@ import com.google.android.gms.ads.FullScreenContentCallback
 import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
 import com.google.android.gms.ads.RequestConfiguration
+import com.google.android.gms.ads.appopen.AppOpenAd
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
 import com.google.android.gms.ads.rewarded.RewardedAd
@@ -26,17 +27,18 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Reusable, lifecycle-safe Google Mobile Ads manager for Bondly.
+ * Reusable, lifecycle-safe Google Mobile Ads manager for Mini Match.
  *
  * Guarantees:
  * - Mobile Ads SDK is initialized strictly ONCE (with retry only if a prior init threw), on the main UI thread,
  *   and ONLY after UMP consent conditions are satisfied (or test-only non-personalized fallback for Google's sample App ID).
  * - Every `load` and `show` call executes strictly on Android's main UI thread.
- * - Never blocks chat entry, calls, login, or onboarding if ads fail or are unavailable.
+ * - Dedicated App Open Ad format with 4-hour cache freshness and foreground cooldown.
+ * - Never blocks app opening, chat entry, calls, login, or onboarding if ads fail or are unavailable.
  * - Never displays multiple full-screen ads simultaneously.
- * - Applies configurable frequency cap & cooldown to Interstitial Ads.
+ * - Enforces global cooldown after ANY dismissed full-screen ad, plus 2 meaningful actions between Interstitials.
  * - Grants Rewarded Ad rewards strictly inside `onUserEarnedReward`, deduplicated per ad view.
- * - Test Mode reward callbacks are isolated in-memory and NEVER modify production Bcoin balances.
+ * - Production Rewarded Ad credits are NEVER written from the client without server-side verification (SSV).
  * - Comprehensive diagnostic logging without printing secret values.
  */
 object BondlyAdManager {
@@ -45,6 +47,7 @@ object BondlyAdManager {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val isSdkInitStarted = AtomicBoolean(false)
     private val isSdkReady = AtomicBoolean(false)
+    private val isAppOpenLoading = AtomicBoolean(false)
     private val isInterstitialLoading = AtomicBoolean(false)
     private val isRewardedLoading = AtomicBoolean(false)
     private val pendingShowRewarded = AtomicBoolean(false)
@@ -52,13 +55,17 @@ object BondlyAdManager {
     private const val MAX_RETRY_ATTEMPTS = 3
     private val RETRY_DELAYS_MS = longArrayOf(30_000L, 60_000L, 120_000L)
 
+    private val appOpenTracker = AppOpenFrequencyTracker()
     private val frequencyTracker = InterstitialFrequencyTracker()
     private val rewardDeduplicator = RewardCallbackDeduplicator()
 
     @Volatile
+    private var appOpenRetryAttempt = 0
+    @Volatile
     private var interstitialRetryAttempt = 0
     @Volatile
     private var rewardedRetryAttempt = 0
+    private var appOpenRetryRunnable: Runnable? = null
     private var interstitialRetryRunnable: Runnable? = null
     private var rewardedRetryRunnable: Runnable? = null
 
@@ -67,6 +74,11 @@ object BondlyAdManager {
 
     @Volatile
     private var pendingRewardedActivityRef: WeakReference<Activity>? = null
+
+    @Volatile
+    private var loadedAppOpen: AppOpenAd? = null
+    @Volatile
+    private var appOpenLoadTimeMs: Long = 0L
 
     @Volatile
     private var loadedInterstitial: InterstitialAd? = null
@@ -79,6 +91,9 @@ object BondlyAdManager {
 
     private val _isAdCurrentlyShowing = MutableStateFlow(false)
     val isAdCurrentlyShowing: StateFlow<Boolean> = _isAdCurrentlyShowing.asStateFlow()
+
+    private val _appOpenState = MutableStateFlow<AdLoadState>(AdLoadState.Idle)
+    val appOpenState: StateFlow<AdLoadState> = _appOpenState.asStateFlow()
 
     private val _interstitialState = MutableStateFlow<AdLoadState>(AdLoadState.Idle)
     val interstitialState: StateFlow<AdLoadState> = _interstitialState.asStateFlow()
@@ -111,6 +126,11 @@ object BondlyAdManager {
         return builder.build()
     }
 
+    private fun recordAnyFullScreenAdDismissed(nowMs: Long = System.currentTimeMillis()) {
+        appOpenTracker.recordAnyFullScreenAdDismissed(nowMs)
+        frequencyTracker.recordAnyFullScreenAdDismissed(nowMs)
+    }
+
     /**
      * Call from MainActivity.onCreate on every launch.
      * Gathers/updates UMP consent first and initializes Mobile Ads once permitted.
@@ -120,7 +140,7 @@ object BondlyAdManager {
         appContext = ctx
         Log.i(
             TAG,
-            "AdMob startup: testMode=${AdConfig.isTestMode}, officialTestAppId=${AdConfig.isUsingOfficialTestAppId}, validAppId=${AdConfig.isValidAppId(AdConfig.appId)}, validInterstitialUnit=${AdConfig.isValidAdUnitId(AdConfig.interstitialAdUnitId)}, validRewardedUnit=${AdConfig.isValidAdUnitId(AdConfig.rewardedAdUnitId)}."
+            "AdMob startup: testMode=${AdConfig.isTestMode}, officialTestAppId=${AdConfig.isUsingOfficialTestAppId}, validAppId=${AdConfig.isValidAppId(AdConfig.appId)}, validAppOpenUnit=${AdConfig.isValidAdUnitId(AdConfig.appOpenAdUnitId)}, validInterstitialUnit=${AdConfig.isValidAdUnitId(AdConfig.interstitialAdUnitId)}, validRewardedUnit=${AdConfig.isValidAdUnitId(AdConfig.rewardedAdUnitId)}."
         )
         ConsentManager.gatherConsent(activity) { canRequestAds ->
             if (canRequestAds) {
@@ -148,6 +168,7 @@ object BondlyAdManager {
         runOnMain {
             if (!isSdkInitStarted.compareAndSet(false, true)) {
                 if (isSdkReady.get()) {
+                    preloadAppOpenAd(context)
                     preloadInterstitial(context)
                     preloadRewarded(context)
                 } else {
@@ -184,6 +205,7 @@ object BondlyAdManager {
                             TAG,
                             "AdMob SDK initialization completed (testMode=${AdConfig.isTestMode}, adapters=[$adapterSummary])."
                         )
+                        preloadAppOpenAd(context)
                         preloadInterstitial(context)
                         preloadRewarded(context)
                     }
@@ -195,6 +217,208 @@ object BondlyAdManager {
                 Log.e(TAG, "AdMob SDK initialization failed: ${e.message}", e)
             }
         }
+    }
+
+    /**
+     * Preloads a dedicated Google App Open Ad and records load time for 4-hour expiry enforcement.
+     */
+    fun preloadAppOpenAd(context: Context? = appContext) {
+        val ctx = context?.applicationContext ?: appContext ?: return
+        appContext = ctx
+
+        if (!ConsentManager.canRequestAds.value) {
+            Log.d(TAG, "App Open preload skipped: consent not yet satisfied.")
+            return
+        }
+        if (!isSdkReady.get()) {
+            Log.d(TAG, "App Open preload deferred: SDK not initialized yet; ensuring initialization.")
+            initializeMobileAdsOnce(ctx)
+            return
+        }
+
+        val unitId = AdConfig.appOpenAdUnitId
+        if (!AdConfig.isValidAdUnitId(unitId)) {
+            val msg = "Invalid App Open Ad Unit ID format."
+            Log.e(TAG, msg)
+            _appOpenState.value = AdLoadState.Failed(msg)
+            return
+        }
+
+        val nowMs = System.currentTimeMillis()
+        if (loadedAppOpen != null) {
+            if (appOpenTracker.isCacheFresh(appOpenLoadTimeMs, nowMs)) {
+                Log.d(TAG, "App Open preload skipped: fresh ad already loaded and ready.")
+                return
+            } else {
+                Log.i(TAG, "App Open cached ad expired (>4h); discarding and reloading.")
+                loadedAppOpen = null
+                appOpenLoadTimeMs = 0L
+                _appOpenState.value = AdLoadState.Idle
+            }
+        }
+        if (!isAppOpenLoading.compareAndSet(false, true)) {
+            Log.d(TAG, "App Open preload skipped: load already in progress.")
+            return
+        }
+
+        runOnMain {
+            _appOpenState.value = AdLoadState.Loading
+            Log.i(
+                TAG,
+                "App Open ad request started (testMode=${AdConfig.isTestMode}, npa=${ConsentManager.useNonPersonalizedAds.value})."
+            )
+            try {
+                AppOpenAd.load(
+                    ctx,
+                    unitId,
+                    buildAdRequest(),
+                    object : AppOpenAd.AppOpenAdLoadCallback() {
+                        override fun onAdLoaded(ad: AppOpenAd) {
+                            isAppOpenLoading.set(false)
+                            appOpenRetryAttempt = 0
+                            cancelAppOpenRetry()
+                            loadedAppOpen = ad
+                            appOpenLoadTimeMs = System.currentTimeMillis()
+                            _appOpenState.value = AdLoadState.Ready
+                            Log.i(TAG, "App Open ad loaded successfully.")
+                        }
+
+                        override fun onAdFailedToLoad(error: LoadAdError) {
+                            isAppOpenLoading.set(false)
+                            loadedAppOpen = null
+                            appOpenLoadTimeMs = 0L
+                            _appOpenState.value = AdLoadState.Failed(
+                                message = friendlyAdLoadMessage(error.code, error.message),
+                                errorCode = error.code
+                            )
+                            if (isTransientNoFillOrNetwork(error.code)) {
+                                Log.w(
+                                    TAG,
+                                    "App Open ad currently unavailable (code=${error.code}, domain=${error.domain}): ${error.message}"
+                                )
+                                scheduleAppOpenRetry(ctx)
+                            } else {
+                                Log.e(
+                                    TAG,
+                                    "App Open ad failed to load (code=${error.code}, domain=${error.domain}): ${error.message}"
+                                )
+                            }
+                        }
+                    }
+                )
+            } catch (e: Exception) {
+                isAppOpenLoading.set(false)
+                loadedAppOpen = null
+                appOpenLoadTimeMs = 0L
+                _appOpenState.value = AdLoadState.Failed(e.message ?: "Load failed")
+                Log.e(TAG, "App Open ad load threw exception: ${e.message}", e)
+            }
+        }
+    }
+
+    /**
+     * Attempts to show a fresh preloaded App Open Ad at splash completion or foreground return.
+     * NEVER blocks app startup or foreground resume if unavailable, expired, capped, or cooling down.
+     * Guarantees `onProceed` runs strictly once.
+     */
+    fun showAppOpenAdIfEligible(
+        activity: Activity?,
+        isCallActive: Boolean,
+        isImportantFlowActive: Boolean,
+        isForegroundReturn: Boolean,
+        onProceed: () -> Unit = {}
+    ) {
+        val proceedOnce = AtomicBoolean(false)
+        fun safeProceed() {
+            if (proceedOnce.compareAndSet(false, true)) {
+                onProceed()
+            }
+        }
+
+        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+            safeProceed()
+            return
+        }
+        if (!ConsentManager.canRequestAds.value) {
+            safeProceed()
+            return
+        }
+
+        val nowMs = System.currentTimeMillis()
+        val ad = loadedAppOpen
+        if (ad == null || !appOpenTracker.isCacheFresh(appOpenLoadTimeMs, nowMs)) {
+            if (ad != null) {
+                loadedAppOpen = null
+                appOpenLoadTimeMs = 0L
+                _appOpenState.value = AdLoadState.Idle
+            }
+            preloadAppOpenAd(activity.applicationContext)
+            safeProceed()
+            return
+        }
+
+        if (!appOpenTracker.canShow(
+                nowMs = nowMs,
+                loadTimeMs = appOpenLoadTimeMs,
+                isAdShowing = _isAdCurrentlyShowing.value,
+                isCallActive = isCallActive,
+                isImportantFlowActive = isImportantFlowActive,
+                isForegroundReturn = isForegroundReturn
+            )
+        ) {
+            Log.d(
+                TAG,
+                "App Open ad skipped by policy/state (showing=${_isAdCurrentlyShowing.value}, callActive=$isCallActive, importantFlow=$isImportantFlowActive, return=$isForegroundReturn, sessionShown=${appOpenTracker.sessionShownCount()}/${AdConfig.appOpenPolicy.maxPerSession})."
+            )
+            safeProceed()
+            return
+        }
+
+        runOnMain {
+            loadedAppOpen = null
+            appOpenLoadTimeMs = 0L
+            _appOpenState.value = AdLoadState.Idle
+            _isAdCurrentlyShowing.value = true
+
+            ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+                override fun onAdShowedFullScreenContent() {
+                    appOpenTracker.markShown(System.currentTimeMillis())
+                    Log.i(TAG, "App Open ad displayed (sessionCount=${appOpenTracker.sessionShownCount()}).")
+                }
+
+                override fun onAdDismissedFullScreenContent() {
+                    Log.i(TAG, "App Open ad dismissed.")
+                    _isAdCurrentlyShowing.value = false
+                    recordAnyFullScreenAdDismissed()
+                    preloadAppOpenAd(activity.applicationContext)
+                    safeProceed()
+                }
+
+                override fun onAdFailedToShowFullScreenContent(adError: AdError) {
+                    Log.e(TAG, "App Open ad failed to show (code=${adError.code}): ${adError.message}")
+                    _isAdCurrentlyShowing.value = false
+                    preloadAppOpenAd(activity.applicationContext)
+                    safeProceed()
+                }
+            }
+
+            try {
+                ad.show(activity)
+            } catch (e: Exception) {
+                Log.e(TAG, "App Open show exception: ${e.message}", e)
+                _isAdCurrentlyShowing.value = false
+                preloadAppOpenAd(activity.applicationContext)
+                safeProceed()
+            }
+        }
+    }
+
+    fun recordAppBackgrounded() {
+        appOpenTracker.recordBackgrounded(System.currentTimeMillis())
+    }
+
+    fun recordMeaningfulAction() {
+        frequencyTracker.recordMeaningfulAction()
     }
 
     fun preloadInterstitial(context: Context? = appContext) {
@@ -387,7 +611,7 @@ object BondlyAdManager {
                 Log.e(TAG, "Rewarded ad load threw exception: ${e.message}", e)
                 if (wasPendingShow) {
                     _lastRewardFeedback.value = RewardUiFeedback.Unavailable(
-                        "Video ad could not be loaded: ${e.message ?: "Unknown error"}"
+                        "Unable to load a video ad right now. Please try again shortly."
                     )
                 }
             }
@@ -395,9 +619,9 @@ object BondlyAdManager {
     }
 
     /**
-     * Attempts to show a preloaded Interstitial Ad when opening a conversation.
-     * NEVER blocks chat entry: if unavailable, capped, cooling down, or failed, `onProceed` runs immediately.
-     * Guarantees `onProceed` runs strictly once.
+     * Attempts to show a preloaded Interstitial Ad when the user manually opens a conversation.
+     * NEVER blocks chat entry: if unavailable, capped, cooling down, under 2 meaningful actions, or failed,
+     * `onProceed` runs immediately. Guarantees `onProceed` runs strictly once.
      */
     fun showChatOpenInterstitial(
         activity: Activity?,
@@ -434,7 +658,7 @@ object BondlyAdManager {
         ) {
             Log.d(
                 TAG,
-                "Interstitial skipped by policy/state (showing=${_isAdCurrentlyShowing.value}, callActive=$isCallActive, importantFlow=$isImportantFlowActive, sessionShown=${frequencyTracker.sessionShownCount()}/${AdConfig.interstitialPolicy.maxPerSession})."
+                "Interstitial skipped by policy/state (showing=${_isAdCurrentlyShowing.value}, callActive=$isCallActive, importantFlow=$isImportantFlowActive, actions=${frequencyTracker.actionsSinceLastAd()}/${AdConfig.interstitialPolicy.minActionsBetweenAds}, sessionShown=${frequencyTracker.sessionShownCount()}/${AdConfig.interstitialPolicy.maxPerSession})."
             )
             preloadInterstitial(activity.applicationContext)
             safeProceed()
@@ -443,7 +667,7 @@ object BondlyAdManager {
 
         val ad = loadedInterstitial
         if (ad == null) {
-            Log.d(TAG, "Interstitial skipped: no ad loaded yet (state=${_interstitialState.value}); triggering preload for next chat open.")
+            Log.d(TAG, "Interstitial skipped: no ad loaded yet (state=${_interstitialState.value}); triggering preload for next transition.")
             preloadInterstitial(activity.applicationContext)
             safeProceed()
             return
@@ -463,6 +687,7 @@ object BondlyAdManager {
                 override fun onAdDismissedFullScreenContent() {
                     Log.i(TAG, "Interstitial ad dismissed.")
                     _isAdCurrentlyShowing.value = false
+                    recordAnyFullScreenAdDismissed()
                     preloadInterstitial(activity.applicationContext)
                     safeProceed()
                 }
@@ -491,7 +716,7 @@ object BondlyAdManager {
      * If no ad is loaded yet, loads it on demand and automatically shows it once ready
      * (unless the user leaves Bcoin Center first).
      * Grants reward ONLY inside Google's `OnUserEarnedRewardListener` callback, deduplicated per session.
-     * While in Test Mode, rewards are recorded strictly in-memory and NEVER modify real Firestore Bcoin balances.
+     * Production credits require AdMob Server-Side Verification (SSV) and are NEVER written blindly by the client.
      */
     fun showRewardedAd(activity: Activity?) {
         if (_isAdCurrentlyShowing.value) {
@@ -499,16 +724,19 @@ object BondlyAdManager {
             return
         }
         if (activity == null || activity.isFinishing || activity.isDestroyed) {
-            _lastRewardFeedback.value = RewardUiFeedback.Unavailable("Screen is unavailable. Please try again.")
+            _lastRewardFeedback.value = RewardUiFeedback.Unavailable("Unable to open the ad right now. Please try again.")
             return
         }
         appContext = activity.applicationContext
 
         if (!ConsentManager.canRequestAds.value) {
-            Log.w(TAG, "Rewarded ad blocked: privacy consent not satisfied (${ConsentManager.lastConsentError.value ?: "pending"}). Re-checking consent.")
-            _lastRewardFeedback.value = RewardUiFeedback.Unavailable(
-                "Privacy consent is still pending. Please check Settings -> Ad Privacy Options."
-            )
+            Log.w(TAG, "Rewarded ad deferred: privacy consent not satisfied (${ConsentManager.lastConsentError.value ?: "pending"}). Re-checking consent.")
+            val message = if (ConsentManager.isPrivacyOptionsRequired.value) {
+                "Please review your Ad Privacy Options in Settings before watching an ad."
+            } else {
+                "Ads are not ready yet. Please try again in a moment."
+            }
+            _lastRewardFeedback.value = RewardUiFeedback.Unavailable(message)
             ConsentManager.gatherConsent(activity) { allowed ->
                 if (allowed) {
                     initializeMobileAdsOnce(activity.applicationContext)
@@ -551,6 +779,7 @@ object BondlyAdManager {
                 override fun onAdDismissedFullScreenContent() {
                     Log.i(TAG, "Rewarded ad dismissed (rewardEarned=${rewardEarned.get()}).")
                     _isAdCurrentlyShowing.value = false
+                    recordAnyFullScreenAdDismissed()
                     if (!rewardEarned.get()) {
                         _lastRewardFeedback.value = RewardUiFeedback.DismissedIncomplete
                     }
@@ -561,7 +790,7 @@ object BondlyAdManager {
                     Log.e(TAG, "Rewarded ad failed to show (code=${adError.code}): ${adError.message}")
                     _isAdCurrentlyShowing.value = false
                     _lastRewardFeedback.value = RewardUiFeedback.Unavailable(
-                        "Video ad could not be displayed (code ${adError.code}). No reward was granted."
+                        "Unable to display the video ad right now. No reward was earned."
                     )
                     preloadRewarded(activity.applicationContext)
                 }
@@ -580,7 +809,7 @@ object BondlyAdManager {
                         sessionToken = presentationToken,
                         amount = amount,
                         type = type,
-                        sourceLabel = "Google Rewarded Test Ad",
+                        sourceLabel = "Google Rewarded Ad",
                         isSimulated = false
                     )
                 }
@@ -588,7 +817,7 @@ object BondlyAdManager {
                 Log.e(TAG, "Rewarded show exception: ${e.message}", e)
                 _isAdCurrentlyShowing.value = false
                 _lastRewardFeedback.value = RewardUiFeedback.Unavailable(
-                    "Video ad could not be displayed. No reward was granted."
+                    "Unable to display the video ad right now. Please try again."
                 )
                 preloadRewarded(activity.applicationContext)
             }
@@ -598,27 +827,6 @@ object BondlyAdManager {
     fun cancelPendingRewardedShow() {
         pendingShowRewarded.set(false)
         pendingRewardedActivityRef = null
-    }
-
-    /**
-     * Test Mode ONLY helper to verify the reward callback and duplicate-prevention pipeline
-     * without affecting real production Bcoin balances.
-     */
-    fun triggerTestModeRewardCallback(testDuplicate: Boolean = false) {
-        if (!AdConfig.isTestMode) return
-        val token = if (testDuplicate && !lastSimulatedSessionId.isNullOrBlank()) {
-            lastSimulatedSessionId!!
-        } else {
-            UUID.randomUUID().toString().also { lastSimulatedSessionId = it }
-        }
-        Log.i(TAG, "Simulated reward callback triggered (testDuplicate=$testDuplicate).")
-        handleEarnedRewardCallback(
-            sessionToken = token,
-            amount = AdConfig.DEFAULT_TEST_REWARD_AMOUNT,
-            type = AdConfig.DEFAULT_TEST_REWARD_TYPE,
-            sourceLabel = "Simulated Test Callback",
-            isSimulated = true
-        )
     }
 
     private fun handleEarnedRewardCallback(
@@ -651,6 +859,10 @@ object BondlyAdManager {
             Log.i(TAG, "Test Mode reward recorded locally (session=${event.sessionId}); real Firestore Bcoin balance unchanged.")
         } else {
             // Production credits MUST be verified server-side (AdMob SSV) before touching Firestore wallets.
+            _lastRewardFeedback.value = RewardUiFeedback.EarnedPendingVerification(
+                amount = amount,
+                rewardType = type
+            )
             Log.i(TAG, "Production reward callback received; awaiting server-side verification.")
         }
     }
@@ -660,8 +872,10 @@ object BondlyAdManager {
     }
 
     fun recordCallEnded() {
-        frequencyTracker.recordCallEnded(System.currentTimeMillis())
-        Log.d(TAG, "Recorded call end timestamp for post-call interstitial gap protection.")
+        val nowMs = System.currentTimeMillis()
+        frequencyTracker.recordCallEnded(nowMs)
+        appOpenTracker.recordCallEnded(nowMs)
+        Log.d(TAG, "Recorded call end timestamp for post-call ad gap protection.")
     }
 
     private fun isTransientNoFillOrNetwork(errorCode: Int): Boolean =
@@ -673,6 +887,11 @@ object BondlyAdManager {
         else -> fallback?.takeIf { it.isNotBlank() } ?: "Ad unavailable right now. Please try again later."
     }
 
+    private fun cancelAppOpenRetry() {
+        appOpenRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        appOpenRetryRunnable = null
+    }
+
     private fun cancelInterstitialRetry() {
         interstitialRetryRunnable?.let { mainHandler.removeCallbacks(it) }
         interstitialRetryRunnable = null
@@ -681,6 +900,21 @@ object BondlyAdManager {
     private fun cancelRewardedRetry() {
         rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
         rewardedRetryRunnable = null
+    }
+
+    private fun scheduleAppOpenRetry(context: Context) {
+        if (appOpenRetryAttempt >= MAX_RETRY_ATTEMPTS || appOpenRetryRunnable != null) return
+        val delayMs = RETRY_DELAYS_MS[appOpenRetryAttempt.coerceAtMost(RETRY_DELAYS_MS.lastIndex)]
+        appOpenRetryAttempt += 1
+        val runnable = Runnable {
+            appOpenRetryRunnable = null
+            if (loadedAppOpen == null && !isAppOpenLoading.get()) {
+                Log.d(TAG, "Retrying App Open ad preload (attempt $appOpenRetryAttempt/$MAX_RETRY_ATTEMPTS).")
+                preloadAppOpenAd(context)
+            }
+        }
+        appOpenRetryRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
     }
 
     private fun scheduleInterstitialRetry(context: Context) {
@@ -714,11 +948,14 @@ object BondlyAdManager {
     }
 
     fun resetSessionState() {
+        appOpenTracker.resetSession()
         frequencyTracker.resetSession()
         rewardDeduplicator.reset()
         cancelPendingRewardedShow()
+        cancelAppOpenRetry()
         cancelInterstitialRetry()
         cancelRewardedRetry()
+        appOpenRetryAttempt = 0
         interstitialRetryAttempt = 0
         rewardedRetryAttempt = 0
         _lastRewardFeedback.value = null

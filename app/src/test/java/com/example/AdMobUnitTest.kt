@@ -1,6 +1,8 @@
 package com.example
 
 import com.example.ads.AdConfig
+import com.example.ads.AppOpenFrequencyConfig
+import com.example.ads.AppOpenFrequencyTracker
 import com.example.ads.InterstitialFrequencyConfig
 import com.example.ads.InterstitialFrequencyTracker
 import com.example.ads.RewardCallbackDeduplicator
@@ -14,22 +16,33 @@ class AdMobUnitTest {
     @Test
     fun adConfig_usesOfficialGoogleTestIdsByDefault() {
         assertEquals("ca-app-pub-3940256099942544~3347511713", AdConfig.OFFICIAL_TEST_APP_ID)
+        assertEquals("ca-app-pub-3940256099942544/9257395921", AdConfig.OFFICIAL_TEST_APP_OPEN_AD_UNIT_ID)
         assertEquals("ca-app-pub-3940256099942544/1033173712", AdConfig.OFFICIAL_TEST_INTERSTITIAL_AD_UNIT_ID)
         assertEquals("ca-app-pub-3940256099942544/5224354917", AdConfig.OFFICIAL_TEST_REWARDED_AD_UNIT_ID)
         assertTrue(AdConfig.isTestMode)
     }
 
     @Test
-    fun interstitialFrequencyTracker_enforcesCooldownCapAndProtectedStates() {
+    fun interstitialFrequencyTracker_enforcesTwoActionsGlobalGapCooldownCapAndProtectedStates() {
         val cfg = InterstitialFrequencyConfig(
             enabled = true,
             cooldownMs = 120_000L,
+            minGapAfterAnyAdMs = 60_000L,
+            minActionsBetweenAds = 2,
             maxPerSession = 2,
             minGapAfterCallMs = 30_000L
         )
         val tracker = InterstitialFrequencyTracker { cfg }
 
-        // First open allowed when nothing protected is active
+        // Blocked until 2 meaningful user actions have occurred
+        assertFalse(tracker.canShow(nowMs = 100_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
+        tracker.recordMeaningfulAction()
+        assertEquals(1, tracker.actionsSinceLastAd())
+        assertFalse(tracker.canShow(nowMs = 100_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
+        tracker.recordMeaningfulAction()
+        assertEquals(2, tracker.actionsSinceLastAd())
+
+        // Allowed once 2 meaningful actions happened and nothing protected is active
         assertTrue(tracker.canShow(nowMs = 100_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
 
         // Never show simultaneously with another ad, active call, or onboarding/login
@@ -37,26 +50,101 @@ class AdMobUnitTest {
         assertFalse(tracker.canShow(nowMs = 100_000L, isAdShowing = false, isCallActive = true, isImportantFlowActive = false))
         assertFalse(tracker.canShow(nowMs = 100_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = true))
 
-        // After showing once, cooldown blocks immediate repeat
+        // After showing once, action counter resets AND cooldown blocks immediate repeat
         tracker.markShown(100_000L)
         assertEquals(1, tracker.sessionShownCount())
+        assertEquals(0, tracker.actionsSinceLastAd())
+        assertFalse(tracker.canShow(nowMs = 150_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
+        tracker.recordMeaningfulAction()
+        tracker.recordMeaningfulAction()
         assertFalse(tracker.canShow(nowMs = 150_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
         assertTrue(tracker.canShow(nowMs = 220_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
 
+        // Global gap blocks showing immediately after ANY full-screen ad dismissal (e.g. App Open / Rewarded)
+        tracker.recordAnyFullScreenAdDismissed(200_000L)
+        assertFalse(tracker.canShow(nowMs = 240_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
+        assertTrue(tracker.canShow(nowMs = 260_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
+
         // Post-call gap blocks ads immediately after ending a call
-        tracker.recordCallEnded(215_000L)
-        assertFalse(tracker.canShow(nowMs = 230_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
-        assertTrue(tracker.canShow(nowMs = 250_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
+        tracker.recordCallEnded(250_000L)
+        assertFalse(tracker.canShow(nowMs = 270_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
+        assertTrue(tracker.canShow(nowMs = 285_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
 
         // Second show hits maxPerSession cap
-        tracker.markShown(250_000L)
+        tracker.markShown(285_000L)
         assertEquals(2, tracker.sessionShownCount())
+        tracker.recordMeaningfulAction()
+        tracker.recordMeaningfulAction()
         assertFalse(tracker.canShow(nowMs = 999_999L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
 
-        // Reset restores eligibility
+        // Reset restores eligibility (after 2 actions)
         tracker.resetSession()
         assertEquals(0, tracker.sessionShownCount())
+        assertEquals(0, tracker.actionsSinceLastAd())
+        tracker.recordMeaningfulAction()
+        tracker.recordMeaningfulAction()
         assertTrue(tracker.canShow(nowMs = 1_000_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
+    }
+
+    @Test
+    fun appOpenFrequencyTracker_enforcesFreshnessCooldownBackgroundDurationAndGuards() {
+        val cfg = AppOpenFrequencyConfig(
+            enabled = true,
+            cooldownMs = 15 * 60_000L,
+            minGapAfterAnyAdMs = 60_000L,
+            maxPerSession = 2,
+            cacheMaxAgeMs = 4 * 60 * 60_000L,
+            minBackgroundDurationMs = 5_000L
+        )
+        val tracker = AppOpenFrequencyTracker { cfg }
+        val loadTime = 1_000_000L
+
+        // Cache freshness check (4-hour limit)
+        assertTrue(tracker.isCacheFresh(loadTime, loadTime + 1_000L))
+        assertTrue(tracker.isCacheFresh(loadTime, loadTime + (4 * 60 * 60_000L) - 1L))
+        assertFalse(tracker.isCacheFresh(loadTime, loadTime + (4 * 60 * 60_000L)))
+        assertFalse(tracker.isCacheFresh(0L, loadTime))
+
+        // Eligible on cold start with fresh cache
+        assertTrue(
+            tracker.canShow(
+                nowMs = loadTime + 2_000L,
+                loadTimeMs = loadTime,
+                isAdShowing = false,
+                isCallActive = false,
+                isImportantFlowActive = false,
+                isForegroundReturn = false
+            )
+        )
+
+        // Never show over active call, another full-screen ad, or protected flow
+        assertFalse(tracker.canShow(loadTime + 2_000L, loadTime, true, false, false, false))
+        assertFalse(tracker.canShow(loadTime + 2_000L, loadTime, false, true, false, false))
+        assertFalse(tracker.canShow(loadTime + 2_000L, loadTime, false, false, true, false))
+
+        // Expired cache blocked
+        assertFalse(tracker.canShow(loadTime + 5 * 60 * 60_000L, loadTime, false, false, false, false))
+
+        // Mark first App Open ad shown -> cooldown enforced
+        tracker.markShown(loadTime + 2_000L)
+        assertEquals(1, tracker.sessionShownCount())
+        assertFalse(tracker.canShow(loadTime + 60_000L, loadTime, false, false, false, false))
+
+        // Foreground return requires >= 5s in background
+        val afterCooldown = loadTime + 16 * 60_000L
+        tracker.recordBackgrounded(afterCooldown - 2_000L)
+        assertFalse(tracker.canShow(afterCooldown, loadTime, false, false, false, isForegroundReturn = true))
+        tracker.recordBackgrounded(afterCooldown - 10_000L)
+        assertTrue(tracker.canShow(afterCooldown, loadTime, false, false, false, isForegroundReturn = true))
+
+        // Global post-dismissal cooldown blocks App Open right after Interstitial/Rewarded
+        tracker.recordAnyFullScreenAdDismissed(afterCooldown - 30_000L)
+        assertFalse(tracker.canShow(afterCooldown, loadTime, false, false, false, isForegroundReturn = true))
+        assertTrue(tracker.canShow(afterCooldown + 31_000L, loadTime, false, false, false, isForegroundReturn = true))
+
+        // Session cap enforced
+        tracker.markShown(afterCooldown + 31_000L)
+        assertFalse(tracker.canShow(afterCooldown + 2 * 60 * 60_000L, loadTime, false, false, false, false))
     }
 
     @Test
@@ -64,6 +152,8 @@ class AdMobUnitTest {
         val tracker = InterstitialFrequencyTracker {
             InterstitialFrequencyConfig(enabled = false)
         }
+        tracker.recordMeaningfulAction()
+        tracker.recordMeaningfulAction()
         assertFalse(tracker.canShow(nowMs = 100_000L, isAdShowing = false, isCallActive = false, isImportantFlowActive = false))
     }
 
@@ -92,13 +182,14 @@ class AdMobUnitTest {
             AdConfig.sanitizeId("  \"ca-app-pub-3940256099942544~3347511713\"  ")
         )
         assertEquals(
-            "ca-app-pub-3940256099942544/1033173712",
-            AdConfig.sanitizeId("'ca-app-pub-3940256099942544/1033173712'")
+            "ca-app-pub-3940256099942544/9257395921",
+            AdConfig.sanitizeId("'ca-app-pub-3940256099942544/9257395921'")
         )
         assertTrue(AdConfig.isValidAppId("ca-app-pub-3940256099942544~3347511713"))
         assertFalse(AdConfig.isValidAppId("ca-app-pub-3940256099942544/1033173712")) // Ad unit ID must NOT pass as App ID
         assertFalse(AdConfig.isValidAppId(""))
 
+        assertTrue(AdConfig.isValidAdUnitId("ca-app-pub-3940256099942544/9257395921"))
         assertTrue(AdConfig.isValidAdUnitId("ca-app-pub-3940256099942544/1033173712"))
         assertTrue(AdConfig.isValidAdUnitId("ca-app-pub-3940256099942544/5224354917"))
         assertFalse(AdConfig.isValidAdUnitId("ca-app-pub-3940256099942544~3347511713")) // App ID must NOT pass as Ad Unit ID

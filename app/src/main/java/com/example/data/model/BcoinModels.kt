@@ -62,13 +62,19 @@ sealed class BcoinWalletState {
     data object Loading : BcoinWalletState()
     data object NotInitialized : BcoinWalletState()
     data class Ready(val wallet: BcoinWallet) : BcoinWalletState()
-    data class Error(val message: String) : BcoinWalletState()
+    data class Error(val message: String, val errorCode: String? = null) : BcoinWalletState()
 
     val displayBalance: Long
         get() = when (this) {
             is Ready -> wallet.balance
             else -> 0L
         }
+}
+
+sealed class BcoinTransactionsState {
+    data object Loading : BcoinTransactionsState()
+    data class Ready(val transactions: List<BcoinTransaction>) : BcoinTransactionsState()
+    data class Error(val message: String, val errorCode: String? = null) : BcoinTransactionsState()
 }
 
 object BcoinParser {

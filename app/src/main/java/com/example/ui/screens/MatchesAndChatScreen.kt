@@ -133,6 +133,7 @@ fun MatchesAndChatScreen(
     }
 
     val openConversation: (Match) -> Unit = { targetMatch ->
+        BondlyAdManager.recordMeaningfulAction()
         BondlyAdManager.showChatOpenInterstitial(
             activity = context.findActivity(),
             isCallActive = AppLifecycleStateTracker.isOnCallScreen.value,
@@ -141,7 +142,7 @@ fun MatchesAndChatScreen(
         )
     }
 
-    // Open target chat from notifications or PublicProfileScreen (supports BOTH matchId and partnerUid)
+    // Open target chat from notifications or PublicProfileScreen directly without interrupting with an interstitial
     LaunchedEffect(initialPartnerUid, matches, isTrustedAdmin) {
         val target = initialPartnerUid?.trim().orEmpty()
         if (target.isNotEmpty()) {
@@ -150,13 +151,13 @@ fun MatchesAndChatScreen(
             }
             if (existing != null) {
                 onClearInitialPartner()
-                openConversation(existing)
+                selectedMatch = existing
             } else if (isTrustedAdmin && !target.contains("_")) {
                 coroutineScope.launch {
                     val res = repository.getOrCreateAdminMatch(target)
                     res.onSuccess { m ->
                         onClearInitialPartner()
-                        openConversation(m)
+                        selectedMatch = m
                     }
                 }
             }

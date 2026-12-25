@@ -452,6 +452,7 @@ jobs:
       - name: Check AdMob Configuration Status
         env:
           ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+          ADMOB_APP_OPEN_AD_UNIT_ID: ${{ secrets.ADMOB_APP_OPEN_AD_UNIT_ID }}
           ADMOB_INTERSTITIAL_AD_UNIT_ID: ${{ secrets.ADMOB_INTERSTITIAL_AD_UNIT_ID }}
           ADMOB_REWARDED_AD_UNIT_ID: ${{ secrets.ADMOB_REWARDED_AD_UNIT_ID }}
         run: |
@@ -473,6 +474,7 @@ jobs:
                   print(f"{name}: valid custom ID configured from GitHub Secret (value hidden).")
 
           check("ADMOB_APP_ID", r"^ca-app-pub-\d+~\d+$", "ca-app-pub-3940256099942544~3347511713", "ca-app-pub-...~...")
+          check("ADMOB_APP_OPEN_AD_UNIT_ID", r"^ca-app-pub-\d+/\d+$", "ca-app-pub-3940256099942544/9257395921", "ca-app-pub-.../...")
           check("ADMOB_INTERSTITIAL_AD_UNIT_ID", r"^ca-app-pub-\d+/\d+$", "ca-app-pub-3940256099942544/1033173712", "ca-app-pub-.../...")
           check("ADMOB_REWARDED_AD_UNIT_ID", r"^ca-app-pub-\d+/\d+$", "ca-app-pub-3940256099942544/5224354917", "ca-app-pub-.../...")
           '
@@ -482,6 +484,7 @@ jobs:
         env:
           IMGBB_API_KEY: ${{ secrets.IMGBB_API_KEY }}
           ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+          ADMOB_APP_OPEN_AD_UNIT_ID: ${{ secrets.ADMOB_APP_OPEN_AD_UNIT_ID }}
           ADMOB_INTERSTITIAL_AD_UNIT_ID: ${{ secrets.ADMOB_INTERSTITIAL_AD_UNIT_ID }}
           ADMOB_REWARDED_AD_UNIT_ID: ${{ secrets.ADMOB_REWARDED_AD_UNIT_ID }}
         run: ./gradlew assembleDebug --stacktrace
@@ -491,6 +494,7 @@ jobs:
         env:
           IMGBB_API_KEY: ${{ secrets.IMGBB_API_KEY }}
           ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+          ADMOB_APP_OPEN_AD_UNIT_ID: ${{ secrets.ADMOB_APP_OPEN_AD_UNIT_ID }}
           ADMOB_INTERSTITIAL_AD_UNIT_ID: ${{ secrets.ADMOB_INTERSTITIAL_AD_UNIT_ID }}
           ADMOB_REWARDED_AD_UNIT_ID: ${{ secrets.ADMOB_REWARDED_AD_UNIT_ID }}
           RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}

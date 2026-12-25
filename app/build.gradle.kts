@@ -81,6 +81,7 @@ android {
         }
 
         val officialTestAppId = "ca-app-pub-3940256099942544~3347511713"
+        val officialTestAppOpenId = "ca-app-pub-3940256099942544/9257395921"
         val officialTestInterstitialId = "ca-app-pub-3940256099942544/1033173712"
         val officialTestRewardedId = "ca-app-pub-3940256099942544/5224354917"
         val appIdRegex = Regex("""^ca-app-pub-\d+~\d+$""")
@@ -147,6 +148,13 @@ android {
             expectedFormatHint = "ca-app-pub-XXXXXXXXXXXXXXXX~YYYYYYYYYY",
             officialTestId = officialTestAppId
         )
+        val admobAppOpenId = resolveAdMobId(
+            label = "ADMOB_APP_OPEN_AD_UNIT_ID",
+            keys = listOf("ADMOB_APP_OPEN_AD_UNIT_ID", "admobAppOpenAdUnitId"),
+            formatRegex = adUnitIdRegex,
+            expectedFormatHint = "ca-app-pub-XXXXXXXXXXXXXXXX/YYYYYYYYYY",
+            officialTestId = officialTestAppOpenId
+        )
         val admobInterstitialId = resolveAdMobId(
             label = "ADMOB_INTERSTITIAL_AD_UNIT_ID",
             keys = listOf("ADMOB_INTERSTITIAL_AD_UNIT_ID", "admobInterstitialAdUnitId"),
@@ -162,11 +170,13 @@ android {
             officialTestId = officialTestRewardedId
         )
         val isAdMobTestMode = admobAppId == officialTestAppId ||
+            admobAppOpenId == officialTestAppOpenId ||
             admobInterstitialId == officialTestInterstitialId ||
             admobRewardedId == officialTestRewardedId
 
         manifestPlaceholders["ADMOB_APP_ID"] = admobAppId
         buildConfigField("String", "ADMOB_APP_ID", "\"$admobAppId\"")
+        buildConfigField("String", "ADMOB_APP_OPEN_AD_UNIT_ID", "\"$admobAppOpenId\"")
         buildConfigField("String", "ADMOB_INTERSTITIAL_AD_UNIT_ID", "\"$admobInterstitialId\"")
         buildConfigField("String", "ADMOB_REWARDED_AD_UNIT_ID", "\"$admobRewardedId\"")
         buildConfigField("boolean", "ADMOB_TEST_MODE", isAdMobTestMode.toString())

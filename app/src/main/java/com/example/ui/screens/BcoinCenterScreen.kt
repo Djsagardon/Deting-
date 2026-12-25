@@ -27,15 +27,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.ads.AdConfig
-import com.example.ads.AdLoadState
 import com.example.ads.BondlyAdManager
 import com.example.ads.ConsentManager
-import com.example.ads.RewardUiFeedback
-import com.example.ads.TestRewardEvent
 import com.example.ads.findActivity
 import com.example.data.model.BcoinTransaction
 import com.example.data.model.BcoinTransactionType
+import com.example.data.model.BcoinTransactionsState
 import com.example.data.model.BcoinWalletState
 import com.example.data.repository.BcoinRepository
 import com.example.ui.components.BondlyScreenContainer
@@ -62,14 +59,13 @@ fun BcoinCenterScreen(
         bcoinRepository.observeWallet(currentUserId)
     }.collectAsState(initial = BcoinWalletState.Loading)
 
-    val recentTransactions by remember(currentUserId, retryToken) {
-        bcoinRepository.observeTransactions(currentUserId, limitCount = 5L)
-    }.collectAsState(initial = emptyList())
+    val recentTxState by remember(currentUserId, retryToken) {
+        bcoinRepository.observeTransactionsState(currentUserId, limitCount = 5L)
+    }.collectAsState(initial = BcoinTransactionsState.Loading)
 
     val rewardedState by BondlyAdManager.rewardedState.collectAsState()
     val isAdShowing by BondlyAdManager.isAdCurrentlyShowing.collectAsState()
     val rewardFeedback by BondlyAdManager.lastRewardFeedback.collectAsState()
-    val testRewardEvents by BondlyAdManager.testRewardEvents.collectAsState()
     val canRequestAds by ConsentManager.canRequestAds.collectAsState()
     val isAdsSdkReady by BondlyAdManager.isSdkInitialized.collectAsState()
 
@@ -311,47 +307,89 @@ fun BcoinCenterScreen(
                                 }
                             }
 
-                            if (recentTransactions.isEmpty()) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 18.dp, vertical = 20.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Icon(
-                                            imageVector = Icons.Filled.ReceiptLong,
-                                            contentDescription = null,
-                                            tint = palette.textMuted,
-                                            modifier = Modifier.size(30.dp)
-                                        )
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                        Text(
-                                            text = "No transactions yet",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = palette.textPrimary
-                                        )
-                                        Text(
-                                            text = "Your Bcoin credits and spending will appear here.",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = palette.textMuted
+                            when (val txState = recentTxState) {
+                                is BcoinTransactionsState.Loading -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 24.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = palette.brandPrimary,
+                                            strokeWidth = 2.5.dp,
+                                            modifier = Modifier.size(24.dp)
                                         )
                                     }
                                 }
-                            } else {
-                                recentTransactions.forEachIndexed { idx, tx ->
-                                    if (idx > 0) {
-                                        HorizontalDivider(
-                                            color = palette.border.copy(alpha = 0.65f),
-                                            thickness = 0.6.dp,
-                                            modifier = Modifier.padding(horizontal = 18.dp)
+                                is BcoinTransactionsState.Error -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 18.dp, vertical = 18.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = txState.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.textMuted
                                         )
+                                        OutlinedButton(
+                                            onClick = { retryToken++ },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("bcoin_recent_retry_button")
+                                        ) {
+                                            Text("Retry")
+                                        }
                                     }
-                                    BcoinTransactionRow(
-                                        tx = tx,
-                                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
-                                    )
+                                }
+                                is BcoinTransactionsState.Ready -> {
+                                    val recentTransactions = txState.transactions
+                                    if (recentTransactions.isEmpty()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 18.dp, vertical = 20.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.ReceiptLong,
+                                                    contentDescription = null,
+                                                    tint = palette.textMuted,
+                                                    modifier = Modifier.size(30.dp)
+                                                )
+                                                Spacer(modifier = Modifier.height(8.dp))
+                                                Text(
+                                                    text = "No transactions yet",
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = palette.textPrimary
+                                                )
+                                                Text(
+                                                    text = "Your Bcoin credits and spending will appear here.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = palette.textMuted
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        recentTransactions.forEachIndexed { idx, tx ->
+                                            if (idx > 0) {
+                                                HorizontalDivider(
+                                                    color = palette.border.copy(alpha = 0.65f),
+                                                    thickness = 0.6.dp,
+                                                    modifier = Modifier.padding(horizontal = 18.dp)
+                                                )
+                                            }
+                                            BcoinTransactionRow(
+                                                tx = tx,
+                                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -411,27 +449,16 @@ fun BcoinCenterScreen(
                     }
                 }
 
-                // 6. Earning Section — Rewarded Video Test Ads & Upcoming Milestones
+                // 6. Earning Section — Rewarded Video Ads
                 item {
                     BcoinRewardedAdCard(
+                        walletState = walletState,
                         rewardedState = rewardedState,
                         isAdShowing = isAdShowing,
-                        canRequestAds = canRequestAds,
                         rewardFeedback = rewardFeedback,
-                        testRewardEvents = testRewardEvents,
-                        onWatchVideoAd = {
+                        onWatchAd = {
                             BondlyAdManager.clearRewardFeedback()
                             BondlyAdManager.showRewardedAd(context.findActivity())
-                        },
-                        onRetryLoad = {
-                            BondlyAdManager.clearRewardFeedback()
-                            BondlyAdManager.preloadRewarded(context)
-                        },
-                        onSimulateTestCallback = {
-                            BondlyAdManager.triggerTestModeRewardCallback(testDuplicate = false)
-                        },
-                        onSimulateDuplicateCallback = {
-                            BondlyAdManager.triggerTestModeRewardCallback(testDuplicate = true)
                         }
                     )
                 }

@@ -38,6 +38,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.NotificationPayload
 import com.example.R
+import com.example.ads.BondlyAdManager
+import com.example.ads.findActivity
 import com.example.data.model.CallSession
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
@@ -488,6 +490,42 @@ private fun AuthenticatedAppContent(
         )
     }
 
+    // Track cold-start & foreground return for dedicated App Open Ad (non-blocking, never interrupts calls/chat)
+    var hasAttemptedLaunchAppOpen by remember(currentUserId) { mutableStateOf(false) }
+    var wasPreviouslyInForeground by remember(currentUserId) { mutableStateOf(isAppInForeground) }
+    val isAnyCallActive = currentScreen is Screen.Call ||
+        AppLifecycleStateTracker.isOnCallScreen.value ||
+        incomingCall != null ||
+        tappedRingingCall != null
+
+    LaunchedEffect(currentUserId) {
+        if (!hasAttemptedLaunchAppOpen && isAppInForeground) {
+            hasAttemptedLaunchAppOpen = true
+            if (incomingNotification == null) {
+                BondlyAdManager.showAppOpenAdIfEligible(
+                    activity = context.findActivity(),
+                    isCallActive = isAnyCallActive,
+                    isImportantFlowActive = isInActiveChat,
+                    isForegroundReturn = false
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(isAppInForeground) {
+        if (wasPreviouslyInForeground && !isAppInForeground) {
+            BondlyAdManager.recordAppBackgrounded()
+        } else if (!wasPreviouslyInForeground && isAppInForeground) {
+            BondlyAdManager.showAppOpenAdIfEligible(
+                activity = context.findActivity(),
+                isCallActive = isAnyCallActive || incomingNotification?.type?.lowercase() in setOf("call", "voice_call", "video_call"),
+                isImportantFlowActive = isInActiveChat,
+                isForegroundReturn = true
+            )
+        }
+        wasPreviouslyInForeground = isAppInForeground
+    }
+
     DisposableEffect(currentUserId) {
         onDispose {
             AppLifecycleStateTracker.setActiveChat(null)
@@ -883,7 +921,10 @@ private fun AuthenticatedAppContent(
                     ) {
                         NavigationBarItem(
                             selected = selectedTab == 0,
-                            onClick = { sessionUiViewModel.setSelectedTab(0) },
+                            onClick = {
+                                if (selectedTab != 0) BondlyAdManager.recordMeaningfulAction()
+                                sessionUiViewModel.setSelectedTab(0)
+                            },
                             icon = {
                                 Icon(
                                     imageVector = if (selectedTab == 0) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
@@ -907,7 +948,10 @@ private fun AuthenticatedAppContent(
 
                         NavigationBarItem(
                             selected = selectedTab == 1,
-                            onClick = { sessionUiViewModel.setSelectedTab(1) },
+                            onClick = {
+                                if (selectedTab != 1) BondlyAdManager.recordMeaningfulAction()
+                                sessionUiViewModel.setSelectedTab(1)
+                            },
                             icon = {
                                 BadgedBox(
                                     badge = {
@@ -941,7 +985,10 @@ private fun AuthenticatedAppContent(
 
                         NavigationBarItem(
                             selected = selectedTab == 2,
-                            onClick = { sessionUiViewModel.setSelectedTab(2) },
+                            onClick = {
+                                if (selectedTab != 2) BondlyAdManager.recordMeaningfulAction()
+                                sessionUiViewModel.setSelectedTab(2)
+                            },
                             icon = {
                                 BadgedBox(
                                     badge = {
@@ -975,7 +1022,10 @@ private fun AuthenticatedAppContent(
 
                         NavigationBarItem(
                             selected = selectedTab == 3,
-                            onClick = { sessionUiViewModel.setSelectedTab(3) },
+                            onClick = {
+                                if (selectedTab != 3) BondlyAdManager.recordMeaningfulAction()
+                                sessionUiViewModel.setSelectedTab(3)
+                            },
                             icon = {
                                 Icon(
                                     imageVector = if (selectedTab == 3) Icons.Filled.Person else Icons.Outlined.Person,
