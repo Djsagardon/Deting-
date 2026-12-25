@@ -39,6 +39,7 @@ import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.theme.*
 import com.example.util.BcoinPolicy
 import com.google.firebase.Timestamp
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -54,7 +55,10 @@ fun BcoinCenterScreen(
 ) {
     val palette = BondlyTheme.colors
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var retryToken by remember { mutableIntStateOf(0) }
+    var isCreatingWallet by remember { mutableStateOf(false) }
+    var walletInitError by remember { mutableStateOf<String?>(null) }
     val walletState by remember(currentUserId, retryToken) {
         bcoinRepository.observeWallet(currentUserId)
     }.collectAsState(initial = BcoinWalletState.Loading)
@@ -136,7 +140,30 @@ fun BcoinCenterScreen(
                 item {
                     BcoinHeroBalanceCard(
                         walletState = walletState,
-                        onRetry = { retryToken++ }
+                        isCreatingWallet = isCreatingWallet,
+                        walletInitError = walletInitError,
+                        onRetry = {
+                            walletInitError = null
+                            retryToken++
+                        },
+                        onCreateWallet = {
+                            if (!isCreatingWallet) {
+                                isCreatingWallet = true
+                                walletInitError = null
+                                coroutineScope.launch {
+                                    val result = bcoinRepository.ensureWalletInitialized(currentUserId)
+                                    isCreatingWallet = false
+                                    result.onFailure { err ->
+                                        walletInitError = if (err is com.example.util.NoInternetException) {
+                                            "No internet connection. Please connect and try creating your wallet again."
+                                        } else {
+                                            val code = (err as? com.google.firebase.firestore.FirebaseFirestoreException)?.code?.name
+                                            BcoinRepository.mapFirestoreErrorMessage(code, isTransactions = false)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     )
                 }
 
@@ -555,7 +582,10 @@ fun BcoinCenterScreen(
 @Composable
 private fun BcoinHeroBalanceCard(
     walletState: BcoinWalletState,
-    onRetry: () -> Unit
+    isCreatingWallet: Boolean,
+    walletInitError: String?,
+    onRetry: () -> Unit,
+    onCreateWallet: () -> Unit
 ) {
     val palette = BondlyTheme.colors
     Box(
@@ -642,10 +672,38 @@ private fun BcoinHeroBalanceCard(
                         color = TextWhite
                     )
                     Text(
-                        text = "Existing accounts keep their current status. New accounts receive 10 Bcoin once upon completing signup.",
+                        text = "No wallet record found yet. Create your wallet to track your Bcoin balance safely. Existing balances are never reset.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextWhite.copy(alpha = 0.88f)
                     )
+                    if (!walletInitError.isNullOrBlank()) {
+                        Text(
+                            text = walletInitError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextWhite
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onCreateWallet,
+                        enabled = !isCreatingWallet,
+                        border = BorderStroke(1.dp, TextWhite.copy(alpha = 0.85f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = TextWhite),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("bcoin_create_wallet_button")
+                    ) {
+                        if (isCreatingWallet) {
+                            CircularProgressIndicator(
+                                color = TextWhite,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Creating...")
+                        } else {
+                            Text("Create Wallet")
+                        }
+                    }
                 }
                 is BcoinWalletState.Ready -> {
                     Text(

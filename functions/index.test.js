@@ -255,3 +255,17 @@ test("buildCallDataOnlyMulticastMessage produces high-priority data-only FCM pay
   assert.strictEqual(msg.data.callId, "call_abc");
   assert.strictEqual(msg.data.recipientUid, "uid_b");
 });
+
+test("mergeUniqueFcmTokens deduplicates primary and private fallback tokens and ignores blanks", () => {
+  const merged = _helpers.mergeUniqueFcmTokens([" tok_a ", "", "tok_b"], ["tok_b", "tok_c", null]);
+  assert.deepStrictEqual(merged, ["tok_a", "tok_b", "tok_c"]);
+});
+
+test("buildOrdinaryAndroidPushConfig sets public visibility for closed-app lockscreen notifications", () => {
+  const cfg = _helpers.buildOrdinaryAndroidPushConfig({
+    type: "chat",
+    notificationId: "chat_123",
+  });
+  assert.strictEqual(cfg.notification.visibility, "public");
+  assert.strictEqual(cfg.ttl, 86_400_000);
+});

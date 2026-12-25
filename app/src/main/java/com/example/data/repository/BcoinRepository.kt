@@ -15,8 +15,10 @@ import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -29,17 +31,36 @@ import kotlinx.coroutines.tasks.await
  * Security note (Firebase Spark Free plan):
  * Without Blaze Cloud Functions, wallet transactions execute from the authenticated client inside
  * atomic Firestore transactions protected by hardened `firestore.rules` (owner-only reads,
- * welcome-bonus once-only deterministic transaction lock, monotonic non-negative deduction checks,
- * and append-only immutable ledger entries). See the deployment report for residual Spark-plan
- * security boundaries.
+ * safe 0-balance initialization, welcome-bonus once-only deterministic transaction lock, monotonic
+ * non-negative deduction checks, and append-only immutable ledger entries).
  */
 class BcoinRepository(
-    private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance()
+    private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance(),
+    private val authProvider: () -> FirebaseAuth? = {
+        try {
+            FirebaseAuth.getInstance()
+        } catch (_: Exception) {
+            null
+        }
+    }
 ) {
     companion object {
         private const val TAG = "BcoinRepo"
         const val COLLECTION_WALLETS = "bcoin_wallets"
         const val SUBCOLLECTION_TRANSACTIONS = "transactions"
+
+        private val inFlightWalletInits: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        internal fun checkOwnerMatch(requestedUid: String, authenticatedUid: String?): String? {
+            val cleanReq = requestedUid.trim()
+            val cleanAuth = authenticatedUid?.trim().orEmpty()
+            return when {
+                cleanReq.isEmpty() -> "EMPTY_UID"
+                cleanAuth.isEmpty() -> "UNAUTHENTICATED"
+                cleanAuth != cleanReq -> "UID_MISMATCH"
+                else -> null
+            }
+        }
 
         internal fun mapFirestoreErrorMessage(
             codeName: String?,
@@ -68,7 +89,7 @@ class BcoinRepository(
         walletDoc(userId).collection(SUBCOLLECTION_TRANSACTIONS).document(txId)
 
     private fun currentAuthUidOrNull(): String? = try {
-        FirebaseAuth.getInstance().currentUser?.uid?.trim()?.takeIf { it.isNotEmpty() }
+        authProvider()?.currentUser?.uid?.trim()?.takeIf { it.isNotEmpty() }
     } catch (_: Exception) {
         null
     }
@@ -78,9 +99,19 @@ class BcoinRepository(
         return mapFirestoreErrorMessage(codeName, isTransactions) to codeName
     }
 
+    private fun requireMatchingAuthUid(cleanUid: String): Boolean {
+        val issue = checkOwnerMatch(cleanUid, currentAuthUidOrNull())
+        if (issue != null) {
+            Log.w(TAG, "Blocked wallet access for '$cleanUid' (reason=$issue)")
+            return false
+        }
+        return true
+    }
+
     /**
      * Observes live Bcoin wallet balance and totals directly from Firestore.
-     * Never fabricates local or placeholder balances.
+     * Waits for matching Firebase Auth state before attaching the Firestore listener so transient
+     * signed-out states do not emit misleading PERMISSION_DENIED errors.
      */
     fun observeWallet(userId: String): Flow<BcoinWalletState> = callbackFlow {
         val cleanUid = userId.trim()
@@ -90,47 +121,78 @@ class BcoinRepository(
             return@callbackFlow
         }
 
-        val authUid = currentAuthUidOrNull()
-        if (authUid != null && authUid != cleanUid) {
-            Log.w(TAG, "observeWallet blocked: authenticated UID does not match requested wallet owner.")
-            trySend(
-                BcoinWalletState.Error(
-                    message = mapFirestoreErrorMessage("UNAUTHENTICATED"),
-                    errorCode = "UNAUTHENTICATED"
-                )
-            )
-            close()
-            return@callbackFlow
-        }
+        val auth = authProvider()
+        var firestoreReg: ListenerRegistration? = null
+        var attachedUid: String? = null
 
-        trySend(BcoinWalletState.Loading)
-        val reg = walletDoc(cleanUid).addSnapshotListener { snapshot, error ->
-            if (error != null) {
-                val (message, codeName) = mapWalletError(error, isTransactions = false)
-                Log.w(
-                    TAG,
-                    "observeWallet error (code=${codeName ?: "UNKNOWN"}, authPresent=${currentAuthUidOrNull() != null}): ${error.message}"
-                )
-                trySend(BcoinWalletState.Error(message = message, errorCode = codeName))
-                return@addSnapshotListener
-            }
-            if (snapshot == null || !snapshot.exists()) {
-                trySend(BcoinWalletState.NotInitialized)
-                return@addSnapshotListener
-            }
-            val wallet = BcoinParser.walletFromSnapshot(snapshot)
-            if (wallet != null) {
-                trySend(BcoinWalletState.Ready(wallet))
-            } else {
-                trySend(BcoinWalletState.NotInitialized)
+        fun attachForUid() {
+            if (attachedUid == cleanUid && firestoreReg != null) return
+            firestoreReg?.remove()
+            attachedUid = cleanUid
+            trySend(BcoinWalletState.Loading)
+            firestoreReg = walletDoc(cleanUid).addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    val (message, codeName) = mapWalletError(error, isTransactions = false)
+                    Log.w(
+                        TAG,
+                        "observeWallet error (code=${codeName ?: "UNKNOWN"}, authPresent=${currentAuthUidOrNull() != null}): ${error.message}"
+                    )
+                    trySend(BcoinWalletState.Error(message = message, errorCode = codeName))
+                    return@addSnapshotListener
+                }
+                if (snapshot == null || !snapshot.exists()) {
+                    trySend(BcoinWalletState.NotInitialized)
+                    return@addSnapshotListener
+                }
+                val wallet = BcoinParser.walletFromSnapshot(snapshot)
+                if (wallet != null) {
+                    trySend(BcoinWalletState.Ready(wallet))
+                } else {
+                    trySend(BcoinWalletState.NotInitialized)
+                }
             }
         }
 
-        awaitClose { reg.remove() }
+        fun evaluateAuth(uid: String?) {
+            when (checkOwnerMatch(cleanUid, uid)) {
+                null -> attachForUid()
+                else -> {
+                    firestoreReg?.remove()
+                    firestoreReg = null
+                    attachedUid = null
+                    trySend(
+                        BcoinWalletState.Error(
+                            message = mapFirestoreErrorMessage("UNAUTHENTICATED"),
+                            errorCode = "UNAUTHENTICATED"
+                        )
+                    )
+                }
+            }
+        }
+
+        evaluateAuth(currentAuthUidOrNull())
+        val authListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            evaluateAuth(firebaseAuth.currentUser?.uid)
+        }
+        try {
+            auth?.addAuthStateListener(authListener)
+        } catch (_: Exception) {
+            // Best-effort listener registration
+        }
+
+        awaitClose {
+            firestoreReg?.remove()
+            try {
+                auth?.removeAuthStateListener(authListener)
+            } catch (_: Exception) {
+                // Ignore detach issues
+            }
+        }
     }
 
     /**
      * Observes real-time Bcoin transaction ledger entries with explicit Loading / Ready / Error states.
+     * Waits for matching Firebase Auth state before querying Firestore.
      */
     fun observeTransactionsState(
         userId: String,
@@ -143,41 +205,71 @@ class BcoinRepository(
             return@callbackFlow
         }
 
-        val authUid = currentAuthUidOrNull()
-        if (authUid != null && authUid != cleanUid) {
-            Log.w(TAG, "observeTransactionsState blocked: authenticated UID does not match requested owner.")
-            trySend(
-                BcoinTransactionsState.Error(
-                    message = mapFirestoreErrorMessage("UNAUTHENTICATED", isTransactions = true),
-                    errorCode = "UNAUTHENTICATED"
-                )
-            )
-            close()
-            return@callbackFlow
+        val auth = authProvider()
+        var firestoreReg: ListenerRegistration? = null
+        var attachedUid: String? = null
+
+        fun attachForUid() {
+            if (attachedUid == cleanUid && firestoreReg != null) return
+            firestoreReg?.remove()
+            attachedUid = cleanUid
+            trySend(BcoinTransactionsState.Loading)
+            firestoreReg = walletDoc(cleanUid)
+                .collection(SUBCOLLECTION_TRANSACTIONS)
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(limitCount.coerceIn(1L, 200L))
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        val (message, codeName) = mapWalletError(error, isTransactions = true)
+                        Log.w(
+                            TAG,
+                            "observeTransactionsState error (code=${codeName ?: "UNKNOWN"}): ${error.message}"
+                        )
+                        trySend(BcoinTransactionsState.Error(message = message, errorCode = codeName))
+                        return@addSnapshotListener
+                    }
+                    val list = snapshot?.documents
+                        ?.mapNotNull { BcoinParser.transactionFromSnapshot(it) }
+                        .orEmpty()
+                    trySend(BcoinTransactionsState.Ready(list))
+                }
         }
 
-        trySend(BcoinTransactionsState.Loading)
-        val reg = walletDoc(cleanUid)
-            .collection(SUBCOLLECTION_TRANSACTIONS)
-            .orderBy("createdAt", Query.Direction.DESCENDING)
-            .limit(limitCount.coerceIn(1L, 200L))
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    val (message, codeName) = mapWalletError(error, isTransactions = true)
-                    Log.w(
-                        TAG,
-                        "observeTransactionsState error (code=${codeName ?: "UNKNOWN"}): ${error.message}"
+        fun evaluateAuth(uid: String?) {
+            when (checkOwnerMatch(cleanUid, uid)) {
+                null -> attachForUid()
+                else -> {
+                    firestoreReg?.remove()
+                    firestoreReg = null
+                    attachedUid = null
+                    trySend(
+                        BcoinTransactionsState.Error(
+                            message = mapFirestoreErrorMessage("UNAUTHENTICATED", isTransactions = true),
+                            errorCode = "UNAUTHENTICATED"
+                        )
                     )
-                    trySend(BcoinTransactionsState.Error(message = message, errorCode = codeName))
-                    return@addSnapshotListener
                 }
-                val list = snapshot?.documents
-                    ?.mapNotNull { BcoinParser.transactionFromSnapshot(it) }
-                    .orEmpty()
-                trySend(BcoinTransactionsState.Ready(list))
             }
+        }
 
-        awaitClose { reg.remove() }
+        evaluateAuth(currentAuthUidOrNull())
+        val authListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            evaluateAuth(firebaseAuth.currentUser?.uid)
+        }
+        try {
+            auth?.addAuthStateListener(authListener)
+        } catch (_: Exception) {
+            // Best-effort listener registration
+        }
+
+        awaitClose {
+            firestoreReg?.remove()
+            try {
+                auth?.removeAuthStateListener(authListener)
+            } catch (_: Exception) {
+                // Ignore detach issues
+            }
+        }
     }
 
     /**
@@ -185,7 +277,7 @@ class BcoinRepository(
      */
     fun observeTransactions(userId: String, limitCount: Long = 100L): Flow<List<BcoinTransaction>> = callbackFlow {
         val cleanUid = userId.trim()
-        if (cleanUid.isEmpty()) {
+        if (cleanUid.isEmpty() || !requireMatchingAuthUid(cleanUid)) {
             trySend(emptyList())
             close()
             return@callbackFlow
@@ -213,7 +305,7 @@ class BcoinRepository(
 
     suspend fun getWalletOnce(userId: String): BcoinWallet? {
         val cleanUid = userId.trim()
-        if (cleanUid.isEmpty()) return null
+        if (cleanUid.isEmpty() || !requireMatchingAuthUid(cleanUid)) return null
         return try {
             val source = if (NetworkConnectivityManager.isConnected()) Source.SERVER else Source.DEFAULT
             BcoinParser.walletFromSnapshot(walletDoc(cleanUid).get(source).await())
@@ -223,6 +315,65 @@ class BcoinRepository(
             val codeName = (e as? FirebaseFirestoreException)?.code?.name ?: "UNKNOWN"
             Log.w(TAG, "getWalletOnce note (code=$codeName): ${e.message}")
             null
+        }
+    }
+
+    /**
+     * Safely and idempotently initializes a 0-balance wallet for an authenticated user
+     * ONLY if `/bcoin_wallets/{userId}` does not already exist.
+     *
+     * Never overwrites, resets, or awards retroactive credits to existing wallets.
+     * Safe to retry; concurrent calls for the same UID are deduplicated.
+     */
+    suspend fun ensureWalletInitialized(userId: String): Result<Boolean> {
+        val cleanUid = userId.trim()
+        if (cleanUid.isEmpty()) return Result.success(false)
+        if (!requireMatchingAuthUid(cleanUid)) {
+            return Result.failure(
+                FirebaseFirestoreException(
+                    mapFirestoreErrorMessage("UNAUTHENTICATED"),
+                    FirebaseFirestoreException.Code.UNAUTHENTICATED
+                )
+            )
+        }
+        if (!NetworkConnectivityManager.isConnected()) {
+            return Result.failure(NoInternetException())
+        }
+        if (!inFlightWalletInits.add(cleanUid)) {
+            return Result.success(false)
+        }
+
+        val wRef = walletDoc(cleanUid)
+        return try {
+            val created = firestore.runTransaction { tx ->
+                val existingWallet = tx.get(wRef)
+                if (existingWallet.exists()) {
+                    return@runTransaction false
+                }
+                val nowTs = Timestamp.now()
+                tx.set(
+                    wRef,
+                    mapOf(
+                        "userId" to cleanUid,
+                        "balance" to 0L,
+                        "totalEarned" to 0L,
+                        "totalSpent" to 0L,
+                        "welcomeBonusClaimed" to false,
+                        "lastTxId" to "",
+                        "createdAt" to nowTs,
+                        "updatedAt" to nowTs
+                    )
+                )
+                true
+            }.await()
+            Result.success(created)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "ensureWalletInitialized($cleanUid) failed: ${e.message}")
+            Result.failure(e)
+        } finally {
+            inFlightWalletInits.remove(cleanUid)
         }
     }
 
@@ -241,8 +392,19 @@ class BcoinRepository(
         }
         val cleanUid = userId.trim()
         if (cleanUid.isEmpty()) return Result.success(false)
+        if (!requireMatchingAuthUid(cleanUid)) {
+            return Result.failure(
+                FirebaseFirestoreException(
+                    mapFirestoreErrorMessage("UNAUTHENTICATED"),
+                    FirebaseFirestoreException.Code.UNAUTHENTICATED
+                )
+            )
+        }
         if (!NetworkConnectivityManager.isConnected()) {
             return Result.failure(NoInternetException())
+        }
+        if (!inFlightWalletInits.add(cleanUid)) {
+            return Result.success(false)
         }
 
         val bonusAmount = BcoinPolicy.activeConfig.welcomeBonusAmount
@@ -293,6 +455,8 @@ class BcoinRepository(
         } catch (e: Exception) {
             Log.w(TAG, "awardWelcomeBonusIfNewUser($cleanUid) note: ${e.message}")
             Result.failure(e)
+        } finally {
+            inFlightWalletInits.remove(cleanUid)
         }
     }
 
@@ -388,6 +552,14 @@ class BcoinRepository(
         val cleanUid = userId.trim()
         if (cleanUid.isEmpty() || cost <= 0L) {
             return Result.success(-1L)
+        }
+        if (!requireMatchingAuthUid(cleanUid)) {
+            return Result.failure(
+                FirebaseFirestoreException(
+                    mapFirestoreErrorMessage("UNAUTHENTICATED"),
+                    FirebaseFirestoreException.Code.UNAUTHENTICATED
+                )
+            )
         }
         if (!NetworkConnectivityManager.isConnected()) {
             return Result.failure(NoInternetException())

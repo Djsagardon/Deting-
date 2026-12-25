@@ -112,10 +112,10 @@ service cloud.firestore {
     }
 
     function isActiveAccount() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
       return isAuthenticated() && (
-        !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
-        !('accountStatus' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'active'
+        !exists(userPath) ||
+        get(userPath).data.get('accountStatus', 'active') in [null, '', 'active']
       );
     }
 
@@ -1864,28 +1864,40 @@ service cloud.firestore {
     match /bcoin_wallets/{userId} {
       allow read: if isOwner(userId) || canReadFinance();
 
-      // Wallet creation: normal users can initialize their own wallet EXACTLY ONCE
-      // with the 10 Bcoin welcome bonus ONLY after completing their profile, paired
-      // atomically with deterministic ledger entry welcome_{userId}.
+      // Wallet creation: normal users can initialize their own wallet EXACTLY ONCE:
+      //  - Case A: Safe 0-balance wallet initialization (zero self-credit, never overwrites existing).
+      //  - Case B: One-time 10 Bcoin welcome bonus ONLY after completing their profile, paired
+      //    atomically with deterministic ledger entry welcome_{userId}.
       // Finance admins & super admins may initialize wallets with valid accounting invariants.
       allow create: if isValidId(userId) && (
-        (canManageFinance() && isValidBcoinWallet(incoming(), userId)) ||
         (
           isOwner(userId) &&
           isActiveAccount() &&
           isValidBcoinWallet(incoming(), userId) &&
-          incoming().balance == 10 &&
-          incoming().totalEarned == 10 &&
-          incoming().totalSpent == 0 &&
-          incoming().welcomeBonusClaimed == true &&
-          incoming().lastTxId == 'welcome_' + userId &&
-          exists(/databases/$(database)/documents/users/$(userId)) &&
-          get(/databases/$(database)/documents/users/$(userId)).data.profileCompleted == true &&
-          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.type == 'welcome_bonus' &&
-          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.amount == 10 &&
-          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.direction == 'credit' &&
-          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.balanceAfter == 10
-        )
+          (
+            (
+              incoming().balance == 0 &&
+              incoming().totalEarned == 0 &&
+              incoming().totalSpent == 0 &&
+              incoming().welcomeBonusClaimed == false &&
+              (!('lastTxId' in incoming()) || incoming().lastTxId == null || incoming().lastTxId == '')
+            ) ||
+            (
+              incoming().balance == 10 &&
+              incoming().totalEarned == 10 &&
+              incoming().totalSpent == 0 &&
+              incoming().welcomeBonusClaimed == true &&
+              incoming().lastTxId == 'welcome_' + userId &&
+              exists(/databases/$(database)/documents/users/$(userId)) &&
+              get(/databases/$(database)/documents/users/$(userId)).data.profileCompleted == true &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.type == 'welcome_bonus' &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.amount == 10 &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.direction == 'credit' &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.balanceAfter == 10
+            )
+          )
+        ) ||
+        (canManageFinance() && isValidBcoinWallet(incoming(), userId))
       );
 
       // Wallet updates: normal users can NEVER increase balance, increase totalEarned,
@@ -1893,7 +1905,6 @@ service cloud.firestore {
       // ledger record. Only exact valid deduction amounts (1, 3, 5) are allowed.
       // Finance admins & super admins may adjust balances while preserving accounting invariants.
       allow update: if isValidId(userId) && (
-        (canManageFinance() && isValidBcoinWallet(incoming(), userId)) ||
         (
           isOwner(userId) &&
           isActiveAccount() &&
@@ -1913,7 +1924,8 @@ service cloud.firestore {
           getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.direction == 'debit' &&
           getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.amount == (existing().balance - incoming().balance) &&
           getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.balanceAfter == incoming().balance
-        )
+        ) ||
+        (canManageFinance() && isValidBcoinWallet(incoming(), userId))
       );
 
       // Never allow deleting wallets from clients (even by admins).
@@ -1923,7 +1935,6 @@ service cloud.firestore {
         allow read: if isOwner(userId) || canReadFinance();
 
         allow create: if isValidId(userId) && isValidId(txId) && (
-          (canManageFinance() && isValidAdminBcoinTransaction(incoming(), userId, txId)) ||
           (
             isOwner(userId) &&
             isActiveAccount() &&
@@ -1955,7 +1966,8 @@ service cloud.firestore {
                 (get(/databases/$(database)/documents/bcoin_wallets/$(userId)).data.balance - incoming().amount) == incoming().balanceAfter
               )
             )
-          )
+          ) ||
+          (canManageFinance() && isValidAdminBcoinTransaction(incoming(), userId, txId))
         );
 
         // Strictly append-only immutable ledger: never edit or delete transaction history.

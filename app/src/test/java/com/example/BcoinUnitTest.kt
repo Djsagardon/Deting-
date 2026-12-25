@@ -132,4 +132,34 @@ class BcoinUnitTest {
         assertEquals("PERMISSION_DENIED", walletErr.errorCode)
         assertEquals(0L, walletErr.displayBalance)
     }
+
+    @Test
+    fun checkOwnerMatch_preventsUnauthenticatedAndCrossUserWalletAccess() {
+        val repo = com.example.data.repository.BcoinRepository::class.java
+        assertEquals(
+            null,
+            com.example.data.repository.BcoinRepository.checkOwnerMatch("uid_abc", "uid_abc")
+        )
+        assertEquals(
+            null,
+            com.example.data.repository.BcoinRepository.checkOwnerMatch(" uid_abc ", "uid_abc")
+        )
+        assertEquals(
+            "EMPTY_UID",
+            com.example.data.repository.BcoinRepository.checkOwnerMatch("   ", "uid_abc")
+        )
+        assertEquals(
+            "UNAUTHENTICATED",
+            com.example.data.repository.BcoinRepository.checkOwnerMatch("uid_abc", null)
+        )
+        assertEquals(
+            "UNAUTHENTICATED",
+            com.example.data.repository.BcoinRepository.checkOwnerMatch("uid_abc", "")
+        )
+        assertEquals(
+            "UID_MISMATCH",
+            com.example.data.repository.BcoinRepository.checkOwnerMatch("uid_abc", "uid_other")
+        )
+        assertTrue(repo.name.endsWith("BcoinRepository"))
+    }
 }

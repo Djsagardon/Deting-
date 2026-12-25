@@ -1,0 +1,78 @@
+name: Spark FCM Push Dispatcher
+
+# Free-tier FCM HTTP v1 sender for Mini Match on the Firebase Spark (Free) plan.
+# Uses the existing FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581 repository secret
+# so NO credentials are ever committed to the repository or Android app.
+#
+# Note on latency: GitHub Actions scheduled workflows run roughly every 5+ minutes.
+# That works with $0 Firebase billing for closed-app messages, matches, and official
+# announcements. Instant (<2s) closed-app call ringing requires either a persistent
+# always-on free server running scripts/fcm-dispatcher.js or Firebase Blaze Cloud Functions.
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Validate payloads with FCM validate_only without writing to Firestore'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bondly-fcm-dispatcher
+  cancel-in-progress: false
+
+jobs:
+  dispatch-fcm:
+    name: Dispatch Pending FCM Pushes (Spark Free)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run Dispatcher Unit Tests
+        run: node --test scripts/fcm-dispatcher.test.js
+
+      - name: Authenticate & Run FCM HTTP v1 Dispatcher
+        env:
+          FIREBASE_SA_SECRET: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581 }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$FIREBASE_SA_SECRET" ]; then
+            echo "::warning::Secret FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581 is not configured yet. Skipping live FCM dispatch."
+            exit 0
+          fi
+
+          SA_FILE="$RUNNER_TEMP/fcm-sa.json"
+          trap 'rm -f "$SA_FILE"' EXIT
+          FIRST_CHAR=$(printf '%s' "$FIREBASE_SA_SECRET" | tr -d '[:space:]' | head -c 1)
+          if [ "$FIRST_CHAR" = "{" ]; then
+            printf '%s\n' "$FIREBASE_SA_SECRET" > "$SA_FILE"
+          else
+            printf '%s' "$FIREBASE_SA_SECRET" | base64 -d > "$SA_FILE"
+          fi
+          chmod 600 "$SA_FILE"
+
+          GOOGLE_APPLICATION_CREDENTIALS="$SA_FILE" \
+          FIREBASE_PROJECT_ID="dating-buddy-b3581" \
+          DRY_RUN="$DRY_RUN" \
+          node scripts/fcm-dispatcher.js
+
+      - name: Cleanup Credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/fcm-sa.json"

@@ -2527,6 +2527,169 @@ test("Bcoin: Valid atomic deductions (1, 3, 5) succeed and invalid/negative/unma
   await assertFails(walletRef.collection("transactions").doc("msg_m1").update({ reason: "edited" }));
 });
 
+test("Bcoin: Safe 0-balance initialization works once, never resets existing balance, and blocks self-credit/unauth access", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("users").doc("legacyNoWallet").set({
+      userId: "legacyNoWallet",
+      profileCompleted: false,
+      accountStatus: "active",
+    });
+    await db.collection("bcoin_wallets").doc("existingRich").set({
+      userId: "existingRich",
+      balance: 25,
+      totalEarned: 30,
+      totalSpent: 5,
+      welcomeBonusClaimed: true,
+      lastTxId: "call_1",
+    });
+  });
+
+  // Unauthenticated reads & creates are strictly denied
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertFails(unauthDb.collection("bcoin_wallets").doc("legacyNoWallet").get());
+  await assertFails(
+    unauthDb.collection("bcoin_wallets").doc("legacyNoWallet").set({
+      userId: "legacyNoWallet",
+      balance: 0,
+      totalEarned: 0,
+      totalSpent: 0,
+      welcomeBonusClaimed: false,
+      lastTxId: "",
+    })
+  );
+
+  // Authenticated owner CAN initialize a 0-balance wallet safely (even before profileCompleted)
+  const ownerDb = testEnv.authenticatedContext("legacyNoWallet").firestore();
+  const ownerRef = ownerDb.collection("bcoin_wallets").doc("legacyNoWallet");
+  await assertSucceeds(
+    ownerRef.set({
+      userId: "legacyNoWallet",
+      balance: 0,
+      totalEarned: 0,
+      totalSpent: 0,
+      welcomeBonusClaimed: false,
+      lastTxId: "",
+    })
+  );
+  const createdSnap = await assertSucceeds(ownerRef.get());
+  assert.strictEqual(createdSnap.data().balance, 0);
+  assert.strictEqual(createdSnap.data().welcomeBonusClaimed, false);
+
+  // Owner CANNOT later inflate balance or flip welcomeBonusClaimed on their 0-balance wallet
+  await assertFails(ownerRef.update({ balance: 10, totalEarned: 10, welcomeBonusClaimed: true, lastTxId: "welcome_legacyNoWallet" }));
+  // Owner CANNOT debit a 0-balance wallet below zero
+  const negBatch = ownerDb.batch();
+  negBatch.update(ownerRef, { balance: -1, totalSpent: 1, lastTxId: "msg_neg" });
+  negBatch.set(ownerRef.collection("transactions").doc("msg_neg"), {
+    id: "msg_neg",
+    userId: "legacyNoWallet",
+    type: "message_sent",
+    amount: 1,
+    direction: "debit",
+    reason: "Attempt negative",
+    balanceAfter: -1,
+  });
+  await assertFails(negBatch.commit());
+
+  // Existing user with 25 Bcoin can read their wallet and CANNOT overwrite/reset it to 0 or 10
+  const existingDb = testEnv.authenticatedContext("existingRich").firestore();
+  const existingRef = existingDb.collection("bcoin_wallets").doc("existingRich");
+  const existingSnap = await assertSucceeds(existingRef.get());
+  assert.strictEqual(existingSnap.data().balance, 25);
+  await assertFails(
+    existingRef.set({
+      userId: "existingRich",
+      balance: 0,
+      totalEarned: 0,
+      totalSpent: 0,
+      welcomeBonusClaimed: false,
+      lastTxId: "",
+    })
+  );
+  const afterAttempt = await assertSucceeds(existingRef.get());
+  assert.strictEqual(afterAttempt.data().balance, 25);
+
+  // Another authenticated user CANNOT read or initialize legacyNoWallet / existingRich
+  const otherDb = testEnv.authenticatedContext("strangerUid").firestore();
+  await assertFails(otherDb.collection("bcoin_wallets").doc("legacyNoWallet").get());
+  await assertFails(otherDb.collection("bcoin_wallets").doc("existingRich").get());
+  await assertFails(
+    otherDb.collection("bcoin_wallets").doc("newTargetUid").set({
+      userId: "newTargetUid",
+      balance: 0,
+      totalEarned: 0,
+      totalSpent: 0,
+      welcomeBonusClaimed: false,
+      lastTxId: "",
+    })
+  );
+
+  // Fake 0-balance wallet with pre-set welcomeBonusClaimed=true is rejected
+  const liarDb = testEnv.authenticatedContext("liarUid").firestore();
+  await assertFails(
+    liarDb.collection("bcoin_wallets").doc("liarUid").set({
+      userId: "liarUid",
+      balance: 0,
+      totalEarned: 0,
+      totalSpent: 0,
+      welcomeBonusClaimed: true,
+      lastTxId: "",
+    })
+  );
+});
+
+test("Bcoin: Legacy null/missing accountStatus users can initialize a 0-balance wallet while suspended/banned remain denied", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("users").doc("legacyNullStatus").set({
+      userId: "legacyNullStatus",
+      profileCompleted: true,
+      accountStatus: null,
+    });
+    await db.collection("users").doc("legacyMissingStatus").set({
+      userId: "legacyMissingStatus",
+      profileCompleted: true,
+    });
+    await db.collection("users").doc("suspendedUser").set({
+      userId: "suspendedUser",
+      profileCompleted: true,
+      accountStatus: "suspended",
+    });
+    await db.collection("users").doc("bannedUser").set({
+      userId: "bannedUser",
+      profileCompleted: true,
+      accountStatus: "banned",
+    });
+  });
+
+  const makeZeroWallet = (uid) => ({
+    userId: uid,
+    balance: 0,
+    totalEarned: 0,
+    totalSpent: 0,
+    welcomeBonusClaimed: false,
+    lastTxId: "",
+  });
+
+  await assertSucceeds(
+    testEnv.authenticatedContext("legacyNullStatus").firestore()
+      .collection("bcoin_wallets").doc("legacyNullStatus").set(makeZeroWallet("legacyNullStatus"))
+  );
+  await assertSucceeds(
+    testEnv.authenticatedContext("legacyMissingStatus").firestore()
+      .collection("bcoin_wallets").doc("legacyMissingStatus").set(makeZeroWallet("legacyMissingStatus"))
+  );
+  await assertFails(
+    testEnv.authenticatedContext("suspendedUser").firestore()
+      .collection("bcoin_wallets").doc("suspendedUser").set(makeZeroWallet("suspendedUser"))
+  );
+  await assertFails(
+    testEnv.authenticatedContext("bannedUser").firestore()
+      .collection("bcoin_wallets").doc("bannedUser").set(makeZeroWallet("bannedUser"))
+  );
+});
+
 // =============================================================================
 // Admin Panel RBAC, Global Config, Ad Config & Bcoin Finance Tests
 // =============================================================================

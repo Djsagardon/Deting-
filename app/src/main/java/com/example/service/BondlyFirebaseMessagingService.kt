@@ -8,6 +8,7 @@ import com.example.util.ForegroundNotificationPolicy
 import com.example.util.NetworkConnectivityManager
 import com.example.util.NotificationDeduplicator
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.auth
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -17,6 +18,19 @@ import kotlinx.coroutines.withTimeoutOrNull
 class BondlyFirebaseMessagingService : FirebaseMessagingService() {
 
     private val repository by lazy { BondlyRepository() }
+
+    private fun ensureFirebaseReady(): Boolean {
+        return try {
+            if (FirebaseApp.getApps(applicationContext).isEmpty()) {
+                FirebaseApp.initializeApp(applicationContext) != null
+            } else {
+                true
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Firebase initialization check failed: ${e.message}")
+            false
+        }
+    }
 
     companion object {
         private const val TAG = "BondlyFCMService"
@@ -66,8 +80,10 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
         // Persist immediately so token sync retries on next launch/sign-in if offline or signed out
         savePendingToken(applicationContext, cleanToken)
 
-        Log.i(TAG, "onNewToken received (length=${cleanToken.length}, signedIn=${Firebase.auth.currentUser != null})")
-        if (Firebase.auth.currentUser != null) {
+        val firebaseReady = ensureFirebaseReady()
+        val hasSignedInUser = firebaseReady && runCatching { Firebase.auth.currentUser != null }.getOrDefault(false)
+        Log.i(TAG, "onNewToken received (length=${cleanToken.length}, signedIn=$hasSignedInUser)")
+        if (hasSignedInUser) {
             // Execute synchronously on FCM worker thread so the OS doesn't freeze/kill before write finishes
             val synced = try {
                 runBlocking {
@@ -95,7 +111,17 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
 
         val data = remoteMessage.data
         val notification = remoteMessage.notification
-        val type = data["type"]?.trim()?.takeIf { it.isNotBlank() } ?: "system"
+        val type = data["type"]?.trim()?.takeIf { it.isNotBlank() }
+            ?: notification?.channelId?.let { ch ->
+                when (ch) {
+                    BondlyNotificationManager.CHANNEL_MESSAGES -> "chat"
+                    BondlyNotificationManager.CHANNEL_MATCHES -> "match_request"
+                    BondlyNotificationManager.CHANNEL_ANNOUNCEMENTS -> "admin_announcement"
+                    BondlyNotificationManager.CHANNEL_MISSED_CALLS -> "missed_call"
+                    else -> null
+                }
+            }
+            ?: "system"
         val normalizedType = type.lowercase()
         Log.d(TAG, "onMessageReceived type=$normalizedType hasNotification=${notification != null} hasData=${data.isNotEmpty()}")
 
@@ -106,7 +132,12 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
             return
         }
 
-        val signedInUid = Firebase.auth.currentUser?.uid.orEmpty()
+        if (!ensureFirebaseReady()) {
+            Log.w(TAG, "Ignoring FCM message because Firebase is not initialized.")
+            return
+        }
+
+        val signedInUid = runCatching { Firebase.auth.currentUser?.uid.orEmpty() }.getOrDefault("")
         if (signedInUid.isEmpty()) {
             Log.d(TAG, "Ignoring FCM message because no user is currently signed in on this device.")
             return

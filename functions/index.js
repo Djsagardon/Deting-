@@ -1993,6 +1993,7 @@ function buildOrdinaryAndroidPushConfig(payload = {}) {
   const notificationConfig = {
     channelId,
     sound: "default",
+    visibility: "public",
     priority: [
       "match_request",
       "match_accepted",
@@ -2088,6 +2089,35 @@ async function pruneInvalidTokens(userRef, tokens, response) {
   }
 }
 
+function mergeUniqueFcmTokens(primaryTokens, fallbackTokens) {
+  const out = [];
+  const seen = new Set();
+  for (const list of [primaryTokens, fallbackTokens]) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      if (typeof raw !== "string") continue;
+      const clean = raw.trim();
+      if (clean.length > 0 && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+  }
+  return out;
+}
+
+async function collectUserFcmTokens(userRef, userData = {}) {
+  let tokens = mergeUniqueFcmTokens(userData.fcmTokens, []);
+  if (tokens.length > 0) return tokens;
+  try {
+    const privateSnap = await userRef.collection("private").doc("account").get();
+    if (privateSnap.exists) {
+      tokens = mergeUniqueFcmTokens(tokens, privateSnap.data()?.fcmTokens);
+    }
+  } catch (_) {}
+  return tokens;
+}
+
 async function sendCallDataPush(recipientUid, payload) {
   const userRef = db.collection("users").doc(recipientUid);
   const userSnap = await userRef.get();
@@ -2098,8 +2128,7 @@ async function sendCallDataPush(recipientUid, payload) {
     return { successCount: 0, failureCount: 0 };
   }
 
-  const rawTokens = Array.isArray(userData.fcmTokens) ? userData.fcmTokens : [];
-  const tokens = [...new Set(rawTokens.filter((t) => typeof t === "string" && t.trim().length > 0))];
+  const tokens = await collectUserFcmTokens(userRef, userData);
   if (tokens.length === 0) {
     logger.info("Call push skipped: recipient has no registered FCM tokens", {
       recipientUid,
@@ -2158,8 +2187,7 @@ async function sendPushToUser(userId, payload) {
     return { successCount: 0, failureCount: 0, suppressedForeground: false };
   }
 
-  const rawTokens = Array.isArray(userData.fcmTokens) ? userData.fcmTokens : [];
-  const tokens = [...new Set(rawTokens.filter((t) => typeof t === "string" && t.trim().length > 0))];
+  const tokens = await collectUserFcmTokens(userRef, userData);
   if (tokens.length === 0) {
     logger.info("Ordinary push skipped: recipient has no registered FCM tokens", {
       recipientUid: cleanRecipientUid,
@@ -2676,9 +2704,12 @@ async function dispatchBroadcast(broadcastRef, broadcastData) {
       },
       android: {
         priority: "high",
+        ttl: 86_400_000,
         notification: {
           channelId: "bondly_announcements_channel",
           sound: "default",
+          visibility: "public",
+          priority: "high",
           tag: String(broadcastRef.id).slice(0, 128),
         },
       },
@@ -2834,4 +2865,5 @@ exports._helpers = {
   shouldSuppressPushForForegroundUser,
   buildOrdinaryAndroidPushConfig,
   buildCallDataOnlyMulticastMessage,
+  mergeUniqueFcmTokens,
 };

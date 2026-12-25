@@ -4718,38 +4718,16 @@ class BondlyRepository(
             val privateRef = userRef.collection("private").document("account")
 
             // Keep fcmTokens bounded to 20 entries so Firestore rules (max 20) never reject writes
-            val boundedUserTokens = try {
-                val existing = (userRef.get(Source.SERVER).await().get("fcmTokens") as? List<*>)
-                    ?.mapNotNull { it as? String }
-                    ?.map { it.trim() }
-                    ?.filter { it.isNotEmpty() && it != cleanToken }
-                    .orEmpty()
-                (existing + cleanToken).takeLast(20)
-            } catch (_: Exception) {
-                null
-            }
+            val boundedUserTokens = readBoundedTokens(userRef, cleanToken)
+            val userPayload = mapOf(
+                "userId" to uid,
+                "fcmTokens" to (boundedUserTokens ?: FieldValue.arrayUnion(cleanToken)),
+                "fcmTokenUpdatedAt" to nowTs,
+                "lastActiveAt" to nowTs
+            )
+            userRef.set(userPayload, SetOptions.merge()).await()
 
-            userRef.set(
-                mapOf(
-                    "userId" to uid,
-                    "fcmTokens" to (boundedUserTokens ?: FieldValue.arrayUnion(cleanToken)),
-                    "fcmTokenUpdatedAt" to nowTs,
-                    "lastActiveAt" to nowTs
-                ),
-                SetOptions.merge()
-            ).await()
-
-            val boundedPrivateTokens = try {
-                val existing = (privateRef.get(Source.SERVER).await().get("fcmTokens") as? List<*>)
-                    ?.mapNotNull { it as? String }
-                    ?.map { it.trim() }
-                    ?.filter { it.isNotEmpty() && it != cleanToken }
-                    .orEmpty()
-                (existing + cleanToken).takeLast(20)
-            } catch (_: Exception) {
-                null
-            }
-
+            val boundedPrivateTokens = readBoundedTokens(privateRef, cleanToken)
             privateRef.set(
                 mapOf(
                     "userId" to uid,
@@ -4763,6 +4741,28 @@ class BondlyRepository(
             Log.w("BondlyRepo", "registerFcmToken failed: ${e.message}")
             false
         }
+    }
+
+    private suspend fun readBoundedTokens(
+        docRef: com.google.firebase.firestore.DocumentReference,
+        cleanToken: String
+    ): List<String>? {
+        val sources = listOf(Source.SERVER, Source.DEFAULT)
+        for (source in sources) {
+            try {
+                val snap = docRef.get(source).await()
+                val existing = (snap.get("fcmTokens") as? List<*>)
+                    ?.mapNotNull { it as? String }
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() && it != cleanToken }
+                    ?.distinct()
+                    .orEmpty()
+                return (existing + cleanToken).takeLast(20)
+            } catch (_: Exception) {
+                // Try fallback source before using arrayUnion
+            }
+        }
+        return null
     }
 
     suspend fun unregisterCurrentFcmToken(tokenOverride: String = "") {

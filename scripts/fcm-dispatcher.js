@@ -1,0 +1,557 @@
+#!/usr/bin/env node
+/**
+ * Mini Match — Spark-Plan-Compatible FCM HTTP v1 Push Dispatcher
+ *
+ * Why this exists:
+ * Firebase Cloud Functions Gen 2 requires the paid Blaze plan. On the free Spark
+ * plan, `fcm.googleapis.com` IS enabled, so any trusted server/worker (for example,
+ * GitHub Actions using a repo secret or any free-tier Node host) can read pending
+ * Firestore notifications and dispatch high-priority FCM HTTP v1 pushes so
+ * notifications arrive even when the Android app is closed / swiped away.
+ *
+ * Zero external npm dependencies (uses Node.js 20+ built-in `crypto`, `fs`, `fetch`).
+ * Zero secrets stored in code or logged.
+ */
+
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+
+const DEFAULT_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "dating-buddy-b3581";
+const DRY_RUN = String(process.env.DRY_RUN || "false").toLowerCase() === "true";
+const FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
+const DATASTORE_SCOPE = "https://www.googleapis.com/auth/datastore";
+const CALL_MAX_AGE_MS = 65_000;
+
+function resolveChannelId(type) {
+  switch (String(type || "").trim().toLowerCase()) {
+    case "call":
+    case "voice_call":
+    case "video_call":
+    case "call_cancel":
+      return "bondly_calls_v2_channel";
+    case "missed_call":
+      return "bondly_missed_calls_channel";
+    case "match":
+    case "match_request":
+    case "match_accepted":
+    case "match_rejected":
+      return "bondly_matches_channel";
+    case "chat":
+    case "message":
+      return "bondly_messages_channel";
+    case "admin_announcement":
+      return "bondly_announcements_channel";
+    case "system":
+    case "safety":
+    case "welcome":
+    default:
+      return "bondly_general_channel";
+  }
+}
+
+function isCallNotificationType(type) {
+  return ["call", "voice_call", "video_call"].includes(String(type || "").trim().toLowerCase());
+}
+
+function mergeUniqueFcmTokens(...lists) {
+  const out = [];
+  const seen = new Set();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      if (typeof raw !== "string") continue;
+      const clean = raw.trim();
+      if (clean.length > 0 && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+  }
+  return out;
+}
+
+function fromFirestoreValue(val) {
+  if (!val || typeof val !== "object") return undefined;
+  if ("nullValue" in val) return null;
+  if ("booleanValue" in val) return Boolean(val.booleanValue);
+  if ("integerValue" in val) return Number(val.integerValue);
+  if ("doubleValue" in val) return Number(val.doubleValue);
+  if ("stringValue" in val) return String(val.stringValue);
+  if ("timestampValue" in val) return new Date(val.timestampValue).getTime();
+  if ("arrayValue" in val) {
+    return (val.arrayValue.values || []).map(fromFirestoreValue);
+  }
+  if ("mapValue" in val) {
+    const out = {};
+    const fields = val.mapValue.fields || {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = fromFirestoreValue(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function parseFirestoreDoc(doc) {
+  if (!doc || !doc.name) return null;
+  const parts = doc.name.split("/");
+  const data = {};
+  for (const [k, v] of Object.entries(doc.fields || {})) {
+    data[k] = fromFirestoreValue(v);
+  }
+  return {
+    id: parts[parts.length - 1],
+    name: doc.name,
+    data,
+  };
+}
+
+function toFirestoreValue(val) {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === "boolean") return { booleanValue: val };
+  if (typeof val === "number" && Number.isInteger(val)) return { integerValue: String(val) };
+  if (typeof val === "number") return { doubleValue: val };
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map(toFirestoreValue) } };
+  }
+  return { stringValue: String(val) };
+}
+
+function shouldDispatchNotificationDoc(recipientUid, notifDoc, nowMs = Date.now()) {
+  if (!notifDoc || !notifDoc.data) return false;
+  const d = notifDoc.data;
+  if (d.pushDispatched === true) return false;
+  if (d.delivered === true) return false;
+  if (d.read === true) return false;
+  if (d.neverExpires !== true && typeof d.expiresAt === "number" && d.expiresAt <= nowMs) {
+    return false;
+  }
+  const normType = String(d.type || "system").trim().toLowerCase();
+  if (d.senderId && String(d.senderId).trim() === recipientUid) return false;
+  if (normType === "match_request" && String(d.targetId || "").trim() === recipientUid) {
+    return false;
+  }
+  return true;
+}
+
+function buildFcmV1Message(token, recipientUid, payload = {}, nowMs = Date.now()) {
+  const cleanType = String(payload.type || "system").trim().toLowerCase();
+  const title = String(payload.title || (isCallNotificationType(cleanType) ? "Incoming Call" : "Mini Match")).slice(0, 160);
+  const body = String(payload.body || payload.message || "").slice(0, 500);
+  const notificationId = String(payload.notificationId || "");
+  const targetId = String(payload.targetId || payload.callId || "");
+  const senderName = String(payload.senderName || payload.callerName || "").slice(0, 100);
+  const senderId = String(payload.senderId || payload.callerUid || "");
+
+  if (isCallNotificationType(cleanType) || cleanType === "call_cancel") {
+    return {
+      message: {
+        token,
+        data: {
+          type: cleanType,
+          title,
+          body: body || "Incoming call on Mini Match",
+          targetId,
+          callId: String(payload.callId || targetId),
+          callerUid: String(payload.callerUid || senderId),
+          callerName: senderName || "Caller",
+          callerPhotoUrl: String(payload.callerPhotoUrl || "").slice(0, 1000),
+          callType: String(payload.callType || (cleanType === "video_call" ? "video" : "voice")),
+          senderName: senderName || "Caller",
+          senderId,
+          recipientUid: String(recipientUid),
+          notificationId,
+          createdAtMs: String(payload.createdAtMs || nowMs),
+        },
+        android: {
+          priority: "HIGH",
+          ttl: "45s",
+        },
+      },
+    };
+  }
+
+  const highPriorityTypes = new Set([
+    "match_request",
+    "match_accepted",
+    "match_rejected",
+    "missed_call",
+    "admin_announcement",
+    "chat",
+    "message",
+    "safety",
+  ]);
+  const channelId = resolveChannelId(cleanType);
+  const androidNotification = {
+    channel_id: channelId,
+    sound: "default",
+    visibility: "PUBLIC",
+    notification_priority: highPriorityTypes.has(cleanType) ? "PRIORITY_HIGH" : "PRIORITY_DEFAULT",
+  };
+  if (notificationId) {
+    androidNotification.tag = notificationId.slice(0, 128);
+  }
+
+  return {
+    message: {
+      token,
+      notification: {
+        title,
+        body: body || "You have a new notification.",
+      },
+      data: {
+        type: cleanType,
+        title,
+        body: body || "You have a new notification.",
+        targetId,
+        notificationId,
+        senderName,
+        senderId,
+        recipientUid: String(recipientUid),
+      },
+      android: {
+        priority: "HIGH",
+        ttl: "86400s",
+        notification: androidNotification,
+      },
+    },
+  };
+}
+
+function isUnregisteredFcmError(statusCode, errorBody = {}) {
+  const errCode = errorBody?.error?.status || "";
+  const details = Array.isArray(errorBody?.error?.details) ? errorBody.error.details : [];
+  const fcmCode = details.find((d) => d && d.errorCode)?.errorCode || "";
+  if (fcmCode === "UNREGISTERED") return true;
+  if (statusCode === 404 && errCode === "NOT_FOUND") return true;
+  if (fcmCode === "INVALID_ARGUMENT") {
+    const msg = String(errorBody?.error?.message || "").toLowerCase();
+    if (msg.includes("registration token")) return true;
+  }
+  return false;
+}
+
+function base64UrlEncode(input) {
+  return Buffer.from(input)
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+async function getAccessToken(serviceAccount) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const claim = base64UrlEncode(
+    JSON.stringify({
+      iss: serviceAccount.client_email,
+      scope: `${DATASTORE_SCOPE} ${FCM_SCOPE}`,
+      aud: "https://oauth2.googleapis.com/token",
+      iat: nowSec,
+      exp: nowSec + 3600,
+    })
+  );
+  const signingInput = `${header}.${claim}`;
+  const signer = crypto.createSign("RSA-SHA256");
+  signer.update(signingInput);
+  signer.end();
+  const signature = base64UrlEncode(signer.sign(serviceAccount.private_key));
+  const assertion = `${signingInput}.${signature}`;
+
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`OAuth token exchange failed with HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  if (!data.access_token) {
+    throw new Error("OAuth token exchange returned empty access_token");
+  }
+  return data.access_token;
+}
+
+async function firestoreRequest(accessToken, url, options = {}) {
+  const res = await fetch(url, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+      ...(options.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Firestore HTTP ${res.status}: ${errText.slice(0, 200)}`);
+  }
+  return res.json();
+}
+
+async function patchDocFields(accessToken, docName, fieldsMap) {
+  const mask = Object.keys(fieldsMap)
+    .map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`)
+    .join("&");
+  const fields = {};
+  for (const [k, v] of Object.entries(fieldsMap)) {
+    fields[k] = toFirestoreValue(v);
+  }
+  const url = `https://firestore.googleapis.com/v1/${docName}?${mask}`;
+  return firestoreRequest(accessToken, url, {
+    method: "PATCH",
+    body: JSON.stringify({ fields }),
+  });
+}
+
+async function listActiveUsers(accessToken, projectId) {
+  const users = [];
+  let pageToken = "";
+  const baseUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/users`;
+  do {
+    const qs = pageToken ? `?pageSize=100&pageToken=${encodeURIComponent(pageToken)}` : "?pageSize=100";
+    const data = await firestoreRequest(accessToken, `${baseUrl}${qs}`, { method: "GET" });
+    for (const rawDoc of data.documents || []) {
+      const parsed = parseFirestoreDoc(rawDoc);
+      if (!parsed) continue;
+      if (parsed.data.accountStatus && parsed.data.accountStatus !== "active") continue;
+      users.push(parsed);
+    }
+    pageToken = data.nextPageToken || "";
+  } while (pageToken && users.length < 2000);
+  return users;
+}
+
+async function getUserTokens(accessToken, projectId, userDoc) {
+  let tokens = mergeUniqueFcmTokens(userDoc.data.fcmTokens);
+  if (tokens.length > 0) return tokens;
+  try {
+    const privUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/users/${encodeURIComponent(userDoc.id)}/private/account`;
+    const rawPriv = await firestoreRequest(accessToken, privUrl, { method: "GET" });
+    const parsedPriv = parseFirestoreDoc(rawPriv);
+    if (parsedPriv) {
+      tokens = mergeUniqueFcmTokens(parsedPriv.data.fcmTokens);
+    }
+  } catch (_) {
+    // Missing private doc is expected for older accounts
+  }
+  return tokens;
+}
+
+async function queryUnreadNotifications(accessToken, projectId, uid) {
+  const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/users/${encodeURIComponent(uid)}:runQuery`;
+  const rows = await firestoreRequest(accessToken, url, {
+    method: "POST",
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: "notifications" }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "read" },
+            op: "EQUAL",
+            value: { booleanValue: false },
+          },
+        },
+        limit: 50,
+      },
+    }),
+  });
+  return rows.map((r) => parseFirestoreDoc(r.document)).filter(Boolean);
+}
+
+async function queryRingingCalls(accessToken, projectId) {
+  const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents:runQuery`;
+  const rows = await firestoreRequest(accessToken, url, {
+    method: "POST",
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: "calls" }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "status" },
+            op: "EQUAL",
+            value: { stringValue: "ringing" },
+          },
+        },
+        limit: 50,
+      },
+    }),
+  });
+  return rows.map((r) => parseFirestoreDoc(r.document)).filter(Boolean);
+}
+
+async function pruneStaleTokens(accessToken, projectId, uid, currentTokens, staleTokens) {
+  if (!staleTokens || staleTokens.length === 0) return;
+  const staleSet = new Set(staleTokens);
+  const kept = currentTokens.filter((t) => !staleSet.has(t));
+  const userName = `projects/${projectId}/databases/(default)/documents/users/${encodeURIComponent(uid)}`;
+  const privName = `${userName}/private/account`;
+  await patchDocFields(accessToken, userName, { fcmTokens: kept }).catch(() => {});
+  await patchDocFields(accessToken, privName, { fcmTokens: kept }).catch(() => {});
+}
+
+async function sendFcmV1(accessToken, projectId, body, validateOnly = false) {
+  const url = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
+  const payload = validateOnly ? { ...body, validate_only: true } : body;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  if (res.ok) {
+    return { ok: true, unregistered: false };
+  }
+  const errJson = await res.json().catch(() => ({}));
+  return {
+    ok: false,
+    status: res.status,
+    unregistered: isUnregisteredFcmError(res.status, errJson),
+    errorCode: errJson?.error?.details?.find((d) => d?.errorCode)?.errorCode || errJson?.error?.status || `HTTP_${res.status}`,
+  };
+}
+
+async function run() {
+  const saPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  if (!saPath || !fs.existsSync(saPath)) {
+    throw new Error("Missing GOOGLE_APPLICATION_CREDENTIALS pointing to a service account JSON file.");
+  }
+  const sa = JSON.parse(fs.readFileSync(saPath, "utf8"));
+  if (sa.project_id !== DEFAULT_PROJECT_ID) {
+    throw new Error(`Service account project_id '${sa.project_id}' does not match expected '${DEFAULT_PROJECT_ID}'.`);
+  }
+
+  const accessToken = await getAccessToken(sa);
+  const nowMs = Date.now();
+  const users = await listActiveUsers(accessToken, DEFAULT_PROJECT_ID);
+  const userTokensMap = new Map();
+
+  let notifSent = 0;
+  let notifFailed = 0;
+  let callsSent = 0;
+  let tokensPruned = 0;
+
+  for (const userDoc of users) {
+    const tokens = await getUserTokens(accessToken, DEFAULT_PROJECT_ID, userDoc);
+    if (tokens.length === 0) continue;
+    userTokensMap.set(userDoc.id, tokens);
+
+    const unread = await queryUnreadNotifications(accessToken, DEFAULT_PROJECT_ID, userDoc.id);
+    const pending = unread.filter((doc) => shouldDispatchNotificationDoc(userDoc.id, doc, nowMs));
+
+    const staleSet = new Set();
+    for (const notifDoc of pending) {
+      if (!DRY_RUN) {
+        await patchDocFields(accessToken, notifDoc.name, { pushDispatched: true });
+      }
+      let docSuccess = 0;
+      for (const token of tokens) {
+        const msg = buildFcmV1Message(
+          token,
+          userDoc.id,
+          {
+            ...notifDoc.data,
+            notificationId: notifDoc.id,
+          },
+          nowMs
+        );
+        const res = await sendFcmV1(accessToken, DEFAULT_PROJECT_ID, msg, DRY_RUN);
+        if (res.ok) {
+          docSuccess++;
+          notifSent++;
+        } else {
+          notifFailed++;
+          if (res.unregistered) staleSet.add(token);
+        }
+      }
+      if (!DRY_RUN) {
+        await patchDocFields(accessToken, notifDoc.name, {
+          deliveryStatus: docSuccess > 0 ? "queued" : "saved",
+          pushDispatched: true,
+        }).catch(() => {});
+      }
+    }
+
+    if (!DRY_RUN && staleSet.size > 0) {
+      await pruneStaleTokens(accessToken, DEFAULT_PROJECT_ID, userDoc.id, tokens, [...staleSet]);
+      tokensPruned += staleSet.size;
+    }
+  }
+
+  // Dispatch any fresh ringing calls not yet claimed
+  const ringingCalls = await queryRingingCalls(accessToken, DEFAULT_PROJECT_ID);
+  for (const callDoc of ringingCalls) {
+    const d = callDoc.data || {};
+    if (d.callPushDispatched === true) continue;
+    const createdAtMs = typeof d.createdAt === "number" ? d.createdAt : nowMs;
+    if (nowMs - createdAtMs > CALL_MAX_AGE_MS) continue;
+    const receiverUid = String(d.receiverUid || "").trim();
+    if (!receiverUid || receiverUid === String(d.callerUid || "").trim()) continue;
+    const tokens = userTokensMap.get(receiverUid) || [];
+    if (tokens.length === 0) continue;
+
+    if (!DRY_RUN) {
+      await patchDocFields(accessToken, callDoc.name, { callPushDispatched: true });
+    }
+    const isVideo = d.callType === "video";
+    const callerName = String(d.callerName || "Someone").trim() || "Someone";
+    for (const token of tokens) {
+      const msg = buildFcmV1Message(
+        token,
+        receiverUid,
+        {
+          type: isVideo ? "video_call" : "voice_call",
+          title: isVideo ? "Incoming Video Call" : "Incoming Voice Call",
+          body: `${callerName} is calling you...`,
+          targetId: callDoc.id,
+          callId: callDoc.id,
+          callerUid: d.callerUid || "",
+          callerName,
+          callerPhotoUrl: d.callerPhotoUrl || "",
+          callType: isVideo ? "video" : "voice",
+          notificationId: `call_${callDoc.id}`,
+          createdAtMs,
+        },
+        nowMs
+      );
+      const res = await sendFcmV1(accessToken, DEFAULT_PROJECT_ID, msg, DRY_RUN);
+      if (res.ok) callsSent++;
+    }
+  }
+
+  console.log(
+    JSON.stringify({
+      projectId: DEFAULT_PROJECT_ID,
+      dryRun: DRY_RUN,
+      activeUsersScanned: users.length,
+      usersWithTokens: userTokensMap.size,
+      notificationsSent: notifSent,
+      notificationsFailed: notifFailed,
+      callsSent,
+      staleTokensPruned: tokensPruned,
+    })
+  );
+}
+
+if (require.main === module) {
+  run().catch((err) => {
+    console.error(`FCM dispatcher failed: ${err.message}`);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  resolveChannelId,
+  isCallNotificationType,
+  mergeUniqueFcmTokens,
+  shouldDispatchNotificationDoc,
+  buildFcmV1Message,
+  isUnregisteredFcmError,
+  fromFirestoreValue,
+  parseFirestoreDoc,
+};

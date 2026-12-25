@@ -597,6 +597,7 @@ private fun AuthenticatedAppContent(
             return@LaunchedEffect
         }
         if (payload.notificationDocId.isNotBlank()) {
+            NotificationDeduplicator.markIfNew(context, currentUserId, payload.notificationDocId)
             coroutineScope.launch {
                 repository.markNotificationAsRead(payload.notificationDocId)
             }
