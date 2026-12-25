@@ -24,9 +24,11 @@ class PushAndCallPolicyUnitTest {
             "match",
             "match_accepted",
             "match_rejected",
+            "missed_call",
             "admin_announcement",
             "welcome",
-            "system"
+            "system",
+            "safety"
         )
         for (type in ordinaryTypes) {
             assertFalse(
@@ -91,6 +93,14 @@ class PushAndCallPolicyUnitTest {
         assertEquals("bondly_calls_v2_channel", BondlyNotificationManager.resolveChannelId("video_call"))
         assertEquals("bondly_calls_v2_channel", BondlyNotificationManager.resolveChannelId("call"))
         assertEquals("bondly_calls_v2_channel", BondlyNotificationManager.resolveChannelId("call_cancel"))
+        assertEquals(
+            BondlyNotificationManager.CHANNEL_MISSED_CALLS,
+            BondlyNotificationManager.resolveChannelId("missed_call")
+        )
+        assertNotEquals(
+            BondlyNotificationManager.CHANNEL_CALLS,
+            BondlyNotificationManager.resolveChannelId("missed_call")
+        )
 
         assertEquals(
             BondlyNotificationManager.CHANNEL_MESSAGES,

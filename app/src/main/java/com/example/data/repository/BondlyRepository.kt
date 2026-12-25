@@ -4089,6 +4089,28 @@ class BondlyRepository(
                 }
             }
             firestore.collection("calls").document(callId).update(updates).await()
+            if (status == "missed" || status == "timeout") {
+                try {
+                    val callSnap = firestore.collection("calls").document(callId).get(Source.SERVER).await()
+                    val session = callSnap.toObject(CallSession::class.java)
+                    if (session != null && session.receiverUid.isNotBlank() && session.callerUid.isNotBlank()) {
+                        val isVideo = session.callType == "video"
+                        val callerName = session.callerName.ifBlank { "Someone" }
+                        createNotification(
+                            targetUid = session.receiverUid,
+                            title = if (isVideo) "Missed Video Call" else "Missed Voice Call",
+                            message = "You missed a ${if (isVideo) "video" else "voice"} call from $callerName.",
+                            type = "missed_call",
+                            targetId = callId,
+                            senderName = callerName,
+                            senderPhotoUrl = session.callerPhotoUrl,
+                            customId = "missed_call_$callId"
+                        )
+                    }
+                } catch (notifErr: Exception) {
+                    Log.w("BondlyRepo", "missed_call notification skipped for callId=$callId: ${notifErr.message}")
+                }
+            }
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
@@ -4968,7 +4990,7 @@ class BondlyRepository(
             )
 
             val summary = if (tokenCount > 0) {
-                "Message saved to inbox and push queued for $tokenCount registered device(s)."
+                "Message saved to user's inbox. $tokenCount registered push device(s) found; background push delivery requires an active server-side FCM sender."
             } else {
                 "Message saved to user's inbox. Recipient currently has 0 registered push devices."
             }

@@ -294,7 +294,7 @@ fun NotificationsScreen(
                                             onNavigateToProfile(item.targetId)
                                         }
                                     }
-                                    "match", "match_accepted", "chat", "message", "call", "voice_call", "video_call" -> {
+                                    "match", "match_accepted", "chat", "message", "call", "voice_call", "video_call", "missed_call" -> {
                                         onNavigateToMatches()
                                     }
                                     "admin_announcement" -> {
@@ -424,6 +424,7 @@ private fun NotificationCard(
     val (icon, iconColor) = when (item.type) {
         "welcome" -> Icons.Filled.AutoAwesome to palette.brandPrimary
         "call", "voice_call", "video_call" -> Icons.Filled.Call to SuperLikeBlue
+        "missed_call" -> Icons.Filled.PhoneMissed to ErrorRed
         "admin_announcement" -> Icons.Filled.Campaign to BondlyGold
         "match_accepted", "match" -> Icons.Filled.Celebration to palette.brandPrimary
         "match_rejected" -> Icons.Filled.Cancel to WarningOrange

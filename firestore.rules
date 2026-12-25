@@ -221,7 +221,7 @@ service cloud.firestore {
           'welcome',
           'match_request', 'match_accepted', 'match_rejected', 'match',
           'chat', 'message',
-          'call', 'voice_call', 'video_call',
+          'call', 'voice_call', 'video_call', 'missed_call',
           'admin_announcement', 'system', 'safety'
         ] &&
         optionalString(data, 'id', 128) &&
@@ -747,6 +747,13 @@ service cloud.firestore {
                   request.auth.uid != userId &&
                   hasConfirmedMatch(request.auth.uid, userId) &&
                   !isBlockedPair(request.auth.uid, userId)
+                ) ||
+                (
+                  incoming().type == 'missed_call' &&
+                  (
+                    isOwner(userId) ||
+                    (request.auth.uid != userId && hasConfirmedMatch(request.auth.uid, userId) && !isBlockedPair(request.auth.uid, userId))
+                  )
                 ) ||
                 (
                   incoming().type == 'safety' &&

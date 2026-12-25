@@ -66,6 +66,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
         // Persist immediately so token sync retries on next launch/sign-in if offline or signed out
         savePendingToken(applicationContext, cleanToken)
 
+        Log.i(TAG, "onNewToken received (length=${cleanToken.length}, signedIn=${Firebase.auth.currentUser != null})")
         if (Firebase.auth.currentUser != null) {
             // Execute synchronously on FCM worker thread so the OS doesn't freeze/kill before write finishes
             val synced = try {
@@ -80,6 +81,9 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
             }
             if (synced) {
                 clearPendingToken(applicationContext)
+                Log.i(TAG, "onNewToken synced to Firestore successfully.")
+            } else {
+                Log.w(TAG, "onNewToken cached locally; will retry on next launch/reconnect.")
             }
         }
     }
@@ -93,6 +97,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
         val notification = remoteMessage.notification
         val type = data["type"]?.trim()?.takeIf { it.isNotBlank() } ?: "system"
         val normalizedType = type.lowercase()
+        Log.d(TAG, "onMessageReceived type=$normalizedType hasNotification=${notification != null} hasData=${data.isNotEmpty()}")
 
         if (normalizedType == "call_cancel") {
             val callId = data["callId"]?.takeIf { it.isNotBlank() } ?: data["targetId"].orEmpty()
@@ -232,6 +237,8 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                 notificationDocId = notificationDocId,
                 recipientUid = signedInUid
             )
+        } else {
+            Log.d(TAG, "Skipped system tray post for type=$normalizedType shouldPost=$shouldPost isForeground=$isForeground")
         }
 
         if (notificationDocId.isNotBlank()) {

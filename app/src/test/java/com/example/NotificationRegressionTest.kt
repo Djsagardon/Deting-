@@ -236,6 +236,7 @@ class NotificationRegressionTest {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val channelIds = nm.notificationChannels.map { it.id }.toSet()
             assertTrue(channelIds.contains(BondlyNotificationManager.CHANNEL_CALLS))
+            assertTrue(channelIds.contains(BondlyNotificationManager.CHANNEL_MISSED_CALLS))
             assertTrue(channelIds.contains(BondlyNotificationManager.CHANNEL_MATCHES))
             assertTrue(channelIds.contains(BondlyNotificationManager.CHANNEL_MESSAGES))
             assertTrue(channelIds.contains(BondlyNotificationManager.CHANNEL_ANNOUNCEMENTS))
@@ -266,6 +267,16 @@ class NotificationRegressionTest {
 
         BondlyNotificationManager.showSystemNotification(
             context = context,
+            title = "Missed Voice Call",
+            message = "You missed a voice call from Aarav.",
+            type = "missed_call",
+            targetId = "call_missed_1",
+            senderName = "Aarav",
+            notificationIdKey = "missed_call_call_missed_1"
+        )
+
+        BondlyNotificationManager.showSystemNotification(
+            context = context,
             title = "",
             message = "",
             type = "unexpected_type",
@@ -277,8 +288,8 @@ class NotificationRegressionTest {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val shadowNm = Shadows.shadowOf(nm)
         assertTrue(
-            "Expected all 3 distinct notifications to be posted without colliding or crashing",
-            shadowNm.allNotifications.size >= 3
+            "Expected all 4 distinct notifications to be posted without colliding or crashing",
+            shadowNm.allNotifications.size >= 4
         )
     }
 

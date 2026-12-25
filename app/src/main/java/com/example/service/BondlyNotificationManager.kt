@@ -22,6 +22,7 @@ object BondlyNotificationManager {
     private const val LEGACY_CHANNEL_CALLS = "bondly_calls_channel"
 
     const val CHANNEL_CALLS = "bondly_calls_v2_channel"
+    const val CHANNEL_MISSED_CALLS = "bondly_missed_calls_channel"
     const val CHANNEL_MATCHES = "bondly_matches_channel"
     const val CHANNEL_MESSAGES = "bondly_messages_channel"
     const val CHANNEL_ANNOUNCEMENTS = "bondly_announcements_channel"
@@ -67,6 +68,16 @@ object BondlyNotificationManager {
                 }
             }
 
+            val missedCallChannel = NotificationChannel(
+                CHANNEL_MISSED_CALLS,
+                "Missed Calls",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Missed voice and video calls on Mini Match"
+                enableVibration(true)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+
             val matchChannel = NotificationChannel(
                 CHANNEL_MATCHES,
                 "Matches & Requests",
@@ -106,6 +117,7 @@ object BondlyNotificationManager {
             notificationManager.createNotificationChannels(
                 listOf(
                     callChannel,
+                    missedCallChannel,
                     matchChannel,
                     messageChannel,
                     announcementChannel,
@@ -121,6 +133,7 @@ object BondlyNotificationManager {
     fun resolveChannelId(type: String): String {
         return when (type.trim().lowercase()) {
             "call", "voice_call", "video_call", "call_cancel" -> CHANNEL_CALLS
+            "missed_call" -> CHANNEL_MISSED_CALLS
             "match_request", "match", "match_accepted", "match_rejected" -> CHANNEL_MATCHES
             "chat", "message" -> CHANNEL_MESSAGES
             "admin_announcement" -> CHANNEL_ANNOUNCEMENTS
@@ -239,8 +252,16 @@ object BondlyNotificationManager {
                 .setPriority(
                     when {
                         isCall -> NotificationCompat.PRIORITY_MAX
-                        safeType in setOf("match_request", "admin_announcement", "chat", "message") ->
-                            NotificationCompat.PRIORITY_HIGH
+                        safeType.lowercase() in setOf(
+                            "match_request",
+                            "match_accepted",
+                            "match_rejected",
+                            "missed_call",
+                            "admin_announcement",
+                            "chat",
+                            "message",
+                            "safety"
+                        ) -> NotificationCompat.PRIORITY_HIGH
                         else -> NotificationCompat.PRIORITY_DEFAULT
                     }
                 )
@@ -303,8 +324,9 @@ object BondlyNotificationManager {
                 }
             } else {
                 builder.setStyle(NotificationCompat.BigTextStyle().bigText(safeMessage))
-                if (safeType == "admin_announcement" || safeType == "chat" || safeType == "message") {
-                    builder.setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                when (safeType.lowercase()) {
+                    "missed_call" -> builder.setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+                    "admin_announcement", "chat", "message" -> builder.setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 }
             }
 

@@ -198,8 +198,13 @@ fun BondlyApp(
                 if (onboardingUserId.isNotBlank() && isOnline) {
                     try {
                         val pending = com.example.service.BondlyFirebaseMessagingService.getPendingToken(context)
-                        val token = FirebaseMessaging.getInstance().token.await()?.trim().orEmpty()
-                            .ifBlank { pending.orEmpty() }
+                        val fetched = try {
+                            FirebaseMessaging.getInstance().token.await()?.trim().orEmpty()
+                        } catch (fetchErr: Exception) {
+                            android.util.Log.w("BondlyApp", "Onboarding FCM fetch failed, using pending: ${fetchErr.message}")
+                            ""
+                        }
+                        val token = fetched.ifBlank { pending.orEmpty() }
                         if (token.isNotEmpty() && repository.registerFcmToken(token)) {
                             com.example.service.BondlyFirebaseMessagingService.clearPendingToken(context)
                         }
@@ -305,8 +310,13 @@ private fun AuthenticatedAppContent(
         if (currentUserId.isNotEmpty() && isOnline) {
             try {
                 val pending = com.example.service.BondlyFirebaseMessagingService.getPendingToken(context)
-                val token = FirebaseMessaging.getInstance().token.await()?.trim().orEmpty()
-                    .ifBlank { pending.orEmpty() }
+                val fetched = try {
+                    FirebaseMessaging.getInstance().token.await()?.trim().orEmpty()
+                } catch (fetchErr: Exception) {
+                    android.util.Log.w("BondlyApp", "FCM token fetch failed, falling back to pending: ${fetchErr.message}")
+                    ""
+                }
+                val token = fetched.ifBlank { pending.orEmpty() }
                 if (token.isNotEmpty() && repository.registerFcmToken(token)) {
                     com.example.service.BondlyFirebaseMessagingService.clearPendingToken(context)
                 }
@@ -649,6 +659,20 @@ private fun AuthenticatedAppContent(
                     } else {
                         tappedRingingCall = session
                     }
+                }
+            }
+            "missed_call" -> {
+                if (payload.targetId.isNotBlank()) {
+                    val session = repository.getCallSession(payload.targetId)
+                    val isParticipant = session != null &&
+                        (session.callerUid == currentUserId || session.receiverUid == currentUserId || isCurrentAdmin)
+                    if (isParticipant) {
+                        navigateTo(Screen.CallDetails(session.callId))
+                    } else {
+                        navigateTo(Screen.CallHistory)
+                    }
+                } else {
+                    navigateTo(Screen.CallHistory)
                 }
             }
             "match_request", "profile" -> {

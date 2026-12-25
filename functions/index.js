@@ -1939,6 +1939,8 @@ function resolveChannelId(type) {
     case "video_call":
     case "call_cancel":
       return "bondly_calls_v2_channel";
+    case "missed_call":
+      return "bondly_missed_calls_channel";
     case "match":
     case "match_request":
     case "match_accepted":
@@ -1991,9 +1993,16 @@ function buildOrdinaryAndroidPushConfig(payload = {}) {
   const notificationConfig = {
     channelId,
     sound: "default",
-    priority: ["match_request", "admin_announcement", "chat", "message"].includes(
-      String(payload.type || "").trim().toLowerCase()
-    )
+    priority: [
+      "match_request",
+      "match_accepted",
+      "match_rejected",
+      "missed_call",
+      "admin_announcement",
+      "chat",
+      "message",
+      "safety",
+    ].includes(String(payload.type || "").trim().toLowerCase())
       ? "high"
       : "default",
   };
@@ -2344,8 +2353,65 @@ exports.onCallSessionUpdated = onDocumentUpdated(
             { merge: true }
           );
         }
+
+        // Send idempotent missed_call notification when an unanswered ringing call expires
+        if (after.status === "missed" || after.status === "timeout") {
+          const missedNotifId = `missed_call_${callId}`;
+          const missedNotifRef = db
+            .collection("users")
+            .doc(receiverUid)
+            .collection("notifications")
+            .doc(missedNotifId);
+          const isVideo = after.callType === "video";
+          const callerName = String(after.callerName || "Someone").trim() || "Someone";
+          const missedTitle = isVideo ? "Missed Video Call" : "Missed Voice Call";
+          const missedBody = `You missed a ${isVideo ? "video" : "voice"} call from ${callerName}.`;
+
+          const shouldSendMissedPush = await db.runTransaction(async (tx) => {
+            const existing = await tx.get(missedNotifRef);
+            if (existing.exists && existing.data()?.pushDispatched === true) {
+              return false;
+            }
+            if (!existing.exists) {
+              tx.set(missedNotifRef, {
+                id: missedNotifId,
+                userId: receiverUid,
+                title: missedTitle,
+                message: missedBody,
+                type: "missed_call",
+                targetId: callId,
+                senderName: callerName,
+                senderPhotoUrl: String(after.callerPhotoUrl || ""),
+                read: false,
+                delivered: false,
+                deliveryStatus: "saved",
+                pushDispatched: true,
+                ...buildNotificationLifecycleFields("missed_call"),
+                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+              });
+            } else {
+              tx.set(missedNotifRef, { pushDispatched: true }, { merge: true });
+            }
+            return true;
+          });
+
+          if (shouldSendMissedPush) {
+            const pushRes = await sendPushToUser(receiverUid, {
+              notificationId: missedNotifId,
+              type: "missed_call",
+              title: missedTitle,
+              message: missedBody,
+              targetId: callId,
+              senderName: callerName,
+              senderId: callerUid,
+            });
+            if (pushRes.successCount > 0) {
+              await missedNotifRef.set({ deliveryStatus: "queued" }, { merge: true }).catch(() => {});
+            }
+          }
+        }
       } catch (err) {
-        logger.error("onCallSessionUpdated cancel push failed", { callId, err: err.message });
+        logger.error("onCallSessionUpdated cancel/missed push failed", { callId, err: err.message });
       }
     }
   }
