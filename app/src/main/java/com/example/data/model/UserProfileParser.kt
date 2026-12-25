@@ -105,6 +105,8 @@ object UserProfileParser {
         val faceVerificationConsentAt = coerceTimestamp(raw["faceVerificationConsentAt"])
         val faceVerificationUpdatedAt = coerceTimestamp(raw["faceVerificationUpdatedAt"])
         val accountStatus = firstNonBlankString(raw, "accountStatus") ?: "active"
+        val chatRestrictedUntil = coerceTimestamp(raw["chatRestrictedUntil"])
+        val chatRestrictionReason = firstNonBlankString(raw, "chatRestrictionReason") ?: ""
         val allowCallsFrom = firstNonBlankString(raw, "allowCallsFrom") ?: "matches"
         val showOnlineStatus = coerceBoolean(raw["showOnlineStatus"], true)
         val isOnline = coerceBoolean(raw["isOnline"], false)
@@ -150,6 +152,8 @@ object UserProfileParser {
             faceVerificationConsentAt = faceVerificationConsentAt,
             faceVerificationUpdatedAt = faceVerificationUpdatedAt,
             accountStatus = accountStatus,
+            chatRestrictedUntil = chatRestrictedUntil,
+            chatRestrictionReason = chatRestrictionReason,
             allowCallsFrom = allowCallsFrom,
             showOnlineStatus = showOnlineStatus,
             isOnline = isOnline,

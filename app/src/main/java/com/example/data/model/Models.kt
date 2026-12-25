@@ -36,6 +36,8 @@ data class UserProfile(
     val faceVerificationConsentAt: Timestamp? = null,
     val faceVerificationUpdatedAt: Timestamp? = null,
     val accountStatus: String = "active", // "active", "suspended", "banned"
+    val chatRestrictedUntil: Timestamp? = null,
+    val chatRestrictionReason: String = "",
     val allowCallsFrom: String = "matches",
     val showOnlineStatus: Boolean = true,
     val isOnline: Boolean = false,
@@ -267,6 +269,30 @@ data class Report(
 ) {
     @get:Exclude val reportId: String get() = id
 }
+
+@IgnoreExtraProperties
+data class ContactProtectionReport(
+    val id: String = "",
+    val senderUid: String = "",
+    val recipientUid: String = "",
+    val matchId: String = "",
+    val category: String = "phone_number", // "phone_number", "social_media", "hashtag", "external_contact", "abusive_language", "harassment", "threat_or_coercion", "hate_speech", "sexual_harassment"
+    val severity: String = "MEDIUM", // "LOW", "MEDIUM", "HIGH"
+    val detectionReason: String = "",
+    val matchedPatternType: String = "",
+    val confidence: String = "HIGH", // "MEDIUM", "HIGH"
+    val confidenceScore: Int = 0,
+    val redactedPreview: String = "",
+    val violationCount: Int = 1,
+    val priority: String = "normal", // "normal", "escalated"
+    val status: String = "pending", // "pending", "under_review", "approved", "rejected", "warned", "temp_restricted", "suspended"
+    val actionTaken: String = "none", // "none", "approved", "rejected", "warning", "temporary_restriction", "suspended"
+    val moderatorUid: String = "",
+    val moderatorNotes: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val reviewedAt: Timestamp? = null
+)
 
 @IgnoreExtraProperties
 data class NotificationItem(

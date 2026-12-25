@@ -221,6 +221,8 @@ service cloud.firestore {
         (!('role' in data) || data.role == null || data.role in ['user', 'admin']) &&
         (!('accountStatus' in data) || data.accountStatus == null ||
           data.accountStatus in ['active', 'suspended', 'banned']) &&
+        optionalTimestamp(data, 'chatRestrictedUntil') &&
+        optionalString(data, 'chatRestrictionReason', 300) &&
         (!('verificationStatus' in data) || data.verificationStatus == null ||
           data.verificationStatus in ['unverified', 'pending', 'verified', 'rejected']) &&
         (!('allowCallsFrom' in data) || data.allowCallsFrom == null ||
@@ -455,6 +457,38 @@ service cloud.firestore {
         optionalTimestamp(data, 'updatedAt');
     }
 
+    function isValidContactProtectionReport(data) {
+      return data.senderUid is string && data.senderUid.size() >= 1 && data.senderUid.size() <= 128 &&
+        data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 &&
+        data.senderUid != data.recipientUid &&
+        data.matchId is string && data.matchId.size() >= 1 && data.matchId.size() <= 128 &&
+        data.detectionReason is string && data.detectionReason.size() >= 1 && data.detectionReason.size() <= 300 &&
+        data.matchedPatternType is string && data.matchedPatternType.size() >= 1 && data.matchedPatternType.size() <= 60 &&
+        data.confidence is string && data.confidence in ['MEDIUM', 'HIGH'] &&
+        data.confidenceScore is int && data.confidenceScore >= 0 && data.confidenceScore <= 100 &&
+        data.redactedPreview is string && data.redactedPreview.size() <= 500 &&
+        data.violationCount is int && data.violationCount >= 1 && data.violationCount <= 10000 &&
+        data.priority is string && data.priority in ['normal', 'escalated'] &&
+        data.status is string && data.status in [
+          'pending', 'under_review', 'approved', 'rejected',
+          'warned', 'temp_restricted', 'suspended'
+        ] &&
+        (!('actionTaken' in data) || data.actionTaken == null || data.actionTaken in [
+          '', 'none', 'approved', 'rejected', 'warning', 'temporary_restriction', 'suspended'
+        ]) &&
+        (!('category' in data) || data.category == null || data.category in [
+          'phone_number', 'social_media', 'hashtag', 'external_contact',
+          'abusive_language', 'harassment', 'threat_or_coercion', 'hate_speech', 'sexual_harassment'
+        ]) &&
+        (!('severity' in data) || data.severity == null || data.severity in ['LOW', 'MEDIUM', 'HIGH']) &&
+        optionalString(data, 'id', 128) &&
+        optionalString(data, 'moderatorUid', 128) &&
+        optionalString(data, 'moderatorNotes', 2000) &&
+        optionalTimestamp(data, 'createdAt') &&
+        optionalTimestamp(data, 'updatedAt') &&
+        optionalTimestamp(data, 'reviewedAt');
+    }
+
     function isValidUserSession(data) {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
         data.durationSeconds is int && data.durationSeconds >= 1 && data.durationSeconds <= 86400 &&
@@ -597,7 +631,8 @@ service cloud.firestore {
             ('faceVerificationStatus' in ex && ex.faceVerificationStatus == 'verified')) &&
           (!('welcomeNotificationSent' in ex) ||
             ex.welcomeNotificationSent != true ||
-            (('welcomeNotificationSent' in inc) && inc.welcomeNotificationSent == true));
+            (('welcomeNotificationSent' in inc) && inc.welcomeNotificationSent == true)) &&
+          (!inc.diff(ex).affectedKeys().hasAny(['chatRestrictedUntil', 'chatRestrictionReason']));
       }
 
       function memberIdImmutableOnceSet(inc, ex) {
@@ -689,6 +724,8 @@ service cloud.firestore {
           role == 'moderator' &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'accountStatus',
+            'chatRestrictedUntil',
+            'chatRestrictionReason',
             'verificationStatus',
             'faceVerificationStatus',
             'faceVerificationReason',
@@ -855,6 +892,7 @@ service cloud.firestore {
           isValidNotification(incoming(), userId) &&
           (
             isAdmin() ||
+            (isModerator() && incoming().type == 'safety') ||
             (
               isActiveAccount() &&
               (
@@ -1615,6 +1653,58 @@ service cloud.firestore {
       // Only moderators/super admins can update or dismiss reports.
       allow update: if isModerator() && isValidReport(incoming());
       allow delete: if isModerator();
+    }
+
+    // =========================================================================
+    // 9B. Contact Protection & Review Reports (Automated Phone-Number Blocking)
+    // =========================================================================
+    // Spark-compatible: Clients can submit ONLY redacted high-confidence reports
+    // for their own confirmed matches. Reading, reviewing, and taking action is
+    // strictly restricted to active moderators & super_admins.
+
+    match /contact_protection_reports/{reportId} {
+      function isVerifiedMatchPair(matchId, uidA, uidB) {
+        let matchPath = /databases/$(database)/documents/matches/$(matchId);
+        return exists(matchPath) &&
+          (
+            (get(matchPath).data.users is list && uidA in get(matchPath).data.users && uidB in get(matchPath).data.users) ||
+            (get(matchPath).data.user1Id == uidA && get(matchPath).data.user2Id == uidB) ||
+            (get(matchPath).data.user1Id == uidB && get(matchPath).data.user2Id == uidA)
+          );
+      }
+
+      allow create: if isValidId(reportId) &&
+        isAuthenticated() &&
+        isValidContactProtectionReport(incoming()) &&
+        (
+          isSuperAdmin() ||
+          (
+            isActiveAccount() &&
+            incoming().senderUid == request.auth.uid &&
+            isVerifiedMatchPair(incoming().matchId, incoming().senderUid, incoming().recipientUid) &&
+            incoming().status == 'pending' &&
+            (!('actionTaken' in incoming()) || incoming().actionTaken == null || incoming().actionTaken in ['', 'none']) &&
+            (!('moderatorUid' in incoming()) || incoming().moderatorUid == null || incoming().moderatorUid == '') &&
+            (!('moderatorNotes' in incoming()) || incoming().moderatorNotes == null || incoming().moderatorNotes == '') &&
+            (!('reviewedAt' in incoming()) || incoming().reviewedAt == null)
+          )
+        );
+
+      // Strictly confidential: ordinary users (including sender/recipient),
+      // finance admins, and analysts CANNOT read or list contact protection reports.
+      allow read: if isModerator();
+
+      // Only moderators/super admins can review and update status/decision fields.
+      allow update: if isModerator() &&
+        resource != null &&
+        isValidContactProtectionReport(incoming()) &&
+        incoming().senderUid == existing().senderUid &&
+        incoming().recipientUid == existing().recipientUid &&
+        incoming().matchId == existing().matchId &&
+        (!('moderatorUid' in incoming()) || incoming().moderatorUid == null || incoming().moderatorUid == '' || incoming().moderatorUid == request.auth.uid);
+
+      // Preserve moderation history; only super_admin may delete.
+      allow delete: if isSuperAdmin();
     }
 
     // =========================================================================

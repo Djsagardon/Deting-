@@ -21,25 +21,30 @@ object FirestoreErrorHandler {
 }
 
 object ContactSharingFilter {
-    private val PHONE_PATTERN = Pattern.compile("(\\+?[0-9]{1,3}[- .]?)?([0-9]{10}|[0-9]{3}[- .][0-9]{3}[- .][0-9]{4})")
-    private val INSTA_PATTERN = Pattern.compile("(?i)(insta|ig|snap|telegram|wa\\.me|whatsapp|t\\.me)[\\s:@]+[a-zA-Z0-9_.]+")
-
     data class CheckResult(
         val isRestricted: Boolean,
-        val reason: String = ""
+        val reason: String = "",
+        val isPhoneNumberViolation: Boolean = false,
+        val detection: ContactProtectionDetector.DetectionResult? = null,
+        val decision: ChatSafetyModerationEngine.ModerationDecision? = null
     )
 
-    fun checkMessage(text: String, userLevel: Int, isAdmin: Boolean = false): CheckResult {
+    fun checkMessage(text: String, userLevel: Int = 1, isAdmin: Boolean = false): CheckResult {
         if (isAdmin) {
             return CheckResult(false)
         }
-        if (userLevel < 2) {
-            if (PHONE_PATTERN.matcher(text).find()) {
-                return CheckResult(true, "Sharing mobile numbers is unlocked at Level 2. Keep conversations on Mini Match for your safety!")
-            }
-            if (INSTA_PATTERN.matcher(text).find()) {
-                return CheckResult(true, "Sharing external handles requires Level 2. Mini Match protects your privacy until trust is built.")
-            }
+        val decision = ChatSafetyModerationEngine.evaluateMessage(text, isAdmin = false)
+        if (decision.isBlocked) {
+            val phoneDetection = if (decision.category == ChatSafetyModerationEngine.ViolationCategory.PHONE_NUMBER) {
+                ContactProtectionDetector.analyze(text)
+            } else null
+            return CheckResult(
+                isRestricted = true,
+                reason = decision.warningBody,
+                isPhoneNumberViolation = decision.category == ChatSafetyModerationEngine.ViolationCategory.PHONE_NUMBER,
+                detection = phoneDetection,
+                decision = decision
+            )
         }
         return CheckResult(false)
     }

@@ -26,6 +26,8 @@
         "profileCompleted": { "type": "boolean", "description": "Onboarding completion status" },
         "verificationStatus": { "type": "string", "enum": ["unverified", "pending", "verified", "rejected"] },
         "accountStatus": { "type": "string", "enum": ["active", "suspended", "banned"] },
+        "chatRestrictedUntil": { "type": "string", "format": "date-time" },
+        "chatRestrictionReason": { "type": "string" },
         "allowCallsFrom": { "type": "string", "enum": ["matches", "everyone", "nobody"] },
         "showOnlineStatus": { "type": "boolean", "description": "Show online indicator" },
         "isOnline": { "type": "boolean", "description": "Current presence status" },
@@ -267,6 +269,53 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["reporterUid", "reportedUid", "status"]
+    },
+    "ContactProtectionReport": {
+      "title": "ContactProtectionReport",
+      "description": "Redacted moderation report created when automated chat safety or contact protection blocks a chat message (strictly moderator-readable)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "senderUid": { "type": "string" },
+        "recipientUid": { "type": "string" },
+        "matchId": { "type": "string" },
+        "category": {
+          "type": "string",
+          "enum": [
+            "phone_number",
+            "social_media",
+            "hashtag",
+            "external_contact",
+            "abusive_language",
+            "harassment",
+            "threat_or_coercion",
+            "hate_speech",
+            "sexual_harassment"
+          ]
+        },
+        "severity": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH"] },
+        "detectionReason": { "type": "string" },
+        "matchedPatternType": { "type": "string" },
+        "confidence": { "type": "string", "enum": ["MEDIUM", "HIGH"] },
+        "confidenceScore": { "type": "integer" },
+        "redactedPreview": { "type": "string", "description": "Message preview with detected phone numbers, emails, links, handles, and hashtags masked" },
+        "violationCount": { "type": "integer" },
+        "priority": { "type": "string", "enum": ["normal", "escalated"] },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "under_review", "approved", "rejected", "warned", "temp_restricted", "suspended"]
+        },
+        "actionTaken": {
+          "type": "string",
+          "enum": ["", "none", "approved", "rejected", "warning", "temporary_restriction", "suspended"]
+        },
+        "moderatorUid": { "type": "string" },
+        "moderatorNotes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "reviewedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderUid", "recipientUid", "matchId", "detectionReason", "matchedPatternType", "confidence", "confidenceScore", "redactedPreview", "violationCount", "priority", "status"]
     },
     "UserSession": {
       "title": "UserSession",
@@ -594,6 +643,10 @@
     "/reports/{reportId}": {
       "schema": { "$ref": "#/entities/Report" },
       "description": "Account and content moderation reports"
+    },
+    "/contact_protection_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/ContactProtectionReport" },
+      "description": "Redacted Contact Protection & Review moderation reports (strictly moderator/super_admin readable)"
     },
     "/user_sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/UserSession" },

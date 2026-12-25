@@ -58,6 +58,10 @@ import com.example.util.AsiaKolkataTime
 import com.example.util.BondlyErrorClassifier
 import com.example.util.BondlyImageCache
 import com.example.util.BondlyImageTier
+import com.example.util.ChatModerationBlockedException
+import com.example.util.ChatSafetyModerationEngine
+import com.example.util.ContactProtectionBlockedException
+import com.example.util.ContactProtectionDetector
 import com.example.util.ContactSharingFilter
 import com.example.util.NetworkConnectivityManager
 import kotlinx.coroutines.launch
@@ -989,6 +993,9 @@ fun ActiveChatView(
     var pendingClientMessageId by remember(match.id) { mutableStateOf<String?>(null) }
     var isSending by remember(match.id) { mutableStateOf(false) }
     var warningMessage by remember(match.id) { mutableStateOf<String?>(null) }
+    var activeSafetyWarning by remember(match.id) {
+        mutableStateOf<Pair<ChatSafetyModerationEngine.ModerationDecision, Int>?>(null)
+    }
     var fullScreenPhotoUrl by remember { mutableStateOf<String?>(null) }
     var messageForAction by remember { mutableStateOf<ChatMessage?>(null) }
 
@@ -1020,6 +1027,67 @@ fun ActiveChatView(
         FullScreenImageViewer(
             photoUrls = listOf(fullScreenPhotoUrl!!),
             onDismiss = { fullScreenPhotoUrl = null }
+        )
+    }
+
+    // Category- & Severity-Specific Safety Warning Dialog
+    activeSafetyWarning?.let { (decision, count) ->
+        val warningBody = ChatSafetyModerationEngine.warningTextForDecision(decision, count)
+        val isHigh = decision.severity == ChatSafetyModerationEngine.SeverityLevel.HIGH
+        val warningTitle = decision.warningTitle.ifBlank { ChatSafetyModerationEngine.COMMUNITY_SAFETY_TITLE }
+        AlertDialog(
+            onDismissRequest = { activeSafetyWarning = null },
+            containerColor = palette.card,
+            titleContentColor = palette.textPrimary,
+            textContentColor = palette.textSecondary,
+            icon = {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(if (isHigh) ErrorRed.copy(alpha = 0.16f) else palette.destructiveSoft),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isHigh) Icons.Default.GppMaybe else Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = ErrorRed,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            },
+            title = {
+                Text(
+                    text = warningTitle,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    color = palette.textPrimary,
+                    modifier = Modifier.testTag("contact_warning_title")
+                )
+            },
+            text = {
+                Text(
+                    text = warningBody,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.textSecondary,
+                    modifier = Modifier.testTag("contact_warning_body")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { activeSafetyWarning = null },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isHigh) ErrorRed else palette.brandPrimary
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("contact_warning_acknowledge_button")
+                ) {
+                    Text("I Understand", color = TextWhite, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            modifier = Modifier.testTag("contact_warning_dialog")
         )
     }
 
@@ -1393,6 +1461,32 @@ fun ActiveChatView(
                         modifier = Modifier.testTag("chat_daily_quota_label")
                     )
                 }
+                if (!isAdmin) {
+                    HorizontalDivider(color = palette.border.copy(alpha = 0.4f), thickness = 0.5.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = palette.textMuted,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = ChatSafetyModerationEngine.PRIVACY_DISCLOSURE_CHAT,
+                            color = palette.textMuted,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("chat_privacy_disclosure")
+                        )
+                    }
+                }
             }
 
             // Message Input Bar — respects navigationBars and smoothly lifts with IME without double gap
@@ -1454,9 +1548,23 @@ fun ActiveChatView(
                                     ).show()
                                     return@IconButton
                                 }
-                                val check = ContactSharingFilter.checkMessage(toSend, userLevel, isAdmin)
-                                if (check.isRestricted) {
-                                    warningMessage = check.reason
+                                val safetyDecision = ChatSafetyModerationEngine.evaluateMessage(toSend, isAdmin)
+                                if (safetyDecision.isBlocked) {
+                                    // Immediately warn the sender without delivering the message
+                                    activeSafetyWarning = safetyDecision to 1
+                                    warningMessage = null
+                                    isSending = true
+                                    coroutineScope.launch {
+                                        val (count, _) = repository.reportChatSafetyViolation(
+                                            matchId = match.id,
+                                            recipientUidHint = partnerUid,
+                                            decision = safetyDecision
+                                        )
+                                        if (activeSafetyWarning != null) {
+                                            activeSafetyWarning = safetyDecision to count
+                                        }
+                                        isSending = false
+                                    }
                                     return@IconButton
                                 }
                                 val clientMsgId = pendingClientMessageId ?: UUID.randomUUID().toString()
@@ -1473,9 +1581,31 @@ fun ActiveChatView(
                                         inputText = ""
                                         pendingClientMessageId = null
                                     }.onFailure { err ->
-                                        val msg = err.localizedMessage
-                                            ?: BondlyErrorClassifier.getUserFriendlyMessage(err)
-                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                        when (err) {
+                                            is ChatModerationBlockedException -> {
+                                                activeSafetyWarning = err.decision to err.violationCount
+                                            }
+                                            is ContactProtectionBlockedException -> {
+                                                val fallbackDecision = ChatSafetyModerationEngine.ModerationDecision(
+                                                    isBlocked = true,
+                                                    shouldReport = true,
+                                                    category = ChatSafetyModerationEngine.ViolationCategory.PHONE_NUMBER,
+                                                    severity = ChatSafetyModerationEngine.SeverityLevel.MEDIUM,
+                                                    confidenceScore = err.detection.confidenceScore,
+                                                    reasonCode = err.detection.reasonCode,
+                                                    humanReason = err.detection.humanReason,
+                                                    redactedPreview = err.detection.redactedPreview,
+                                                    warningTitle = ContactProtectionDetector.WARNING_TITLE,
+                                                    warningBody = ContactProtectionDetector.WARNING_BODY
+                                                )
+                                                activeSafetyWarning = fallbackDecision to err.violationCount
+                                            }
+                                            else -> {
+                                                val msg = err.localizedMessage
+                                                    ?: BondlyErrorClassifier.getUserFriendlyMessage(err)
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
                                     }
                                     isSending = false
                                 }

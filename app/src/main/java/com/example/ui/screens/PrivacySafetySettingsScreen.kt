@@ -172,10 +172,10 @@ fun PrivacySafetySettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(18.dp)) {
-                    Text("Zero Contact Sharing Protection", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.brandPrimary)
+                    Text("Chat Safety & Contact Protection", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.brandPrimary)
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        "Mini Match's safety filter protects community members by blocking external contact info (phone numbers, WhatsApp links, payment handles) in early chats.",
+                        "Mini Match welcomes romantic, friendly, and respectful conversations. Before delivery, chat message text is screened automatically for abusive language, harassment, threats, phone numbers, external social media links/usernames, emails, and hashtags. Flagged messages are not delivered and may be reviewed by authorized moderators; repeated violations can lead to temporary restrictions or suspension after review. Automated screening is not perfect, and Mini Match does not secretly record voice or video calls or upload call audio/video for moderation.",
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textSecondary
                     )

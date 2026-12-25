@@ -7,6 +7,10 @@ import com.example.util.BcoinPolicy
 import com.example.util.BondlyCallableFallbackPolicy
 import com.example.util.BondlyErrorClassifier
 import com.example.util.BondlyMatchKeyHelper
+import com.example.util.ChatModerationBlockedException
+import com.example.util.ChatSafetyModerationEngine
+import com.example.util.ContactProtectionBlockedException
+import com.example.util.ContactProtectionDetector
 import com.example.util.DatabasePermissionException
 import com.example.util.GenderDiscoveryPolicy
 import com.example.util.InsufficientBcoinException
@@ -3042,6 +3046,32 @@ class BondlyRepository(
             return Result.failure(Exception("Image URL exceeds maximum allowed length."))
         }
 
+        // Defense-in-depth chat safety, contact protection, social contact & temp restriction check
+        val isAdminPreCheck = try { checkIsAdmin(myUid) } catch (_: Exception) { false }
+        if (!isAdminPreCheck) {
+            val activeRestriction = getActiveChatRestrictionMessage(myUid)
+            if (activeRestriction != null) {
+                return Result.failure(Exception(activeRestriction))
+            }
+            if (cleanText.isNotEmpty()) {
+                val decision = ChatSafetyModerationEngine.evaluateMessage(cleanText, isAdmin = false)
+                if (decision.isBlocked) {
+                    val outcome = reportChatSafetyViolation(
+                        matchId = cleanMatchId,
+                        recipientUidHint = "",
+                        decision = decision
+                    )
+                    return Result.failure(
+                        ChatModerationBlockedException(
+                            decision = decision,
+                            violationCount = outcome.first,
+                            reportId = outcome.second
+                        )
+                    )
+                }
+            }
+        }
+
         // Primary path: transactional Cloud Function (when deployed on Blaze)
         try {
             val payload = mutableMapOf<String, Any>(
@@ -3233,6 +3263,171 @@ class BondlyRepository(
                 Result.failure(Exception(BondlyErrorClassifier.getUserFriendlyMessage(e)))
             }
         }
+    }
+
+    /**
+     * Checks whether the signed-in user currently has an active moderator-applied
+     * temporary chat restriction. Returns a readable message if restricted, else null.
+     */
+    private suspend fun getActiveChatRestrictionMessage(uid: String): String? {
+        return try {
+            val userSnap = firestore.collection("users").document(uid).get(Source.SERVER).await()
+            val restrictedUntil = userSnap.getTimestamp("chatRestrictedUntil") ?: return null
+            val nowMs = System.currentTimeMillis()
+            val untilMs = restrictedUntil.toDate().time
+            if (untilMs > nowMs) {
+                val formatted = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(untilMs))
+                val reason = userSnap.getString("chatRestrictionReason").orEmpty()
+                    .ifBlank { "Temporary chat restriction following safety review." }
+                "Your chat access is temporarily restricted until $formatted. $reason"
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Records a high-confidence blocked phone-number attempt:
+     * 1. Updates the sender's private monotonic violation counter (never suspends automatically).
+     * 2. Saves a redacted moderation report in /contact_protection_reports (moderator-only read).
+     * 3. Adds a persistent 'safety' warning notification to the sender's own inbox.
+     *
+     * Returns Pair(violationCount, reportId). Non-fatal on transient network failure so the
+     * user is still blocked and warned immediately.
+     */
+    suspend fun reportBlockedContactAttempt(
+        matchId: String,
+        recipientUidHint: String = "",
+        detection: ContactProtectionDetector.DetectionResult
+    ): Pair<Int, String> {
+        if (!detection.isBlocked) return 1 to ""
+        val decision = ChatSafetyModerationEngine.ModerationDecision(
+            isBlocked = true,
+            shouldReport = true,
+            category = ChatSafetyModerationEngine.ViolationCategory.PHONE_NUMBER,
+            severity = ChatSafetyModerationEngine.SeverityLevel.MEDIUM,
+            confidenceScore = detection.confidenceScore,
+            reasonCode = detection.reasonCode,
+            humanReason = detection.humanReason,
+            redactedPreview = detection.redactedPreview,
+            warningTitle = ContactProtectionDetector.WARNING_TITLE,
+            warningBody = ContactProtectionDetector.WARNING_BODY,
+            priority = "normal"
+        )
+        return reportChatSafetyViolation(matchId, recipientUidHint, decision)
+    }
+
+    /**
+     * Records a blocked chat safety, abuse, phone-number, social-contact, or hashtag attempt:
+     * 1. Updates the sender's private monotonic violation counter (never suspends automatically).
+     * 2. Saves a redacted moderation report in /contact_protection_reports (moderator-only read)
+     *    with category, severity, priority, reason, and redacted preview.
+     * 3. Adds a persistent 'safety' warning notification to the sender's own inbox.
+     */
+    suspend fun reportChatSafetyViolation(
+        matchId: String,
+        recipientUidHint: String = "",
+        decision: ChatSafetyModerationEngine.ModerationDecision
+    ): Pair<Int, String> {
+        val myUid = currentUid
+        if (myUid.isEmpty() || !decision.shouldReport) return 1 to ""
+
+        val cleanMatchId = matchId.trim()
+        val nowTs = Timestamp.now()
+        var violationCount = 1
+
+        // 1. Track repeat violations in sender's private safety document (Spark-compatible)
+        try {
+            val safetyRef = firestore.collection("users").document(myUid)
+                .collection("private").document("contact_safety")
+            firestore.runTransaction { tx ->
+                val snap = tx.get(safetyRef)
+                val prev = if (snap.exists()) (snap.getLong("violationCount") ?: 0L).toInt() else 0
+                val next = prev + 1
+                violationCount = next
+                tx.set(
+                    safetyRef,
+                    mapOf(
+                        "userId" to myUid,
+                        "violationCount" to next,
+                        "lastViolationAt" to nowTs,
+                        "lastCategory" to decision.category.wireValue,
+                        "lastSeverity" to decision.severity.wireValue,
+                        "lastReasonCode" to decision.reasonCode.take(60),
+                        "updatedAt" to nowTs
+                    ),
+                    SetOptions.merge()
+                )
+            }.await()
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "Non-fatal safety counter update failed: ${e.message}")
+        }
+
+        // 2. Resolve recipient UID from match document if not provided
+        var recipientUid = recipientUidHint.trim()
+        if (recipientUid.isEmpty() && cleanMatchId.isNotEmpty()) {
+            try {
+                val matchSnap = firestore.collection("matches").document(cleanMatchId).get(Source.SERVER).await()
+                val u1 = matchSnap.getString("user1Id").orEmpty()
+                val u2 = matchSnap.getString("user2Id").orEmpty()
+                val usersList = (matchSnap.get("users") as? List<*>)?.filterIsInstance<String>()
+                    ?.takeIf { it.isNotEmpty() } ?: listOf(u1, u2).filter { it.isNotBlank() }
+                recipientUid = usersList.firstOrNull { it != myUid }.orEmpty()
+            } catch (e: Exception) {
+                Log.w("BondlyRepo", "Could not resolve recipient for safety report: ${e.message}")
+            }
+        }
+
+        // 3. Submit redacted report to /contact_protection_reports (strictly moderator-only read)
+        val reportRef = firestore.collection("contact_protection_reports").document()
+        val reportId = reportRef.id
+        val isEscalated = decision.severity == ChatSafetyModerationEngine.SeverityLevel.HIGH || violationCount >= 2
+        if (cleanMatchId.isNotEmpty() && recipientUid.isNotEmpty() && recipientUid != myUid) {
+            try {
+                val reportPayload = mapOf(
+                    "id" to reportId,
+                    "senderUid" to myUid,
+                    "recipientUid" to recipientUid,
+                    "matchId" to cleanMatchId,
+                    "category" to decision.category.wireValue,
+                    "severity" to decision.severity.wireValue,
+                    "detectionReason" to decision.humanReason.take(300),
+                    "matchedPatternType" to decision.reasonCode.take(60),
+                    "confidence" to if (decision.confidenceScore >= 80) "HIGH" else "MEDIUM",
+                    "confidenceScore" to decision.confidenceScore.coerceIn(0, 100),
+                    "redactedPreview" to decision.redactedPreview.take(500),
+                    "violationCount" to violationCount.coerceAtLeast(1),
+                    "priority" to if (isEscalated) "escalated" else "normal",
+                    "status" to "pending",
+                    "actionTaken" to "none",
+                    "createdAt" to nowTs,
+                    "updatedAt" to nowTs
+                )
+                reportRef.set(reportPayload).await()
+            } catch (e: Exception) {
+                Log.w("BondlyRepo", "Non-fatal contact_protection_reports create failed: ${e.message}")
+            }
+        }
+
+        // 4. Add persistent 'safety' warning notification to the sender's own inbox
+        try {
+            val warningMessage = ChatSafetyModerationEngine.warningTextForDecision(decision, violationCount)
+            createNotification(
+                targetUid = myUid,
+                title = decision.warningTitle.ifBlank { ChatSafetyModerationEngine.COMMUNITY_SAFETY_TITLE },
+                message = warningMessage.take(500),
+                type = "safety",
+                targetId = cleanMatchId,
+                senderName = "Mini Match Safety",
+                customId = "safety_warn_$reportId"
+            )
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "Non-fatal safety warning notification failed: ${e.message}")
+        }
+
+        return violationCount to reportId
     }
 
     suspend fun markMessageAsDelivered(matchId: String, messageId: String) {

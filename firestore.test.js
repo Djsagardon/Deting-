@@ -2859,3 +2859,207 @@ test("RBAC: Role isolation across moderator, finance_admin, analyst, and super_a
   await assertFails(modDb.collection("admins").doc("superAdminUid").get());
 });
 
+test("Contact Protection: reports enforce redacted match-verified creation, moderator-only review, and temp restrictions", async () => {
+  await seedRbacAdmins();
+  await seedMatch("senderUid", "recipientUid");
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("users").doc("senderUid").set({
+      userId: "senderUid",
+      displayName: "Sender",
+      role: "user",
+      accountStatus: "active",
+    });
+    await db.collection("users").doc("recipientUid").set({
+      userId: "recipientUid",
+      displayName: "Recipient",
+      role: "user",
+      accountStatus: "active",
+    });
+  });
+
+  const senderDb = testEnv.authenticatedContext("senderUid").firestore();
+  const recipientDb = testEnv.authenticatedContext("recipientUid").firestore();
+  const outsiderDb = testEnv.authenticatedContext("outsiderUid").firestore();
+  const modDb = testEnv.authenticatedContext("modUid").firestore();
+  const financeDb = testEnv.authenticatedContext("financeUid").firestore();
+  const analystDb = testEnv.authenticatedContext("analystUid").firestore();
+  const superDb = testEnv.authenticatedContext("superAdminUid").firestore();
+
+  const matchId = "recipientUid_senderUid"; // sorted canonical ID
+  const validReport = {
+    id: "cpr_1",
+    senderUid: "senderUid",
+    recipientUid: "recipientUid",
+    matchId,
+    category: "phone_number",
+    severity: "MEDIUM",
+    detectionReason: "10-digit Indian mobile number detected.",
+    matchedPatternType: "indian_mobile_10digit",
+    confidence: "HIGH",
+    confidenceScore: 95,
+    redactedPreview: "Call me at [REDACTED PHONE]",
+    violationCount: 1,
+    priority: "normal",
+    status: "pending",
+    actionTaken: "none",
+  };
+
+  // Sender can submit valid redacted pending report for their own confirmed match
+  await assertSucceeds(senderDb.collection("contact_protection_reports").doc("cpr_1").set(validReport));
+
+  // Sender can also submit a HIGH-severity escalated threat_or_coercion report
+  await assertSucceeds(
+    senderDb.collection("contact_protection_reports").doc("cpr_high_1").set({
+      ...validReport,
+      id: "cpr_high_1",
+      category: "threat_or_coercion",
+      severity: "HIGH",
+      priority: "escalated",
+      detectionReason: "Threat, intimidation, blackmail, or coercive language detected.",
+      matchedPatternType: "threat_or_coercion",
+      redactedPreview: "Escalated safety violation [REDACTED PHONE]",
+    })
+  );
+
+  // Reject invalid category or severity enum values
+  await assertFails(
+    senderDb.collection("contact_protection_reports").doc("cpr_bad_cat").set({
+      ...validReport,
+      id: "cpr_bad_cat",
+      category: "arbitrary_invalid_category",
+    })
+  );
+  await assertFails(
+    senderDb.collection("contact_protection_reports").doc("cpr_bad_sev").set({
+      ...validReport,
+      id: "cpr_bad_sev",
+      severity: "CRITICAL_INVALID",
+    })
+  );
+
+  // Sender CANNOT spoof another sender, fake match, or pre-approve report
+  await assertFails(
+    senderDb.collection("contact_protection_reports").doc("cpr_spoof").set({
+      ...validReport,
+      id: "cpr_spoof",
+      senderUid: "recipientUid",
+      recipientUid: "senderUid",
+    })
+  );
+  await assertFails(
+    senderDb.collection("contact_protection_reports").doc("cpr_fake_match").set({
+      ...validReport,
+      id: "cpr_fake_match",
+      matchId: "nonexistent_match",
+    })
+  );
+  await assertFails(
+    senderDb.collection("contact_protection_reports").doc("cpr_preapproved").set({
+      ...validReport,
+      id: "cpr_preapproved",
+      status: "approved",
+      moderatorNotes: "Self-approved",
+    })
+  );
+
+  // Ordinary users (including sender & recipient), finance_admin, and analyst CANNOT read/list/update/delete
+  for (const db of [senderDb, recipientDb, outsiderDb, financeDb, analystDb]) {
+    await assertFails(db.collection("contact_protection_reports").doc("cpr_1").get());
+    await assertFails(db.collection("contact_protection_reports").doc("cpr_high_1").get());
+    await assertFails(db.collection("contact_protection_reports").get());
+    await assertFails(db.collection("contact_protection_reports").doc("cpr_1").update({ status: "rejected" }));
+    await assertFails(db.collection("contact_protection_reports").doc("cpr_1").delete());
+  }
+
+  // Moderator can read, list, filter by category & severity, review (Approve / Reject / Warning / Temp Restriction / Suspend),
+  // apply temporary chat restriction on sender, send 'safety' warning notification, and log audit entry.
+  const modList = await assertSucceeds(modDb.collection("contact_protection_reports").get());
+  assert.strictEqual(modList.size, 2);
+
+  const highThreats = await assertSucceeds(
+    modDb.collection("contact_protection_reports")
+      .where("category", "==", "threat_or_coercion")
+      .where("severity", "==", "HIGH")
+      .get()
+  );
+  assert.strictEqual(highThreats.size, 1);
+  assert.strictEqual(highThreats.docs[0].data().priority, "escalated");
+
+  // Moderator cannot update report to an invalid severity enum
+  await assertFails(
+    modDb.collection("contact_protection_reports").doc("cpr_1").update({
+      severity: "INVALID",
+    })
+  );
+
+  await assertSucceeds(
+    modDb.collection("contact_protection_reports").doc("cpr_1").update({
+      status: "temp_restricted",
+      actionTaken: "temporary_restriction",
+      moderatorUid: "modUid",
+      moderatorNotes: "Repeat phone-number attempt; 24h chat restriction applied.",
+      reviewedAt: new Date(Date.now() - 1000),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  const restrictUntil = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  await assertSucceeds(
+    modDb.collection("users").doc("senderUid").update({
+      chatRestrictedUntil: restrictUntil,
+      chatRestrictionReason: "Repeated contact-sharing violation",
+    })
+  );
+
+  // Moderator can send 'safety' notification (but NOT arbitrary 'admin_announcement')
+  await assertSucceeds(
+    modDb.collection("users").doc("senderUid").collection("notifications").doc("mod_warn_1").set({
+      id: "mod_warn_1",
+      userId: "senderUid",
+      title: "Moderator Warning",
+      message: "Please do not share phone numbers on Mini Match.",
+      type: "safety",
+      read: false,
+    })
+  );
+  await assertFails(
+    modDb.collection("users").doc("senderUid").collection("notifications").doc("mod_ann_1").set({
+      id: "mod_ann_1",
+      userId: "senderUid",
+      title: "Fake Broadcast",
+      message: "Not allowed for moderator role",
+      type: "admin_announcement",
+      read: false,
+    })
+  );
+
+  // Sender CANNOT remove or modify their own temporary chat restriction
+  await assertFails(
+    senderDb.collection("users").doc("senderUid").update({
+      chatRestrictedUntil: new Date(Date.now() - 60000),
+    })
+  );
+  await assertFails(
+    senderDb.collection("users").doc("senderUid").update({
+      chatRestrictionReason: "Cleared myself",
+    })
+  );
+
+  // Moderator can append audit log for their decision; moderator CANNOT delete report (super_admin only)
+  await assertSucceeds(
+    modDb.collection("admin_audit_logs").doc("audit_cpr_1").set({
+      logId: "audit_cpr_1",
+      adminUid: "modUid",
+      action: "CONTACT_PROTECTION_TEMP_RESTRICTED",
+      targetUserId: "senderUid",
+      details: "Applied 24h chat restriction on report cpr_1",
+    })
+  );
+  await assertFails(modDb.collection("contact_protection_reports").doc("cpr_1").delete());
+  await assertSucceeds(superDb.collection("contact_protection_reports").doc("cpr_1").delete());
+  await assertSucceeds(superDb.collection("contact_protection_reports").doc("cpr_high_1").delete());
+});
+
+
+
