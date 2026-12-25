@@ -19,7 +19,6 @@ sealed class Screen {
     data object HelpSupport : Screen()
     data object BcoinCenter : Screen()
     data object BcoinHistory : Screen()
-    data object Admin : Screen()
     data class Call(
         val callId: String,
         val targetUid: String,

@@ -51,8 +51,7 @@ fun SearchByIdScreen(
     repository: BondlyRepository,
     onBack: () -> Unit,
     onViewProfile: (String) -> Unit,
-    onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit,
-    onNavigateToAdminDashboard: () -> Unit = {}
+    onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit
 ) {
     val palette = BondlyTheme.colors
     val context = LocalContext.current
@@ -163,20 +162,6 @@ fun SearchByIdScreen(
                                 errorCategory = SearchErrorCategory.NONE
                                 coroutineScope.launch {
                                     try {
-                                        if (rawQuery.equals("admin@123", ignoreCase = true)) {
-                                            val isAdmin = repository.checkIsAdmin(currentUserId)
-                                            if (isAdmin) {
-                                                isSearching = false
-                                                onNavigateToAdminDashboard()
-                                                return@launch
-                                            } else {
-                                                errorCategory = SearchErrorCategory.NOT_FOUND
-                                                searchError = "No Member Found"
-                                                isSearching = false
-                                                return@launch
-                                            }
-                                        }
-
                                         val outcome = repository.searchMemberByIdSecure(rawQuery)
                                         outcome.onSuccess { res ->
                                             when {

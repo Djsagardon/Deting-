@@ -67,7 +67,6 @@ fun SettingsScreen(
     onNavigateToTerms: () -> Unit = {},
     onNavigateToPrivacyPolicy: () -> Unit = {},
     onNavigateToContactUs: () -> Unit = {},
-    onNavigateToAdmin: () -> Unit,
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
@@ -75,11 +74,6 @@ fun SettingsScreen(
     val themeMode by ThemePreferenceManager.themeMode.collectAsState()
     val isPrivacyOptionsRequired by ConsentManager.isPrivacyOptionsRequired.collectAsState()
     var showSignOutDialog by remember { mutableStateOf(false) }
-    var isVerifiedAdmin by remember(currentUserId) { mutableStateOf(false) }
-
-    LaunchedEffect(currentUserId) {
-        isVerifiedAdmin = repository.checkIsAdmin(currentUserId)
-    }
 
     Scaffold(
         topBar = {
@@ -370,31 +364,6 @@ fun SettingsScreen(
                                     }
                                 },
                                 modifier = Modifier.testTag("settings_ad_privacy_options_row")
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (isVerifiedAdmin) {
-                item {
-                    SectionHeader("Administration")
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Card(
-                        shape = RoundedCornerShape(22.dp),
-                        colors = CardDefaults.cardColors(containerColor = palette.card),
-                        border = BorderStroke(1.2.dp, BondlyGold.copy(alpha = 0.7f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_admin_card")
-                    ) {
-                        Column {
-                            SettingsNavigationRow(
-                                title = "Admin Dashboard",
-                                subtitle = "Manage members, stats, reports, and announcements",
-                                icon = Icons.Filled.AdminPanelSettings,
-                                iconTint = BondlyGold,
-                                onClick = onNavigateToAdmin
                             )
                         }
                     }

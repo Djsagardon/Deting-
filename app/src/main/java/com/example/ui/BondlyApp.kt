@@ -1120,8 +1120,7 @@ private fun AuthenticatedAppContent(
                         onViewProfile = { uid -> navigateTo(Screen.PublicProfile(uid)) },
                         onStartCall = { targetUid, targetName, isVideo ->
                             handleStartCall(targetUid, targetName, isVideo)
-                        },
-                        onNavigateToAdminDashboard = { navigateTo(Screen.Admin) }
+                        }
                     )
                 }
 
@@ -1212,7 +1211,6 @@ private fun AuthenticatedAppContent(
                         onNavigateToTerms = { navigateTo(Screen.TermsAndConditions) },
                         onNavigateToPrivacyPolicy = { navigateTo(Screen.PrivacyPolicy) },
                         onNavigateToContactUs = { navigateTo(Screen.ContactUs) },
-                        onNavigateToAdmin = { navigateTo(Screen.Admin) },
                         onSignOut = onSignOut
                     )
                 }
@@ -1293,15 +1291,6 @@ private fun AuthenticatedAppContent(
                         currentUserId = currentUserId,
                         bcoinRepository = repository.bcoinRepository,
                         onBack = { navigateBack() }
-                    )
-                }
-
-                is Screen.Admin -> {
-                    AdminDashboardScreen(
-                        currentUserId = currentUserId,
-                        repository = repository,
-                        onBack = { navigateBack() },
-                        onViewUserProfile = { uid -> navigateTo(Screen.PublicProfile(uid)) }
                     )
                 }
 
