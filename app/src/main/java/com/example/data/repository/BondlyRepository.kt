@@ -295,9 +295,12 @@ class BondlyRepository(
                             Log.w("BondlyRepo", "Non-destructive schema backfill skipped: ${e.message}")
                         }
                     }
+                    val hasMeaningfulProfile = resolvedProfile.profileCompleted ||
+                        resolvedProfile.displayName.isNotBlank() ||
+                        resolvedProfile.profilePhotoUrls.isNotEmpty()
                     // Ensure existing users missing a Member ID receive one permanently without touching other fields.
-                    // allocateUniqueMemberId already writes memberId & publicUserId atomically to users/{uid}.
-                    if (resolvedProfile.effectiveMemberId.isBlank()) {
+                    // Skip hollow stub docs (e.g. created only by FCM token sync during onboarding) until profile save.
+                    if (hasMeaningfulProfile && resolvedProfile.effectiveMemberId.isBlank()) {
                         try {
                             val assignedId = allocateUniqueMemberId(uid)
                             if (assignedId.isNotBlank()) {
@@ -311,10 +314,12 @@ class BondlyRepository(
                         }
                     }
                     // Non-destructively ensure public projection exists for Discover & Search
-                    try {
-                        syncPublicProjection(resolvedProfile)
-                    } catch (e: Exception) {
-                        Log.w("BondlyRepo", "Public projection sync skipped: ${e.message}")
+                    if (hasMeaningfulProfile) {
+                        try {
+                            syncPublicProjection(resolvedProfile)
+                        } catch (e: Exception) {
+                            Log.w("BondlyRepo", "Public projection sync skipped: ${e.message}")
+                        }
                     }
                     Result.success(UserProfileParser.evaluateProfile(resolvedProfile))
                 }
@@ -473,8 +478,9 @@ class BondlyRepository(
             return Result.failure(NoInternetException())
         }
         return try {
+            val activeAuthUid = auth.currentUser?.uid
             val uid = profile.userId.ifEmpty { currentUid }
-            if (uid.isEmpty() || auth.currentUser == null) {
+            if (uid.isEmpty() || activeAuthUid.isNullOrEmpty() || uid != activeAuthUid) {
                 return Result.failure(AuthExpiredException("Authentication session is not ready. Please sign in again."))
             }
 
@@ -541,8 +547,10 @@ class BondlyRepository(
                 role = existing?.role?.takeIf { it.isNotBlank() } ?: profile.role,
                 welcomeNotificationSent = (existing?.welcomeNotificationSent == true) || profile.welcomeNotificationSent,
                 accountStatus = existing?.accountStatus?.takeIf { it.isNotBlank() } ?: profile.accountStatus,
+                chatRestrictedUntil = existing?.chatRestrictedUntil,
+                chatRestrictionReason = existing?.chatRestrictionReason.orEmpty(),
                 activeDaysCount = maxOf(existing?.activeDaysCount ?: 1, profile.activeDaysCount),
-                fcmTokens = (existing?.fcmTokens.orEmpty() + profile.fcmTokens).distinct(),
+                fcmTokens = (existing?.fcmTokens.orEmpty() + profile.fcmTokens).distinct().takeLast(20),
                 createdAt = existing?.createdAt ?: profile.createdAt ?: Timestamp.now(),
                 updatedAt = Timestamp.now()
             )
@@ -1071,10 +1079,16 @@ class BondlyRepository(
                         "publicUserId" to candidate,
                         "updatedAt" to nowTs
                     )
-                    if (!userDoc.exists()) {
+                    if (!userDoc.exists() || userDoc.getString("role").isNullOrBlank()) {
                         userPayload["role"] = "user"
+                    }
+                    if (!userDoc.exists() || userDoc.getString("accountStatus").isNullOrBlank()) {
                         userPayload["accountStatus"] = "active"
+                    }
+                    if (!userDoc.exists() || !userDoc.contains("profileCompleted")) {
                         userPayload["profileCompleted"] = false
+                    }
+                    if (!userDoc.exists() || !userDoc.contains("createdAt")) {
                         userPayload["createdAt"] = nowTs
                     }
                     tx.set(userRef, userPayload, SetOptions.merge())

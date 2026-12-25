@@ -3224,5 +3224,337 @@ test("Contact Protection: reports enforce redacted match-verified creation, mode
   await assertSucceeds(superDb.collection("contact_protection_reports").doc("cpr_high_1").delete());
 });
 
+test("52. Full new-user Google registration lifecycle succeeds (FCM stub -> Member ID -> full 44-field profile -> public projection -> welcome notification -> 10 Bcoin bonus -> reopen)", async () => {
+  const uid = "newGoogleRegUser";
+  const memberId = "BD482910";
+  const db = testEnv.authenticatedContext(uid, { email: "newuser@gmail.com" }).firestore();
+  const now = new Date();
+  const urls5 = Array.from({ length: 5 }, (_, k) => `https://res.cloudinary.com/demo/image/upload/p${k}.jpg`);
+
+  // 1) Onboarding FCM token & presence sync creates partial /users/{uid} stub (reproducing live gC0vQ2)
+  await assertSucceeds(
+    db.collection("users").doc(uid).set({
+      userId: uid,
+      fcmTokens: ["fcm_tok_1"],
+      fcmTokenUpdatedAt: now,
+      lastActiveAt: now,
+    }, { merge: true })
+  );
+  await assertSucceeds(
+    db.collection("users").doc(uid).collection("private").doc("account").set({
+      userId: uid,
+      fcmTokens: ["fcm_tok_1"],
+      updatedAt: now,
+    }, { merge: true })
+  );
+  await assertSucceeds(
+    db.collection("users").doc(uid).set({
+      userId: uid,
+      isOnline: true,
+      appState: "foreground",
+      activeChatMatchId: "",
+      lastActiveAt: now,
+    }, { merge: true })
+  );
+
+  // 2) Atomic allocateUniqueMemberId transaction over stub doc fills missing defaults safely
+  await assertSucceeds(
+    db.runTransaction(async (tx) => {
+      const userRef = db.collection("users").doc(uid);
+      await tx.get(userRef);
+      const memberRef = db.collection("member_ids").doc(memberId);
+      const indexRef = db.collection("public_user_index").doc(memberId);
+      await tx.get(memberRef);
+      await tx.get(indexRef);
+      tx.set(memberRef, { memberId, userId: uid, createdAt: now });
+      tx.set(indexRef, { memberId, publicUserId: memberId, userId: uid }, { merge: true });
+      tx.set(userRef, {
+        userId: uid,
+        memberId,
+        publicUserId: memberId,
+        role: "user",
+        accountStatus: "active",
+        profileCompleted: false,
+        createdAt: now,
+        updatedAt: now,
+      }, { merge: true });
+    })
+  );
+
+  // 3) completeOnboardingProfile writes ALL 44 UserProfile fields including chatRestrictedUntil: null & chatRestrictionReason: ""
+  const fullProfile = {
+    userId: uid,
+    memberId,
+    publicUserId: memberId,
+    displayName: "Aarav Sharma",
+    dob: "15/06/1998",
+    age: 28,
+    bio: "Coffee lover and weekend traveler.",
+    gender: "Man",
+    interests: ["Travel", "Music", "Coffee"],
+    city: "Mumbai",
+    state: "Maharashtra",
+    maskedMobileNumber: "9876543210",
+    isMobileVerified: false,
+    mobileConfirmationStatus: "in_app_confirmed",
+    profilePhotoUrls: urls5,
+    primaryPhotoUrl: urls5[0],
+    primaryPhotoIndex: 0,
+    totalPhotoCount: 5,
+    datingPreference: "Women",
+    rulesAccepted: true,
+    profileCompleted: true,
+    verificationStatus: "unverified",
+    faceVerificationStatus: "selfie_checked_client",
+    faceVerificationMethod: "mlkit_selfie",
+    faceVerificationReason: "",
+    faceVerificationAttempts: 1,
+    faceVerificationConsentAt: now,
+    faceVerificationUpdatedAt: now,
+    accountStatus: "active",
+    chatRestrictedUntil: null,
+    chatRestrictionReason: "",
+    allowCallsFrom: "matches",
+    showOnlineStatus: true,
+    isOnline: false,
+    isPremium: false,
+    userLevel: 2,
+    activeDaysCount: 1,
+    lastActiveDate: "",
+    role: "user",
+    welcomeNotificationSent: false,
+    fcmTokens: ["fcm_tok_1"],
+    createdAt: now,
+    updatedAt: now,
+    lastActiveAt: now,
+  };
+  await assertSucceeds(db.collection("users").doc(uid).set(fullProfile, { merge: true }));
+
+  // 4) Direct brand-new create with ALL 44 fields (no prior stub) ALSO succeeds
+  const freshUid = "freshDirectCreateUid";
+  const freshDb = testEnv.authenticatedContext(freshUid, { email: "fresh@gmail.com" }).firestore();
+  await assertSucceeds(
+    freshDb.collection("users").doc(freshUid).set({
+      ...fullProfile,
+      userId: freshUid,
+      memberId: "",
+      publicUserId: "",
+    })
+  );
+
+  // 5) Private account subcollection, public_profiles, and public_user_index sync succeed
+  await assertSucceeds(
+    db.collection("users").doc(uid).collection("private").doc("account").set({
+      userId: uid,
+      maskedMobileNumber: "9876543210",
+      isMobileVerified: false,
+      mobileConfirmationStatus: "in_app_confirmed",
+      dob: "15/06/1998",
+      fcmTokens: ["fcm_tok_1"],
+      updatedAt: now,
+    }, { merge: true })
+  );
+  await assertSucceeds(
+    db.collection("public_profiles").doc(uid).set({
+      userId: uid,
+      memberId,
+      publicUserId: memberId,
+      displayName: fullProfile.displayName,
+      age: fullProfile.age,
+      bio: fullProfile.bio,
+      gender: fullProfile.gender,
+      interests: fullProfile.interests,
+      city: fullProfile.city,
+      state: fullProfile.state,
+      profilePhotoUrls: urls5,
+      primaryPhotoUrl: urls5[0],
+      primaryPhotoIndex: 0,
+      photoUrl: urls5[0],
+      totalPhotoCount: 5,
+      datingPreference: "Women",
+      profileCompleted: true,
+      verificationStatus: "unverified",
+      accountStatus: "active",
+      allowCallsFrom: "matches",
+      showOnlineStatus: true,
+      isOnline: false,
+      userLevel: 2,
+      createdAt: now,
+      updatedAt: now,
+      lastActiveAt: now,
+    }, { merge: true })
+  );
+  await assertSucceeds(
+    db.collection("public_user_index").doc(memberId).set({
+      memberId,
+      publicUserId: memberId,
+      userId: uid,
+      displayName: fullProfile.displayName,
+      city: fullProfile.city,
+      state: fullProfile.state,
+      bio: fullProfile.bio,
+      interests: fullProfile.interests,
+      gender: fullProfile.gender,
+      age: fullProfile.age,
+      photoUrl: urls5[0],
+      isOnline: false,
+      lastActiveAt: now,
+    }, { merge: true })
+  );
+
+  // 6) One-time welcome notification & 10-Bcoin welcome bonus succeed
+  await assertSucceeds(
+    db.runTransaction(async (tx) => {
+      const userRef = db.collection("users").doc(uid);
+      const welcomeRef = userRef.collection("notifications").doc(`welcome_${uid}`);
+      await tx.get(userRef);
+      await tx.get(welcomeRef);
+      tx.set(welcomeRef, {
+        id: `welcome_${uid}`,
+        userId: uid,
+        type: "welcome",
+        title: "Welcome to Mini Match",
+        message: "Welcome! Your profile is ready.",
+        senderName: "Mini Match Team",
+        read: false,
+        delivered: true,
+        deliveryStatus: "delivered",
+        neverExpires: true,
+        createdAt: now,
+      });
+      tx.set(userRef, { welcomeNotificationSent: true, updatedAt: now }, { merge: true });
+    })
+  );
+  await assertSucceeds(
+    db.runTransaction(async (tx) => {
+      const wRef = db.collection("bcoin_wallets").doc(uid);
+      const tId = `welcome_${uid}`;
+      const tRef = wRef.collection("transactions").doc(tId);
+      await tx.get(wRef);
+      await tx.get(tRef);
+      tx.set(wRef, {
+        userId: uid,
+        balance: 10,
+        totalEarned: 10,
+        totalSpent: 0,
+        welcomeBonusClaimed: true,
+        lastTxId: tId,
+        createdAt: now,
+        updatedAt: now,
+      });
+      tx.set(tRef, {
+        id: tId,
+        userId: uid,
+        type: "welcome_bonus",
+        amount: 10,
+        direction: "credit",
+        reason: "Welcome bonus for completing your Mini Match profile",
+        balanceAfter: 10,
+        referenceId: uid,
+        createdAt: now,
+      });
+    })
+  );
+
+  // 7) Close & reopen: profile persists and re-login presence update does NOT overwrite memberId or completed state
+  const reloaded = await assertSucceeds(db.collection("users").doc(uid).get());
+  assert.strictEqual(reloaded.data().profileCompleted, true);
+  assert.strictEqual(reloaded.data().memberId, memberId);
+  assert.strictEqual(reloaded.data().profilePhotoUrls.length, 5);
+  assert.strictEqual(reloaded.data().welcomeNotificationSent, true);
+});
+
+test("53. Profile creation & update security invariants remain strictly enforced", async () => {
+  const uid = "secTestUser";
+  const otherUid = "otherSecUser";
+  const db = testEnv.authenticatedContext(uid).firestore();
+  const otherDb = testEnv.authenticatedContext(otherUid).firestore();
+  const now = new Date();
+  const future = new Date(Date.now() + 86400_000);
+
+  // Cannot create profile with non-null chatRestrictedUntil or non-empty chatRestrictionReason
+  await assertFails(
+    db.collection("users").doc(uid).set({
+      userId: uid,
+      displayName: "Bad",
+      chatRestrictedUntil: future,
+    })
+  );
+  await assertFails(
+    db.collection("users").doc(uid).set({
+      userId: uid,
+      displayName: "Bad",
+      chatRestrictionReason: "Self-assigned",
+    })
+  );
+
+  // Cannot create profile with role=admin, isPremium=true, verificationStatus=verified, or >20 fcmTokens
+  await assertFails(
+    db.collection("users").doc(uid).set({ userId: uid, role: "admin" })
+  );
+  await assertFails(
+    db.collection("users").doc(uid).set({ userId: uid, isPremium: true })
+  );
+  await assertFails(
+    db.collection("users").doc(uid).set({ userId: uid, verificationStatus: "verified" })
+  );
+  await assertFails(
+    db.collection("users").doc(uid).set({
+      userId: uid,
+      fcmTokens: Array.from({ length: 21 }, (_, k) => `tok_${k}`),
+    })
+  );
+
+  // Seed a restricted user; owner CANNOT clear restriction even via full profile set(merge: true)
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc(uid).set({
+      userId: uid,
+      role: "user",
+      accountStatus: "active",
+      chatRestrictedUntil: future,
+      chatRestrictionReason: "Abusive message",
+      updatedAt: now,
+    });
+  });
+  await assertFails(
+    db.collection("users").doc(uid).set({
+      userId: uid,
+      chatRestrictedUntil: null,
+      chatRestrictionReason: "",
+    }, { merge: true })
+  );
+  await assertFails(
+    otherDb.collection("users").doc(uid).set({
+      userId: uid,
+      displayName: "Hijack",
+    }, { merge: true })
+  );
+
+  // Legacy doc with accountStatus: null can be completed without error
+  const legacyUid = "legacyNullStatusUser";
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc(legacyUid).set({
+      userId: legacyUid,
+      displayName: "Legacy User",
+      accountStatus: null,
+      memberId: "BD777888",
+    });
+  });
+  const legacyDb = testEnv.authenticatedContext(legacyUid).firestore();
+  await assertSucceeds(
+    legacyDb.collection("users").doc(legacyUid).set({
+      userId: legacyUid,
+      memberId: "BD777888",
+      publicUserId: "BD777888",
+      displayName: "Legacy User",
+      accountStatus: "active",
+      profileCompleted: true,
+      chatRestrictedUntil: null,
+      chatRestrictionReason: "",
+      updatedAt: now,
+    }, { merge: true })
+  );
+});
+
 
 

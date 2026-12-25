@@ -187,46 +187,38 @@ service cloud.firestore {
     // Entity Schema Validation Helpers
     // =========================================================================
 
-    function isValidUserProfile(data, userId) {
-      return data.keys().size() <= 60 &&
-        (!('userId' in data) || data.userId == userId) &&
-        optionalString(data, 'memberId', 40) &&
-        optionalString(data, 'publicUserId', 40) &&
-        optionalString(data, 'displayName', 80) &&
-        optionalIntRange(data, 'age', 0, 120) &&
-        optionalString(data, 'bio', 1000) &&
-        optionalString(data, 'gender', 40) &&
-        optionalString(data, 'datingPreference', 40) &&
-        optionalStringList(data, 'interests', 30) &&
-        optionalStringList(data, 'profilePhotoUrls', 5) &&
-        optionalString(data, 'primaryPhotoUrl', 1000) &&
-        optionalIntRange(data, 'primaryPhotoIndex', 0, 4) &&
-        optionalIntRange(data, 'totalPhotoCount', 0, 5) &&
-        optionalBool(data, 'welcomeNotificationSent') &&
-        optionalStringList(data, 'fcmTokens', 20) &&
-        optionalTimestamp(data, 'fcmTokenUpdatedAt') &&
-        (!('faceVerificationStatus' in data) || data.faceVerificationStatus == null ||
-          data.faceVerificationStatus in [
-            'not_started', 'consent_given', 'selfie_checked_client',
-            'failed_retryable', 'manual_review_requested', 'verified'
-          ]) &&
-        optionalString(data, 'faceVerificationMethod', 80) &&
-        optionalString(data, 'faceVerificationReason', 300) &&
-        optionalIntRange(data, 'faceVerificationAttempts', 0, 20) &&
-        optionalTimestamp(data, 'faceVerificationConsentAt') &&
-        optionalTimestamp(data, 'faceVerificationUpdatedAt') &&
-        (!('appState' in data) || data.appState == null ||
-          data.appState in ['foreground', 'background']) &&
-        optionalString(data, 'activeChatMatchId', 128) &&
-        (!('role' in data) || data.role == null || data.role in ['user', 'admin']) &&
-        (!('accountStatus' in data) || data.accountStatus == null ||
-          data.accountStatus in ['active', 'suspended', 'banned']) &&
-        optionalTimestamp(data, 'chatRestrictedUntil') &&
-        optionalString(data, 'chatRestrictionReason', 300) &&
-        (!('verificationStatus' in data) || data.verificationStatus == null ||
-          data.verificationStatus in ['unverified', 'pending', 'verified', 'rejected']) &&
-        (!('allowCallsFrom' in data) || data.allowCallsFrom == null ||
-          data.allowCallsFrom in ['matches', 'everyone', 'nobody']);
+    function isValidUserProfile(d, userId) {
+      return d.keys().size() <= 60 &&
+        d.get('userId', userId) == userId &&
+        (d.get('memberId', null) == null || (d.memberId is string && d.memberId.size() <= 40)) &&
+        (d.get('publicUserId', null) == null || (d.publicUserId is string && d.publicUserId.size() <= 40)) &&
+        (d.get('displayName', null) == null || (d.displayName is string && d.displayName.size() <= 80)) &&
+        (d.get('age', null) == null || (d.age is int && d.age >= 0 && d.age <= 120)) &&
+        (d.get('bio', null) == null || (d.bio is string && d.bio.size() <= 1000)) &&
+        (d.get('gender', null) == null || (d.gender is string && d.gender.size() <= 40)) &&
+        (d.get('datingPreference', null) == null || (d.datingPreference is string && d.datingPreference.size() <= 40)) &&
+        (d.get('interests', null) == null || (d.interests is list && d.interests.size() <= 30)) &&
+        (d.get('profilePhotoUrls', null) == null || (d.profilePhotoUrls is list && d.profilePhotoUrls.size() <= 5)) &&
+        (d.get('primaryPhotoUrl', null) == null || (d.primaryPhotoUrl is string && d.primaryPhotoUrl.size() <= 1000)) &&
+        (d.get('primaryPhotoIndex', null) == null || (d.primaryPhotoIndex is int && d.primaryPhotoIndex >= 0 && d.primaryPhotoIndex <= 4)) &&
+        (d.get('totalPhotoCount', null) == null || (d.totalPhotoCount is int && d.totalPhotoCount >= 0 && d.totalPhotoCount <= 5)) &&
+        (d.get('welcomeNotificationSent', null) == null || d.welcomeNotificationSent is bool) &&
+        (d.get('fcmTokens', null) == null || (d.fcmTokens is list && d.fcmTokens.size() <= 20)) &&
+        (d.get('fcmTokenUpdatedAt', null) == null || d.fcmTokenUpdatedAt is timestamp) &&
+        d.get('faceVerificationStatus', null) in [null, 'not_started', 'consent_given', 'selfie_checked_client', 'failed_retryable', 'manual_review_requested', 'verified'] &&
+        (d.get('faceVerificationMethod', null) == null || (d.faceVerificationMethod is string && d.faceVerificationMethod.size() <= 80)) &&
+        (d.get('faceVerificationReason', null) == null || (d.faceVerificationReason is string && d.faceVerificationReason.size() <= 300)) &&
+        (d.get('faceVerificationAttempts', null) == null || (d.faceVerificationAttempts is int && d.faceVerificationAttempts >= 0 && d.faceVerificationAttempts <= 20)) &&
+        (d.get('faceVerificationConsentAt', null) == null || d.faceVerificationConsentAt is timestamp) &&
+        (d.get('faceVerificationUpdatedAt', null) == null || d.faceVerificationUpdatedAt is timestamp) &&
+        d.get('appState', null) in [null, 'foreground', 'background'] &&
+        (d.get('activeChatMatchId', null) == null || (d.activeChatMatchId is string && d.activeChatMatchId.size() <= 128)) &&
+        d.get('role', null) in [null, 'user', 'admin'] &&
+        d.get('accountStatus', null) in [null, '', 'active', 'suspended', 'banned'] &&
+        (d.get('chatRestrictedUntil', null) == null || d.chatRestrictedUntil is timestamp) &&
+        (d.get('chatRestrictionReason', null) == null || (d.chatRestrictionReason is string && d.chatRestrictionReason.size() <= 300)) &&
+        d.get('verificationStatus', null) in [null, 'unverified', 'pending', 'verified', 'rejected'] &&
+        d.get('allowCallsFrom', null) in [null, 'matches', 'everyone', 'nobody'];
     }
 
     function hasNoPrivateFields(data) {
@@ -608,61 +600,21 @@ service cloud.firestore {
     // =========================================================================
 
     match /users/{userId} {
-      function userIdPreserved(inc, ex) {
-        return ('userId' in ex && inc.userId == ex.userId) ||
-          (!('userId' in ex) && (!('userId' in inc) || inc.userId == userId));
-      }
-
-      function privilegedFieldsProtected(inc, ex) {
-        return (!('role' in inc) ||
-            ('role' in ex && inc.role == ex.role) ||
-            (!('role' in ex) && inc.role == 'user')) &&
-          (!('accountStatus' in inc) ||
-            ('accountStatus' in ex && inc.accountStatus == ex.accountStatus) ||
-            (!('accountStatus' in ex) && inc.accountStatus == 'active')) &&
-          (!('isPremium' in inc) ||
-            ('isPremium' in ex && inc.isPremium == ex.isPremium) ||
-            (!('isPremium' in ex) && inc.isPremium == false)) &&
-          (!('verificationStatus' in inc) ||
-            ('verificationStatus' in ex && inc.verificationStatus == ex.verificationStatus) ||
-            (!('verificationStatus' in ex) && inc.verificationStatus == 'unverified')) &&
-          (!('faceVerificationStatus' in inc) ||
-            inc.faceVerificationStatus != 'verified' ||
-            ('faceVerificationStatus' in ex && ex.faceVerificationStatus == 'verified')) &&
-          (!('welcomeNotificationSent' in ex) ||
-            ex.welcomeNotificationSent != true ||
-            (('welcomeNotificationSent' in inc) && inc.welcomeNotificationSent == true)) &&
-          (!inc.diff(ex).affectedKeys().hasAny(['chatRestrictedUntil', 'chatRestrictionReason']));
-      }
-
-      function memberIdImmutableOnceSet(inc, ex) {
-        let diffKeys = inc.diff(ex).affectedKeys();
-        return (
-          !diffKeys.hasAny(['memberId']) ||
-          !('memberId' in ex) ||
-          ex.memberId == null ||
-          ex.memberId == ''
-        ) && (
-          !diffKeys.hasAny(['publicUserId']) ||
-          !('publicUserId' in ex) ||
-          ex.publicUserId == null ||
-          ex.publicUserId == ''
-        );
-      }
-
       // Prevents users from writing arbitrary or duplicate Member IDs onto /users/{uid}.
       // Any non-empty Member ID written on create MUST be backed by an atomic /member_ids/{id}
       // reservation owned by this exact userId in the same transaction/batch.
       function validMemberIdAssignmentOnCreate(userId, inc) {
-        let hasMemberId = ('memberId' in inc) && inc.memberId != null && inc.memberId != '';
-        let hasPublicId = ('publicUserId' in inc) && inc.publicUserId != null && inc.publicUserId != '';
-        return (!hasMemberId && !hasPublicId) || (
-          hasMemberId &&
-          inc.memberId is string &&
-          inc.memberId.matches('^BD[0-9]{6,8}$') &&
-          (!hasPublicId || inc.publicUserId == inc.memberId) &&
-          existsAfter(/databases/$(database)/documents/member_ids/$(inc.memberId)) &&
-          getAfter(/databases/$(database)/documents/member_ids/$(inc.memberId)).data.userId == userId
+        let mid = inc.get('memberId', '');
+        let pid = inc.get('publicUserId', '');
+        let hasMid = mid != null && mid != '';
+        let hasPid = pid != null && pid != '';
+        return (!hasMid && !hasPid) || (
+          hasMid &&
+          mid is string &&
+          mid.matches('^BD[0-9]{6,8}$') &&
+          (!hasPid || pid == mid) &&
+          existsAfter(/databases/$(database)/documents/member_ids/$(mid)) &&
+          getAfter(/databases/$(database)/documents/member_ids/$(mid)).data.userId == userId
         );
       }
 
@@ -670,59 +622,53 @@ service cloud.firestore {
       // If setting memberId/publicUserId for the first time, allow either:
       // 1) Non-destructive legacy sync between existing publicUserId <-> memberId, OR
       // 2) Atomic /member_ids/{id} reservation owned by this exact userId.
-      function validMemberIdAssignmentOnUpdate(userId, inc, ex) {
-        let touched = inc.diff(ex).affectedKeys().hasAny(['memberId', 'publicUserId']);
-        return !touched || (
-          ('publicUserId' in ex && ex.publicUserId is string && ex.publicUserId != '' &&
-            ('memberId' in inc) && inc.memberId == ex.publicUserId &&
-            (!('publicUserId' in inc) || inc.publicUserId == ex.publicUserId)) ||
-          ('memberId' in ex && ex.memberId is string && ex.memberId != '' &&
-            ('publicUserId' in inc) && inc.publicUserId == ex.memberId &&
-            (!('memberId' in inc) || inc.memberId == ex.memberId)) ||
+      function validMemberIdAssignmentOnUpdate(userId, inc, ex, diffKeys) {
+        return !diffKeys.hasAny(['memberId', 'publicUserId']) || (
+          (ex.get('publicUserId', '') is string && ex.get('publicUserId', '') != '' &&
+            inc.get('memberId', '') == ex.publicUserId &&
+            inc.get('publicUserId', ex.publicUserId) == ex.publicUserId) ||
+          (ex.get('memberId', '') is string && ex.get('memberId', '') != '' &&
+            inc.get('publicUserId', '') == ex.memberId &&
+            inc.get('memberId', ex.memberId) == ex.memberId) ||
           (
-            ('memberId' in inc) &&
-            inc.memberId is string &&
+            inc.get('memberId', '') is string &&
             inc.memberId.matches('^BD[0-9]{6,8}$') &&
-            ('publicUserId' in inc) &&
-            inc.publicUserId == inc.memberId &&
+            inc.get('publicUserId', '') == inc.memberId &&
             existsAfter(/databases/$(database)/documents/member_ids/$(inc.memberId)) &&
             getAfter(/databases/$(database)/documents/member_ids/$(inc.memberId)).data.userId == userId
           )
         );
       }
 
-      // Strictly private: only the account owner or active admins can read /users/{userId}
-      // (contains private mobile number, DOB, FCM tokens).
-      // Public discovery & Member ID lookups use /public_profiles and /public_user_index.
-      allow read: if isOwner(userId) || canReadAdminData();
+      // Single-diff owner update validator: keeps evaluation well under 1000 expressions
+      // even on full 44-field UserProfile writes while enforcing every invariant.
+      // Also allows no-op absent -> null/"" initialization of chatRestrictedUntil /
+      // chatRestrictionReason serialized by the UserProfile model, while strictly
+      // forbidding owners from setting, modifying, or clearing any active restriction.
+      function canOwnerUpdateUser(userId, inc, ex) {
+        let dk = inc.diff(ex).affectedKeys();
+        return ex.get('accountStatus', 'active') in [null, '', 'active'] &&
+          (('userId' in ex) ? inc.get('userId', null) == ex.userId : inc.get('userId', userId) == userId) &&
+          (!dk.hasAny(['chatRestrictedUntil']) || (ex.get('chatRestrictedUntil', null) == null && inc.get('chatRestrictedUntil', null) == null)) &&
+          (!dk.hasAny(['chatRestrictionReason']) || (ex.get('chatRestrictionReason', '') in [null, ''] && inc.get('chatRestrictionReason', '') in [null, ''])) &&
+          (!dk.hasAny(['role']) || (ex.get('role', null) == null && inc.get('role', null) == 'user')) &&
+          (!dk.hasAny(['accountStatus']) || (ex.get('accountStatus', null) in [null, ''] && inc.get('accountStatus', null) == 'active')) &&
+          (!dk.hasAny(['isPremium']) || (ex.get('isPremium', null) == null && inc.get('isPremium', null) == false)) &&
+          (!dk.hasAny(['verificationStatus']) || (ex.get('verificationStatus', null) in [null, ''] && inc.get('verificationStatus', null) == 'unverified')) &&
+          (!dk.hasAny(['faceVerificationStatus']) || inc.get('faceVerificationStatus', 'not_started') != 'verified' || ex.get('faceVerificationStatus', '') == 'verified') &&
+          (!dk.hasAny(['welcomeNotificationSent']) || ex.get('welcomeNotificationSent', false) != true || inc.get('welcomeNotificationSent', false) == true) &&
+          (!dk.hasAny(['memberId']) || ex.get('memberId', '') in [null, '']) &&
+          (!dk.hasAny(['publicUserId']) || ex.get('publicUserId', '') in [null, '']) &&
+          validMemberIdAssignmentOnUpdate(userId, inc, ex, dk);
+      }
 
-      // Users can only create their own document; cannot self-assign admin, premium, verified, banned status,
-      // or arbitrary unreserved Member IDs.
-      allow create: if isValidId(userId) &&
-        (
-          (
-            isOwner(userId) &&
-            incoming().userId == userId &&
-            (!('role' in incoming()) || incoming().role == 'user') &&
-            (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
-            (!('isPremium' in incoming()) || incoming().isPremium == false) &&
-            (!('verificationStatus' in incoming()) || incoming().verificationStatus == 'unverified') &&
-            (!('faceVerificationStatus' in incoming()) || incoming().faceVerificationStatus != 'verified') &&
-            validMemberIdAssignmentOnCreate(userId, incoming()) &&
-            isValidUserProfile(incoming(), userId)
-          ) || (!isOwner(userId) && isAdmin() && isValidUserProfile(incoming(), userId))
-        );
-
-      // Owner can update own profile, online presence (isOnline/lastActiveAt), photos, and fcmTokens.
-      // Cannot tamper with role, accountStatus, isPremium, verificationStatus, userId, or an already-assigned Member ID.
-      // Suspended/banned users cannot modify their profile document.
       // Moderators may update ONLY moderation/photo fields on other users' accounts.
       // Super admins may update any valid profile field on other users' accounts.
-      function canNonOwnerUpdateUser() {
+      function canNonOwnerUpdateUser(inc, ex) {
         let role = currentAdminRole();
         return role in ['super_admin', 'admin'] || (
           role == 'moderator' &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
+          inc.diff(ex).affectedKeys().hasOnly([
             'accountStatus',
             'chatRestrictedUntil',
             'chatRestrictionReason',
@@ -739,21 +685,44 @@ service cloud.firestore {
         );
       }
 
-      allow update: if resource != null && isAuthenticated() && (
-        (
-          isOwner(userId) &&
-          (!('accountStatus' in existing()) || existing().accountStatus == 'active') &&
-          userIdPreserved(incoming(), existing()) &&
-          privilegedFieldsProtected(incoming(), existing()) &&
-          memberIdImmutableOnceSet(incoming(), existing()) &&
-          validMemberIdAssignmentOnUpdate(userId, incoming(), existing()) &&
-          isValidUserProfile(incoming(), userId)
-        ) || (
-          !isOwner(userId) &&
-          canNonOwnerUpdateUser() &&
-          isValidUserProfile(incoming(), userId)
-        )
-      );
+      // Strictly private: only the account owner or active admins can read /users/{userId}
+      // (contains private mobile number, DOB, FCM tokens).
+      // Public discovery & Member ID lookups use /public_profiles and /public_user_index.
+      allow read: if isOwner(userId) || canReadAdminData();
+
+      // Users can only create their own document; cannot self-assign admin, premium, verified, banned,
+      // restricted status, or arbitrary unreserved Member IDs.
+      allow create: if isValidId(userId) && isAuthenticated() &&
+        isValidUserProfile(request.resource.data, userId) && (
+          (
+            request.auth.uid == userId &&
+            request.resource.data.get('userId', '') == userId &&
+            request.resource.data.get('role', 'user') in [null, 'user'] &&
+            request.resource.data.get('accountStatus', 'active') in [null, 'active'] &&
+            request.resource.data.get('isPremium', false) in [null, false] &&
+            request.resource.data.get('verificationStatus', 'unverified') in [null, 'unverified'] &&
+            request.resource.data.get('faceVerificationStatus', 'not_started') != 'verified' &&
+            request.resource.data.get('chatRestrictedUntil', null) == null &&
+            request.resource.data.get('chatRestrictionReason', '') in [null, ''] &&
+            validMemberIdAssignmentOnCreate(userId, request.resource.data)
+          ) || (
+            request.auth.uid != userId && isAdmin()
+          )
+        );
+
+      // Owner can update own profile, online presence (isOnline/lastActiveAt), photos, and fcmTokens.
+      // Cannot tamper with role, accountStatus, isPremium, verificationStatus, chat restrictions,
+      // userId, or an already-assigned Member ID. Suspended/banned users cannot modify their profile.
+      allow update: if resource != null && isAuthenticated() &&
+        isValidUserProfile(request.resource.data, userId) && (
+          (
+            request.auth.uid == userId &&
+            canOwnerUpdateUser(userId, request.resource.data, resource.data)
+          ) || (
+            request.auth.uid != userId &&
+            canNonOwnerUpdateUser(request.resource.data, resource.data)
+          )
+        );
 
       // Only the profile owner or a super admin can delete the user document.
       allow delete: if isOwner(userId) || isSuperAdmin();
@@ -1018,7 +987,7 @@ service cloud.firestore {
         (
           isOwner(userId) &&
           resource != null &&
-          (!('accountStatus' in existing()) || existing().accountStatus == 'active') &&
+          existing().get('accountStatus', 'active') in [null, '', 'active'] &&
           incoming().userId == existing().userId &&
           publicPrivilegedFieldsProtected() &&
           publicMemberIdImmutableOnceSet()
@@ -1052,7 +1021,7 @@ service cloud.firestore {
         let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
         let hasExistingUser = exists(userPath);
         let existingUser = hasExistingUser ? get(userPath).data : {};
-        let accountOk = !hasExistingUser || !('accountStatus' in existingUser) || existingUser.accountStatus == 'active';
+        let accountOk = !hasExistingUser || existingUser.get('accountStatus', 'active') in [null, '', 'active'];
         let existingMemberId = ('memberId' in existingUser && existingUser.memberId is string) ? existingUser.memberId : '';
         let existingPublicId = ('publicUserId' in existingUser && existingUser.publicUserId is string) ? existingUser.publicUserId : '';
         let userHasNoConflictingId =
