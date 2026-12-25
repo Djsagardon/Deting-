@@ -1,0 +1,1876 @@
+rules_version = '2';
+
+// =============================================================================
+// BONDLY PRODUCTION FIRESTORE SECURITY RULES
+// =============================================================================
+// Project: dating-buddy-b3581 | Package: com.dating.bondly.app
+//
+// Security Guarantees:
+// 1. Default-deny catch-all at root — every collection must be explicitly matched.
+// 2. Zero-trust authentication — no unauthenticated reads or writes anywhere.
+// 3. Trusted admin RBAC verification — NEVER trusts client-writable /users/{uid}.role
+//    and NEVER relies on hardcoded email addresses.
+//    Verifies Firebase Auth custom claims (role in ['super_admin','admin','moderator',
+//    'finance_admin','analyst'] or admin == true) OR server/console-managed
+//    /admins/{uid} allowlist document where active is missing or true (revoking
+//    access immediately when active == false).
+// 4. Mutual match enforcement — normal users cannot fabricate matches, send chat
+//    messages, initiate calls, or forge match/call/chat notifications without
+//    verified mutual interest / confirmed match and no active block.
+// 5. Action-based updates & schema validation — enforces field types, string/list
+//    bounds, immutability of IDs/owners/senders, and terminal state locking.
+// 6. Legacy compatibility — safely supports legacy pre-update user documents
+//    during login, backfill, photo updates, and Member ID search.
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny for any unmatched path
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Core Authentication, Identity & Trust Helpers
+    // =========================================================================
+
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid is string && request.auth.uid.size() > 0;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Trusted RBAC role helpers (Spark & Blaze compatible — zero email-only bypass).
+    // Valid roles: 'super_admin' (or legacy 'admin'), 'moderator', 'finance_admin', 'analyst'.
+    // Note: Clients can NEVER write custom claims or /admins/{uid}.
+    function hasActiveAdminDoc() {
+      let adminPath = /databases/$(database)/documents/admins/$(request.auth.uid);
+      return isAuthenticated() &&
+        exists(adminPath) &&
+        get(adminPath).data.get('active', true) == true;
+    }
+
+    function activeAdminDocRole() {
+      let role = get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', 'super_admin');
+      return role == null
+        ? 'super_admin'
+        : (role in ['super_admin', 'admin', 'moderator', 'finance_admin', 'analyst'] ? role : '');
+    }
+
+    function tokenAdminRole() {
+      let role = request.auth.token.get('role', '');
+      return role in ['super_admin', 'admin', 'moderator', 'finance_admin', 'analyst']
+        ? role
+        : (request.auth.token.get('admin', false) == true ? 'super_admin' : '');
+    }
+
+    function currentAdminRole() {
+      let tRole = tokenAdminRole();
+      return tRole != ''
+        ? tRole
+        : (hasActiveAdminDoc() ? activeAdminDocRole() : '');
+    }
+
+    function hasAnyAdminRole(allowedRoles) {
+      return isAuthenticated() && currentAdminRole() in allowedRoles;
+    }
+
+    function isSuperAdmin() {
+      return hasAnyAdminRole(['super_admin', 'admin']);
+    }
+
+    function isModerator() {
+      return hasAnyAdminRole(['super_admin', 'admin', 'moderator']);
+    }
+
+    function canManageFinance() {
+      return hasAnyAdminRole(['super_admin', 'admin', 'finance_admin']);
+    }
+
+    function canReadFinance() {
+      return hasAnyAdminRole(['super_admin', 'admin', 'finance_admin', 'analyst']);
+    }
+
+    function canReadReports() {
+      return hasAnyAdminRole(['super_admin', 'admin', 'moderator', 'analyst']);
+    }
+
+    function canReadAdminData() {
+      return hasAnyAdminRole(['super_admin', 'admin', 'moderator', 'finance_admin', 'analyst']);
+    }
+
+    function isAnyAdmin() {
+      return canReadAdminData();
+    }
+
+    // Legacy alias — strictly resolves to super_admin/admin only (never widens write access).
+    function isAdmin() {
+      return isSuperAdmin();
+    }
+
+    function isActiveAccount() {
+      return isAuthenticated() && (
+        !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+        !('accountStatus' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'active'
+      );
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 &&
+        !id.matches('.*[/\\\\].*') && id != '.' && id != '..';
+    }
+
+    function optionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null ||
+        (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function optionalBool(data, field) {
+      return !(field in data) || data[field] == null || data[field] is bool;
+    }
+
+    function optionalIntRange(data, field, minVal, maxVal) {
+      return !(field in data) || data[field] == null ||
+        (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function optionalTimestamp(data, field) {
+      return !(field in data) || data[field] == null || data[field] is timestamp;
+    }
+
+    function optionalStringList(data, field, maxItems) {
+      return !(field in data) || data[field] == null ||
+        (data[field] is list && data[field].size() <= maxItems);
+    }
+
+    function sortedMatchId(uidA, uidB) {
+      return uidA < uidB ? (uidA + '_' + uidB) : (uidB + '_' + uidA);
+    }
+
+    function hasConfirmedMatch(uidA, uidB) {
+      return exists(/databases/$(database)/documents/matches/$(sortedMatchId(uidA, uidB))) ||
+        exists(/databases/$(database)/documents/matches/$('admin_' + uidA + '_' + uidB)) ||
+        exists(/databases/$(database)/documents/matches/$('admin_' + uidB + '_' + uidA));
+    }
+
+    function hasConfirmedMatchAfter(uidA, uidB) {
+      return existsAfter(/databases/$(database)/documents/matches/$(sortedMatchId(uidA, uidB))) ||
+        existsAfter(/databases/$(database)/documents/matches/$('admin_' + uidA + '_' + uidB)) ||
+        existsAfter(/databases/$(database)/documents/matches/$('admin_' + uidB + '_' + uidA));
+    }
+
+    function isBlockedPair(uidA, uidB) {
+      return exists(/databases/$(database)/documents/blocks/$(uidA + '_' + uidB)) ||
+        exists(/databases/$(database)/documents/blocks/$(uidB + '_' + uidA));
+    }
+
+    function hasMutualInterestFrom(otherUid, myUid) {
+      return (
+        exists(/databases/$(database)/documents/match_requests/$(otherUid + '_' + myUid)) &&
+        get(/databases/$(database)/documents/match_requests/$(otherUid + '_' + myUid)).data.status == 'pending'
+      ) || exists(/databases/$(database)/documents/likes/$(otherUid + '_' + myUid));
+    }
+
+    // =========================================================================
+    // Entity Schema Validation Helpers
+    // =========================================================================
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().size() <= 60 &&
+        (!('userId' in data) || data.userId == userId) &&
+        optionalString(data, 'memberId', 40) &&
+        optionalString(data, 'publicUserId', 40) &&
+        optionalString(data, 'displayName', 80) &&
+        optionalIntRange(data, 'age', 0, 120) &&
+        optionalString(data, 'bio', 1000) &&
+        optionalString(data, 'gender', 40) &&
+        optionalString(data, 'datingPreference', 40) &&
+        optionalStringList(data, 'interests', 30) &&
+        optionalStringList(data, 'profilePhotoUrls', 5) &&
+        optionalString(data, 'primaryPhotoUrl', 1000) &&
+        optionalIntRange(data, 'primaryPhotoIndex', 0, 4) &&
+        optionalIntRange(data, 'totalPhotoCount', 0, 5) &&
+        optionalBool(data, 'welcomeNotificationSent') &&
+        optionalStringList(data, 'fcmTokens', 20) &&
+        optionalTimestamp(data, 'fcmTokenUpdatedAt') &&
+        (!('faceVerificationStatus' in data) || data.faceVerificationStatus == null ||
+          data.faceVerificationStatus in [
+            'not_started', 'consent_given', 'selfie_checked_client',
+            'failed_retryable', 'manual_review_requested', 'verified'
+          ]) &&
+        optionalString(data, 'faceVerificationMethod', 80) &&
+        optionalString(data, 'faceVerificationReason', 300) &&
+        optionalIntRange(data, 'faceVerificationAttempts', 0, 20) &&
+        optionalTimestamp(data, 'faceVerificationConsentAt') &&
+        optionalTimestamp(data, 'faceVerificationUpdatedAt') &&
+        (!('appState' in data) || data.appState == null ||
+          data.appState in ['foreground', 'background']) &&
+        optionalString(data, 'activeChatMatchId', 128) &&
+        (!('role' in data) || data.role == null || data.role in ['user', 'admin']) &&
+        (!('accountStatus' in data) || data.accountStatus == null ||
+          data.accountStatus in ['active', 'suspended', 'banned']) &&
+        (!('verificationStatus' in data) || data.verificationStatus == null ||
+          data.verificationStatus in ['unverified', 'pending', 'verified', 'rejected']) &&
+        (!('allowCallsFrom' in data) || data.allowCallsFrom == null ||
+          data.allowCallsFrom in ['matches', 'everyone', 'nobody']);
+    }
+
+    function hasNoPrivateFields(data) {
+      return !data.keys().hasAny([
+        'maskedMobileNumber', 'mobileNumber', 'phoneNumber', 'phone',
+        'fcmTokens', 'fcmTokenUpdatedAt', 'appState', 'activeChatMatchId',
+        'email', 'dob',
+        'faceVerificationStatus', 'faceVerificationMethod', 'faceVerificationReason',
+        'faceVerificationAttempts', 'faceVerificationConsentAt', 'faceVerificationUpdatedAt'
+      ]);
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.userId == userId &&
+        hasNoPrivateFields(data) &&
+        optionalString(data, 'memberId', 40) &&
+        optionalString(data, 'publicUserId', 40) &&
+        optionalString(data, 'displayName', 80) &&
+        optionalIntRange(data, 'age', 0, 120) &&
+        optionalString(data, 'bio', 1000) &&
+        optionalString(data, 'gender', 40) &&
+        optionalStringList(data, 'interests', 30) &&
+        optionalString(data, 'city', 80) &&
+        optionalString(data, 'state', 80) &&
+        optionalStringList(data, 'profilePhotoUrls', 5) &&
+        optionalString(data, 'primaryPhotoUrl', 1000) &&
+        optionalIntRange(data, 'primaryPhotoIndex', 0, 4) &&
+        optionalString(data, 'photoUrl', 1000) &&
+        optionalIntRange(data, 'totalPhotoCount', 0, 5) &&
+        optionalString(data, 'datingPreference', 40) &&
+        optionalBool(data, 'profileCompleted') &&
+        (!('verificationStatus' in data) || data.verificationStatus == null ||
+          data.verificationStatus in ['unverified', 'pending', 'verified', 'rejected']) &&
+        (!('accountStatus' in data) || data.accountStatus == null ||
+          data.accountStatus in ['active', 'suspended', 'banned']) &&
+        optionalBool(data, 'showOnlineStatus') &&
+        optionalBool(data, 'isOnline') &&
+        optionalIntRange(data, 'userLevel', 1, 100) &&
+        (!('role' in data) || data.role == null || data.role in ['user', 'admin']) &&
+        optionalTimestamp(data, 'createdAt') &&
+        optionalTimestamp(data, 'updatedAt') &&
+        optionalTimestamp(data, 'lastActiveAt');
+    }
+
+    function isValidNotification(data, targetUserId) {
+      return data.userId == targetUserId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 2000 &&
+        data.type is string && data.type in [
+          'welcome',
+          'match_request', 'match_accepted', 'match_rejected', 'match',
+          'chat', 'message',
+          'call', 'voice_call', 'video_call', 'missed_call',
+          'admin_announcement', 'system', 'safety'
+        ] &&
+        optionalString(data, 'id', 128) &&
+        optionalString(data, 'targetId', 128) &&
+        optionalString(data, 'senderName', 100) &&
+        optionalString(data, 'senderPhotoUrl', 1000) &&
+        optionalBool(data, 'read') &&
+        optionalBool(data, 'delivered') &&
+        optionalBool(data, 'pushDispatched') &&
+        optionalBool(data, 'neverExpires') &&
+        optionalTimestamp(data, 'expiresAt') &&
+        (!(data.type in ['match', 'match_accepted']) || !('expiresAt' in data) || data.expiresAt == null) &&
+        (!('deliveryStatus' in data) || data.deliveryStatus == null ||
+          data.deliveryStatus in ['saved', 'queued', 'delivered', 'read']) &&
+        (!('actionStatus' in data) || data.actionStatus == null ||
+          data.actionStatus in ['', 'pending', 'accepted', 'rejected', 'resolved']) &&
+        optionalTimestamp(data, 'createdAt') &&
+        optionalTimestamp(data, 'deliveredAt') &&
+        optionalTimestamp(data, 'readAt');
+    }
+
+    function isValidPublicUserIndex(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        hasNoPrivateFields(data) &&
+        optionalString(data, 'memberId', 40) &&
+        optionalString(data, 'publicUserId', 40) &&
+        optionalString(data, 'displayName', 80) &&
+        optionalString(data, 'city', 80) &&
+        optionalString(data, 'state', 80) &&
+        optionalString(data, 'bio', 1000) &&
+        optionalStringList(data, 'interests', 30) &&
+        optionalString(data, 'gender', 40) &&
+        optionalIntRange(data, 'age', 0, 120) &&
+        optionalString(data, 'photoUrl', 1000) &&
+        optionalBool(data, 'isOnline') &&
+        optionalBool(data, 'showOnlineStatus') &&
+        optionalBool(data, 'profileCompleted') &&
+        optionalTimestamp(data, 'lastActiveAt');
+    }
+
+    function isValidRejection(data) {
+      return data.rejectorUid is string && data.rejectorUid.size() >= 1 && data.rejectorUid.size() <= 128 &&
+        data.rejectedUid is string && data.rejectedUid.size() >= 1 && data.rejectedUid.size() <= 128 &&
+        data.rejectorUid != data.rejectedUid &&
+        optionalString(data, 'id', 260) &&
+        optionalTimestamp(data, 'rejectedAt') &&
+        optionalTimestamp(data, 'expiresAt');
+    }
+
+    function isValidMatchRequest(data) {
+      return data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+        data.receiverId is string && data.receiverId.size() >= 1 && data.receiverId.size() <= 128 &&
+        data.senderId != data.receiverId &&
+        data.status is string && data.status in ['pending', 'accepted', 'rejected'] &&
+        optionalString(data, 'id', 260) &&
+        optionalString(data, 'senderName', 80) &&
+        optionalString(data, 'senderPhotoUrl', 1000) &&
+        optionalIntRange(data, 'senderAge', 0, 120) &&
+        optionalString(data, 'senderCity', 80) &&
+        optionalString(data, 'senderBio', 1000) &&
+        optionalTimestamp(data, 'createdAt') &&
+        optionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidLike(data) {
+      return data.fromUserId is string && data.fromUserId.size() >= 1 && data.fromUserId.size() <= 128 &&
+        data.toUserId is string && data.toUserId.size() >= 1 && data.toUserId.size() <= 128 &&
+        data.fromUserId != data.toUserId &&
+        (!('type' in data) || data.type == null || data.type in ['like', 'super_like', 'superlike']) &&
+        optionalString(data, 'id', 260) &&
+        optionalTimestamp(data, 'createdAt');
+    }
+
+    function isValidMatch(data) {
+      return data.user1Id is string && data.user1Id.size() >= 1 && data.user1Id.size() <= 128 &&
+        data.user2Id is string && data.user2Id.size() >= 1 && data.user2Id.size() <= 128 &&
+        data.user1Id != data.user2Id &&
+        (!('users' in data) || (data.users is list && data.users.size() == 2 &&
+          data.user1Id in data.users && data.user2Id in data.users)) &&
+        optionalString(data, 'id', 260) &&
+        optionalString(data, 'user1Name', 80) &&
+        optionalString(data, 'user2Name', 80) &&
+        optionalString(data, 'user1Photo', 1000) &&
+        optionalString(data, 'user2Photo', 1000) &&
+        optionalString(data, 'user1MemberId', 40) &&
+        optionalString(data, 'user2MemberId', 40) &&
+        optionalString(data, 'lastMessage', 2000) &&
+        optionalString(data, 'lastMessageSenderId', 128) &&
+        optionalTimestamp(data, 'lastMessageTimestamp') &&
+        (!('unreadCounts' in data) || data.unreadCounts == null || (data.unreadCounts is map && data.unreadCounts.size() <= 4)) &&
+        optionalTimestamp(data, 'createdAt');
+    }
+
+    function isValidChatMessage(data, matchId) {
+      return data.matchId == matchId &&
+        data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+        optionalString(data, 'id', 128) &&
+        optionalString(data, 'text', 4000) &&
+        optionalString(data, 'imageUrl', 1500) &&
+        ((('text' in data) && data.text is string && data.text.size() > 0) ||
+         (('imageUrl' in data) && data.imageUrl is string && data.imageUrl.size() > 0) ||
+         (('deletedForEveryone' in data) && data.deletedForEveryone == true)) &&
+        (!('status' in data) || data.status == null || data.status in ['sending', 'sent', 'delivered', 'seen']) &&
+        optionalBool(data, 'deletedForEveryone') &&
+        optionalStringList(data, 'deletedFor', 10) &&
+        (!('localTimestamp' in data) || data.localTimestamp == null || data.localTimestamp is int) &&
+        optionalTimestamp(data, 'createdAt') &&
+        optionalTimestamp(data, 'deliveredAt') &&
+        optionalTimestamp(data, 'seenAt') &&
+        optionalTimestamp(data, 'deletedAt');
+    }
+
+    function isValidCallSession(data) {
+      return data.callerUid is string && data.callerUid.size() >= 1 && data.callerUid.size() <= 128 &&
+        data.receiverUid is string && data.receiverUid.size() >= 1 && data.receiverUid.size() <= 128 &&
+        data.callerUid != data.receiverUid &&
+        data.callType is string && data.callType in ['voice', 'video'] &&
+        data.status is string && data.status in [
+          'ringing', 'accepted', 'active', 'rejected', 'ended', 'missed', 'busy', 'timeout', 'failed'
+        ] &&
+        optionalString(data, 'callId', 128) &&
+        optionalString(data, 'callerName', 80) &&
+        optionalString(data, 'callerPhotoUrl', 1000) &&
+        optionalString(data, 'receiverName', 80) &&
+        optionalString(data, 'receiverPhotoUrl', 1000) &&
+        optionalString(data, 'channelName', 160) &&
+        (!('offer' in data) || data.offer == null || (data.offer is map && data.offer.size() <= 4)) &&
+        (!('answer' in data) || data.answer == null || (data.answer is map && data.answer.size() <= 4)) &&
+        optionalIntRange(data, 'durationSeconds', 0, 86400) &&
+        optionalBool(data, 'quotaConsumed') &&
+        optionalString(data, 'quotaConsumedDateKey', 16) &&
+        optionalBool(data, 'callConnected') &&
+        optionalBool(data, 'callPushDispatched') &&
+        optionalBool(data, 'callerMicEnabled') &&
+        optionalBool(data, 'callerCameraEnabled') &&
+        optionalBool(data, 'receiverMicEnabled') &&
+        optionalBool(data, 'receiverCameraEnabled') &&
+        optionalTimestamp(data, 'connectedAt') &&
+        optionalTimestamp(data, 'createdAt') &&
+        optionalTimestamp(data, 'acceptedAt') &&
+        optionalTimestamp(data, 'endedAt');
+    }
+
+    function isValidIceCandidate(data) {
+      return data.sdp is string && data.sdp.size() >= 1 && data.sdp.size() <= 2000 &&
+        optionalString(data, 'id', 128) &&
+        optionalString(data, 'sdpMid', 64) &&
+        optionalIntRange(data, 'sdpMLineIndex', 0, 64) &&
+        optionalString(data, 'serverUrl', 500) &&
+        optionalTimestamp(data, 'createdAt');
+    }
+
+    function isValidBlock(data) {
+      return data.blockerUid is string && data.blockerUid.size() >= 1 && data.blockerUid.size() <= 128 &&
+        data.blockedUid is string && data.blockedUid.size() >= 1 && data.blockedUid.size() <= 128 &&
+        data.blockerUid != data.blockedUid &&
+        optionalString(data, 'id', 260) &&
+        optionalTimestamp(data, 'createdAt');
+    }
+
+    function isValidReport(data) {
+      return data.reporterUid is string && data.reporterUid.size() >= 1 && data.reporterUid.size() <= 128 &&
+        data.reportedUid is string && data.reportedUid.size() >= 1 && data.reportedUid.size() <= 128 &&
+        data.reporterUid != data.reportedUid &&
+        data.status is string && data.status in ['pending', 'under_review', 'resolved', 'dismissed'] &&
+        optionalString(data, 'id', 128) &&
+        optionalString(data, 'reportedName', 80) &&
+        optionalString(data, 'reportedPhotoUrl', 1000) &&
+        optionalString(data, 'reportedPublicId', 40) &&
+        optionalString(data, 'reason', 500) &&
+        optionalStringList(data, 'reasons', 15) &&
+        optionalString(data, 'details', 2000) &&
+        optionalString(data, 'adminNotes', 2000) &&
+        optionalTimestamp(data, 'createdAt') &&
+        optionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidUserSession(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.durationSeconds is int && data.durationSeconds >= 1 && data.durationSeconds <= 86400 &&
+        optionalString(data, 'sessionId', 128) &&
+        optionalString(data, 'userGender', 40) &&
+        optionalString(data, 'dateString', 32) &&
+        optionalTimestamp(data, 'startedAt') &&
+        optionalTimestamp(data, 'endedAt');
+    }
+
+    function isValidAdminAuditLog(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 120 &&
+        optionalString(data, 'logId', 128) &&
+        optionalString(data, 'adminEmail', 160) &&
+        optionalString(data, 'targetUserId', 160) &&
+        optionalString(data, 'details', 4000) &&
+        optionalTimestamp(data, 'createdAt');
+    }
+
+    function isValidBroadcast(data) {
+      return data.adminUid is string && data.adminUid.size() >= 1 && data.adminUid.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 4000 &&
+        data.targetAudience is string && data.targetAudience in ['all', 'selected', 'single'] &&
+        optionalString(data, 'broadcastId', 128) &&
+        optionalString(data, 'adminName', 80) &&
+        optionalStringList(data, 'targetUserIds', 500) &&
+        (!('status' in data) || data.status == null || data.status in ['draft', 'published', 'sent', 'archived']) &&
+        optionalIntRange(data, 'recipientCount', 0, 1000000) &&
+        optionalIntRange(data, 'pushSuccessCount', 0, 1000000) &&
+        optionalTimestamp(data, 'createdAt') &&
+        optionalTimestamp(data, 'sentAt');
+    }
+
+    // =========================================================================
+    // 0. Server-Managed Admin Allowlist & Analytics Counters
+    // =========================================================================
+
+    match /admins/{adminUid} {
+      // Strictly server/console-managed — clients can never write admin roles.
+      // Signed-in users may read ONLY their own entry to verify their assigned role
+      // on Spark plan without requiring Cloud Functions; super_admins may list entries.
+      allow get: if isOwner(adminUid) || isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    match /admin_stats/{statId} {
+      // Aggregated stats are readable only by active admins and written by backend Functions / Console.
+      allow read: if canReadAdminData();
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // 0B. Global App Remote Config & Ad Configuration (Non-Secret Settings Only)
+    // =========================================================================
+    // IMPORTANT: Never store API secrets, service account keys, or private credentials
+    // in /app_config or /ad_config because authenticated app clients may read them.
+
+    function isValidAppConfig(data) {
+      return data is map &&
+        data.keys().size() <= 100 &&
+        optionalBool(data, 'maintenanceMode') &&
+        optionalString(data, 'maintenanceMessage', 1000) &&
+        optionalBool(data, 'forceUpdate') &&
+        optionalIntRange(data, 'minVersionCode', 1, 1000000) &&
+        optionalIntRange(data, 'latestVersionCode', 1, 1000000) &&
+        optionalString(data, 'minVersionName', 40) &&
+        optionalString(data, 'latestVersionName', 40) &&
+        optionalString(data, 'updateUrl', 1000) &&
+        optionalBool(data, 'welcomeBonusEnabled') &&
+        optionalIntRange(data, 'welcomeBonusAmount', 0, 10000) &&
+        optionalBool(data, 'matchRequestDeductionsEnabled') &&
+        optionalBool(data, 'messageDeductionsEnabled') &&
+        optionalBool(data, 'callDeductionsEnabled') &&
+        optionalString(data, 'updatedBy', 128) &&
+        optionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidAdConfig(data) {
+      return data is map &&
+        data.keys().size() <= 100 &&
+        optionalBool(data, 'adsEnabled') &&
+        optionalBool(data, 'testMode') &&
+        optionalBool(data, 'appOpenEnabled') &&
+        optionalBool(data, 'interstitialEnabled') &&
+        optionalBool(data, 'rewardedEnabled') &&
+        optionalBool(data, 'bannerEnabled') &&
+        optionalString(data, 'appId', 128) &&
+        optionalString(data, 'appOpenAdUnitId', 128) &&
+        optionalString(data, 'interstitialAdUnitId', 128) &&
+        optionalString(data, 'rewardedAdUnitId', 128) &&
+        optionalString(data, 'bannerAdUnitId', 128) &&
+        optionalString(data, 'updatedBy', 128) &&
+        optionalTimestamp(data, 'updatedAt');
+    }
+
+    match /app_config/{docId} {
+      // Authenticated users may read non-secret remote config (e.g. 'global');
+      // active admins may read all config documents. Only super_admins may write.
+      allow read: if isAuthenticated() && (docId == 'global' || canReadAdminData());
+      allow create, update: if isSuperAdmin() && isValidId(docId) && isValidAppConfig(incoming());
+      allow delete: if false;
+    }
+
+    match /ad_config/{docId} {
+      // Authenticated users may read non-secret AdMob client config (e.g. 'global');
+      // active admins may read all ad config documents. Only super_admins may write.
+      allow read: if isAuthenticated() && (docId == 'global' || canReadAdminData());
+      allow create, update: if isSuperAdmin() && isValidId(docId) && isValidAdConfig(incoming());
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 1. Users Collection & In-App Notifications Subcollection
+    // =========================================================================
+
+    match /users/{userId} {
+      function userIdPreserved(inc, ex) {
+        return ('userId' in ex && inc.userId == ex.userId) ||
+          (!('userId' in ex) && (!('userId' in inc) || inc.userId == userId));
+      }
+
+      function privilegedFieldsProtected(inc, ex) {
+        return (!('role' in inc) ||
+            ('role' in ex && inc.role == ex.role) ||
+            (!('role' in ex) && inc.role == 'user')) &&
+          (!('accountStatus' in inc) ||
+            ('accountStatus' in ex && inc.accountStatus == ex.accountStatus) ||
+            (!('accountStatus' in ex) && inc.accountStatus == 'active')) &&
+          (!('isPremium' in inc) ||
+            ('isPremium' in ex && inc.isPremium == ex.isPremium) ||
+            (!('isPremium' in ex) && inc.isPremium == false)) &&
+          (!('verificationStatus' in inc) ||
+            ('verificationStatus' in ex && inc.verificationStatus == ex.verificationStatus) ||
+            (!('verificationStatus' in ex) && inc.verificationStatus == 'unverified')) &&
+          (!('faceVerificationStatus' in inc) ||
+            inc.faceVerificationStatus != 'verified' ||
+            ('faceVerificationStatus' in ex && ex.faceVerificationStatus == 'verified')) &&
+          (!('welcomeNotificationSent' in ex) ||
+            ex.welcomeNotificationSent != true ||
+            (('welcomeNotificationSent' in inc) && inc.welcomeNotificationSent == true));
+      }
+
+      function memberIdImmutableOnceSet(inc, ex) {
+        let diffKeys = inc.diff(ex).affectedKeys();
+        return (
+          !diffKeys.hasAny(['memberId']) ||
+          !('memberId' in ex) ||
+          ex.memberId == null ||
+          ex.memberId == ''
+        ) && (
+          !diffKeys.hasAny(['publicUserId']) ||
+          !('publicUserId' in ex) ||
+          ex.publicUserId == null ||
+          ex.publicUserId == ''
+        );
+      }
+
+      // Prevents users from writing arbitrary or duplicate Member IDs onto /users/{uid}.
+      // Any non-empty Member ID written on create MUST be backed by an atomic /member_ids/{id}
+      // reservation owned by this exact userId in the same transaction/batch.
+      function validMemberIdAssignmentOnCreate(userId, inc) {
+        let hasMemberId = ('memberId' in inc) && inc.memberId != null && inc.memberId != '';
+        let hasPublicId = ('publicUserId' in inc) && inc.publicUserId != null && inc.publicUserId != '';
+        return (!hasMemberId && !hasPublicId) || (
+          hasMemberId &&
+          inc.memberId is string &&
+          inc.memberId.matches('^BD[0-9]{6,8}$') &&
+          (!hasPublicId || inc.publicUserId == inc.memberId) &&
+          existsAfter(/databases/$(database)/documents/member_ids/$(inc.memberId)) &&
+          getAfter(/databases/$(database)/documents/member_ids/$(inc.memberId)).data.userId == userId
+        );
+      }
+
+      // On update: if neither memberId nor publicUserId changed, pass with zero extra reads.
+      // If setting memberId/publicUserId for the first time, allow either:
+      // 1) Non-destructive legacy sync between existing publicUserId <-> memberId, OR
+      // 2) Atomic /member_ids/{id} reservation owned by this exact userId.
+      function validMemberIdAssignmentOnUpdate(userId, inc, ex) {
+        let touched = inc.diff(ex).affectedKeys().hasAny(['memberId', 'publicUserId']);
+        return !touched || (
+          ('publicUserId' in ex && ex.publicUserId is string && ex.publicUserId != '' &&
+            ('memberId' in inc) && inc.memberId == ex.publicUserId &&
+            (!('publicUserId' in inc) || inc.publicUserId == ex.publicUserId)) ||
+          ('memberId' in ex && ex.memberId is string && ex.memberId != '' &&
+            ('publicUserId' in inc) && inc.publicUserId == ex.memberId &&
+            (!('memberId' in inc) || inc.memberId == ex.memberId)) ||
+          (
+            ('memberId' in inc) &&
+            inc.memberId is string &&
+            inc.memberId.matches('^BD[0-9]{6,8}$') &&
+            ('publicUserId' in inc) &&
+            inc.publicUserId == inc.memberId &&
+            existsAfter(/databases/$(database)/documents/member_ids/$(inc.memberId)) &&
+            getAfter(/databases/$(database)/documents/member_ids/$(inc.memberId)).data.userId == userId
+          )
+        );
+      }
+
+      // Strictly private: only the account owner or active admins can read /users/{userId}
+      // (contains private mobile number, DOB, FCM tokens).
+      // Public discovery & Member ID lookups use /public_profiles and /public_user_index.
+      allow read: if isOwner(userId) || canReadAdminData();
+
+      // Users can only create their own document; cannot self-assign admin, premium, verified, banned status,
+      // or arbitrary unreserved Member IDs.
+      allow create: if isValidId(userId) &&
+        (
+          (
+            isOwner(userId) &&
+            incoming().userId == userId &&
+            (!('role' in incoming()) || incoming().role == 'user') &&
+            (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
+            (!('isPremium' in incoming()) || incoming().isPremium == false) &&
+            (!('verificationStatus' in incoming()) || incoming().verificationStatus == 'unverified') &&
+            (!('faceVerificationStatus' in incoming()) || incoming().faceVerificationStatus != 'verified') &&
+            validMemberIdAssignmentOnCreate(userId, incoming()) &&
+            isValidUserProfile(incoming(), userId)
+          ) || (!isOwner(userId) && isAdmin() && isValidUserProfile(incoming(), userId))
+        );
+
+      // Owner can update own profile, online presence (isOnline/lastActiveAt), photos, and fcmTokens.
+      // Cannot tamper with role, accountStatus, isPremium, verificationStatus, userId, or an already-assigned Member ID.
+      // Suspended/banned users cannot modify their profile document.
+      // Moderators may update ONLY moderation/photo fields on other users' accounts.
+      // Super admins may update any valid profile field on other users' accounts.
+      function canNonOwnerUpdateUser() {
+        let role = currentAdminRole();
+        return role in ['super_admin', 'admin'] || (
+          role == 'moderator' &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'accountStatus',
+            'verificationStatus',
+            'faceVerificationStatus',
+            'faceVerificationReason',
+            'faceVerificationUpdatedAt',
+            'profilePhotoUrls',
+            'primaryPhotoUrl',
+            'primaryPhotoIndex',
+            'totalPhotoCount',
+            'updatedAt'
+          ])
+        );
+      }
+
+      allow update: if resource != null && isAuthenticated() && (
+        (
+          isOwner(userId) &&
+          (!('accountStatus' in existing()) || existing().accountStatus == 'active') &&
+          userIdPreserved(incoming(), existing()) &&
+          privilegedFieldsProtected(incoming(), existing()) &&
+          memberIdImmutableOnceSet(incoming(), existing()) &&
+          validMemberIdAssignmentOnUpdate(userId, incoming(), existing()) &&
+          isValidUserProfile(incoming(), userId)
+        ) || (
+          !isOwner(userId) &&
+          canNonOwnerUpdateUser() &&
+          isValidUserProfile(incoming(), userId)
+        )
+      );
+
+      // Only the profile owner or a super admin can delete the user document.
+      allow delete: if isOwner(userId) || isSuperAdmin();
+
+      // -----------------------------------------------------------------------
+      // Private Account Details Subcollection (Mobile, Verification, Tokens)
+      // -----------------------------------------------------------------------
+      match /private/{docId} {
+        allow read, write: if isOwner(userId) || isAdmin();
+      }
+
+      // -----------------------------------------------------------------------
+      // Daily Quotas (Messages, Calls, Discover Impressions)
+      // Asia/Kolkata calendar-day reset — clients can READ own quota, and may
+      // ONLY monotonically increment counters within strict daily caps:
+      // - messagesSent: +1 per update, max 20/day
+      // - connectedCallsCount: +1 per update with countedCallIds, max 1/day
+      // - discoverImpressionsCount: strictly increasing, max 10/day
+      // Clients can NEVER decrement, reset, exceed caps, or delete daily_usage.
+      // -----------------------------------------------------------------------
+      match /daily_usage/{dateKey} {
+        allow read: if isOwner(userId) || canReadAdminData();
+        allow create: if isOwner(userId) &&
+          isActiveAccount() &&
+          dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+          incoming().keys().hasOnly([
+            'dateKey', 'messagesSent', 'connectedCallsCount',
+            'discoverImpressionsCount', 'countedCallIds', 'updatedAt'
+          ]) &&
+          incoming().dateKey == dateKey &&
+          optionalIntRange(incoming(), 'messagesSent', 0, 1) &&
+          optionalIntRange(incoming(), 'connectedCallsCount', 0, 1) &&
+          optionalIntRange(incoming(), 'discoverImpressionsCount', 0, 10) &&
+          optionalStringList(incoming(), 'countedCallIds', 5) &&
+          (
+            !('connectedCallsCount' in incoming()) ||
+            incoming().connectedCallsCount == 0 ||
+            ('countedCallIds' in incoming() && incoming().countedCallIds is list && incoming().countedCallIds.size() == 1)
+          ) &&
+          (
+            ('messagesSent' in incoming() && incoming().messagesSent >= 1) ||
+            ('connectedCallsCount' in incoming() && incoming().connectedCallsCount >= 1) ||
+            ('discoverImpressionsCount' in incoming() && incoming().discoverImpressionsCount >= 1)
+          );
+        allow update: if isOwner(userId) &&
+          isActiveAccount() &&
+          resource != null &&
+          dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'dateKey', 'messagesSent', 'connectedCallsCount',
+            'discoverImpressionsCount', 'countedCallIds', 'updatedAt'
+          ]) &&
+          (!('dateKey' in incoming()) || incoming().dateKey == dateKey) &&
+          (
+            (
+              incoming().diff(existing()).affectedKeys().hasAny(['messagesSent']) &&
+              !incoming().diff(existing()).affectedKeys().hasAny([
+                'connectedCallsCount', 'countedCallIds', 'discoverImpressionsCount'
+              ]) &&
+              incoming().messagesSent is int &&
+              incoming().messagesSent <= 20 &&
+              incoming().messagesSent == (
+                ('messagesSent' in existing() && existing().messagesSent is int)
+                  ? existing().messagesSent + 1
+                  : 1
+              )
+            ) ||
+            (
+              incoming().diff(existing()).affectedKeys().hasAny(['connectedCallsCount', 'countedCallIds']) &&
+              !incoming().diff(existing()).affectedKeys().hasAny([
+                'messagesSent', 'discoverImpressionsCount'
+              ]) &&
+              'connectedCallsCount' in incoming() &&
+              incoming().connectedCallsCount is int &&
+              incoming().connectedCallsCount <= 1 &&
+              incoming().connectedCallsCount == (
+                ('connectedCallsCount' in existing() && existing().connectedCallsCount is int)
+                  ? existing().connectedCallsCount + 1
+                  : 1
+              ) &&
+              'countedCallIds' in incoming() &&
+              incoming().countedCallIds is list &&
+              incoming().countedCallIds.size() <= 5 &&
+              (
+                !('countedCallIds' in existing()) ||
+                (
+                  existing().countedCallIds is list &&
+                  incoming().countedCallIds.hasAll(existing().countedCallIds) &&
+                  incoming().countedCallIds.size() == existing().countedCallIds.size() + 1
+                )
+              )
+            ) ||
+            (
+              incoming().diff(existing()).affectedKeys().hasAny(['discoverImpressionsCount']) &&
+              !incoming().diff(existing()).affectedKeys().hasAny([
+                'messagesSent', 'connectedCallsCount', 'countedCallIds'
+              ]) &&
+              incoming().discoverImpressionsCount is int &&
+              incoming().discoverImpressionsCount <= 10 &&
+              incoming().discoverImpressionsCount > (
+                ('discoverImpressionsCount' in existing() && existing().discoverImpressionsCount is int)
+                  ? existing().discoverImpressionsCount
+                  : 0
+              )
+            )
+          );
+        allow delete: if false;
+      }
+
+      // -----------------------------------------------------------------------
+      // Server-Managed Discover Rotation History
+      // -----------------------------------------------------------------------
+      match /discover_history/{targetUid} {
+        allow read: if isOwner(userId) || canReadAdminData();
+        allow write: if false;
+      }
+
+      // -----------------------------------------------------------------------
+      // User In-App Notifications Subcollection
+      // -----------------------------------------------------------------------
+      match /notifications/{notificationId} {
+        // Strictly private: only the recipient owner or active admins can read.
+        allow read: if isOwner(userId) || canReadAdminData();
+
+        // Notification creation rules:
+        // - 'welcome': owner ONLY, once per account at deterministic ID welcome_{userId},
+        //   and ONLY while /users/{userId}.welcomeNotificationSent != true.
+        // - 'admin_announcement' & 'system': verified Admins (or Backend Admin SDK) ONLY.
+        // - 'match_request': active non-blocked sender who has created match_requests/{sender}_{target}.
+        // - 'match_rejected': recipient who rejected match_requests/{sender}_{rejector}.
+        // - 'match_accepted', 'match': owner or matched peer (not blocked).
+        // - 'chat', 'message', 'call', 'voice_call', 'video_call': matched peer (not blocked).
+        // - 'safety': owner or verified Admin.
+        allow create: if isValidId(notificationId) &&
+          isAuthenticated() &&
+          isValidNotification(incoming(), userId) &&
+          (
+            isAdmin() ||
+            (
+              isActiveAccount() &&
+              (
+                (
+                  incoming().type == 'welcome' &&
+                  isOwner(userId) &&
+                  notificationId == ('welcome_' + userId) &&
+                  (!exists(/databases/$(database)/documents/users/$(userId)) ||
+                   !('welcomeNotificationSent' in get(/databases/$(database)/documents/users/$(userId)).data) ||
+                   get(/databases/$(database)/documents/users/$(userId)).data.welcomeNotificationSent != true)
+                ) ||
+                (
+                  incoming().type == 'match_request' &&
+                  request.auth.uid != userId &&
+                  !isBlockedPair(request.auth.uid, userId) &&
+                  existsAfter(/databases/$(database)/documents/match_requests/$(request.auth.uid + '_' + userId))
+                ) ||
+                (
+                  incoming().type == 'match_rejected' &&
+                  request.auth.uid != userId &&
+                  existsAfter(/databases/$(database)/documents/match_requests/$(userId + '_' + request.auth.uid)) &&
+                  getAfter(/databases/$(database)/documents/match_requests/$(userId + '_' + request.auth.uid)).data.status == 'rejected'
+                ) ||
+                (
+                  incoming().type in ['match_accepted', 'match'] &&
+                  (
+                    isOwner(userId) ||
+                    (hasConfirmedMatchAfter(request.auth.uid, userId) && !isBlockedPair(request.auth.uid, userId))
+                  )
+                ) ||
+                (
+                  incoming().type in ['chat', 'message', 'call', 'voice_call', 'video_call'] &&
+                  request.auth.uid != userId &&
+                  hasConfirmedMatch(request.auth.uid, userId) &&
+                  !isBlockedPair(request.auth.uid, userId)
+                ) ||
+                (
+                  incoming().type == 'missed_call' &&
+                  (
+                    isOwner(userId) ||
+                    (request.auth.uid != userId && hasConfirmedMatch(request.auth.uid, userId) && !isBlockedPair(request.auth.uid, userId))
+                  )
+                ) ||
+                (
+                  incoming().type == 'safety' &&
+                  isOwner(userId)
+                )
+              )
+            )
+          );
+
+        // Recipient can ONLY update delivery/read/actionStatus receipt fields; cannot edit title, message, type, or sender.
+        allow update: if isValidNotification(incoming(), userId) && (
+          (
+            isOwner(userId) &&
+            resource != null &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'read', 'delivered', 'deliveryStatus', 'readAt', 'deliveredAt', 'actionStatus'
+            ])
+          ) || isModerator()
+        );
+
+        // Only recipient owner or moderator/super admin can delete notifications.
+        allow delete: if isOwner(userId) || isModerator();
+      }
+    }
+
+    // =========================================================================
+    // 1B. Approved Public Profiles (Zero Private Fields — Discover & Profile View)
+    // =========================================================================
+
+    match /public_profiles/{userId} {
+      function publicPrivilegedFieldsProtected() {
+        return (!('role' in incoming()) ||
+            ('role' in existing() && incoming().role == existing().role) ||
+            (!('role' in existing()) && incoming().role == 'user')) &&
+          (!('accountStatus' in incoming()) ||
+            ('accountStatus' in existing() && incoming().accountStatus == existing().accountStatus) ||
+            (!('accountStatus' in existing()) && incoming().accountStatus == 'active')) &&
+          (!('verificationStatus' in incoming()) ||
+            ('verificationStatus' in existing() && incoming().verificationStatus == existing().verificationStatus) ||
+            (!('verificationStatus' in existing()) && incoming().verificationStatus == 'unverified'));
+      }
+
+      function publicMemberIdImmutableOnceSet() {
+        return (
+          !incoming().diff(existing()).affectedKeys().hasAny(['memberId']) ||
+          !('memberId' in existing()) ||
+          existing().memberId == null ||
+          existing().memberId == ''
+        ) && (
+          !incoming().diff(existing()).affectedKeys().hasAny(['publicUserId']) ||
+          !('publicUserId' in existing()) ||
+          existing().publicUserId == null ||
+          existing().publicUserId == ''
+        );
+      }
+
+      // Authenticated users may read approved public profiles (phone numbers & private fields strictly excluded).
+      allow read: if isAuthenticated();
+
+      allow create: if isValidId(userId) &&
+        isValidPublicProfile(incoming(), userId) &&
+        (
+          (
+            isOwner(userId) &&
+            (!('role' in incoming()) || incoming().role == 'user' || isAdmin()) &&
+            (!('accountStatus' in incoming()) || incoming().accountStatus == 'active' || isAdmin()) &&
+            (
+              !('verificationStatus' in incoming()) ||
+              incoming().verificationStatus == 'unverified' ||
+              isAdmin() ||
+              (
+                exists(/databases/$(database)/documents/users/$(userId)) &&
+                'verificationStatus' in get(/databases/$(database)/documents/users/$(userId)).data &&
+                incoming().verificationStatus == get(/databases/$(database)/documents/users/$(userId)).data.verificationStatus
+              )
+            )
+          ) || isAdmin()
+        );
+
+      allow update: if isValidPublicProfile(incoming(), userId) && (
+        (
+          isOwner(userId) &&
+          resource != null &&
+          (!('accountStatus' in existing()) || existing().accountStatus == 'active') &&
+          incoming().userId == existing().userId &&
+          publicPrivilegedFieldsProtected() &&
+          publicMemberIdImmutableOnceSet()
+        ) ||
+        isSuperAdmin() ||
+        (
+          isModerator() &&
+          resource != null &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'accountStatus',
+            'verificationStatus',
+            'profilePhotoUrls',
+            'primaryPhotoUrl',
+            'primaryPhotoIndex',
+            'photoUrl',
+            'totalPhotoCount',
+            'updatedAt'
+          ])
+        )
+      );
+
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // =========================================================================
+    // 1C. Permanent Member ID Uniqueness Registry (Immutable Once Claimed)
+    // =========================================================================
+
+    match /member_ids/{memberId} {
+      function canClaimMemberId() {
+        let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+        let hasExistingUser = exists(userPath);
+        let existingUser = hasExistingUser ? get(userPath).data : {};
+        let accountOk = !hasExistingUser || !('accountStatus' in existingUser) || existingUser.accountStatus == 'active';
+        let existingMemberId = ('memberId' in existingUser && existingUser.memberId is string) ? existingUser.memberId : '';
+        let existingPublicId = ('publicUserId' in existingUser && existingUser.publicUserId is string) ? existingUser.publicUserId : '';
+        let userHasNoConflictingId =
+          (existingMemberId == '' || existingMemberId == memberId) &&
+          (existingPublicId == '' || existingPublicId == memberId);
+        let afterUser = getAfter(userPath).data;
+        return accountOk &&
+          userHasNoConflictingId &&
+          afterUser.memberId == memberId &&
+          afterUser.publicUserId == memberId;
+      }
+
+      allow get: if isAuthenticated();
+      allow list: if canReadAdminData();
+
+      // A user can reserve ONE unique Member ID only if:
+      // 1) The ID matches ^BD[0-9]{6,8}$ and does not already exist (create-only).
+      // 2) The user's account is active and does NOT already hold a different Member ID on /users/{uid}.
+      // 3) The exact same atomic transaction/batch binds /users/{uid}.memberId == memberId
+      //    and /users/{uid}.publicUserId == memberId (prevents ID hoarding & mismatches).
+      allow create: if isAuthenticated() &&
+        memberId.matches('^BD[0-9]{6,8}$') &&
+        incoming().memberId == memberId &&
+        incoming().userId == request.auth.uid &&
+        canClaimMemberId();
+
+      // Member IDs are permanent and immutable once allocated.
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // 2. Public User Search Index (Member ID Lookups — Zero Private Fields)
+    // =========================================================================
+
+    match /public_user_index/{publicId} {
+      function ownsPublicIndexId(publicId) {
+        let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+        let afterUser = getAfter(userPath).data;
+        return (
+          ('memberId' in afterUser && afterUser.memberId == publicId) ||
+          ('publicUserId' in afterUser && afterUser.publicUserId == publicId)
+        );
+      }
+
+      allow read: if isAuthenticated();
+
+      allow create: if isValidId(publicId) &&
+        isAuthenticated() &&
+        isValidPublicUserIndex(incoming()) &&
+        (
+          (
+            request.auth.uid == incoming().userId &&
+            isActiveAccount() &&
+            ownsPublicIndexId(publicId)
+          ) || isAdmin()
+        );
+
+      allow update: if isAuthenticated() &&
+        resource != null &&
+        isValidPublicUserIndex(incoming()) &&
+        (
+          (
+            request.auth.uid == existing().userId &&
+            incoming().userId == existing().userId &&
+            isActiveAccount()
+          ) ||
+          isSuperAdmin() ||
+          (
+            isModerator() &&
+            incoming().userId == existing().userId &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['photoUrl', 'lastActiveAt'])
+          )
+        );
+
+      allow delete: if isAuthenticated() && (
+        (resource != null && request.auth.uid == existing().userId) ||
+        isAdmin()
+      );
+    }
+
+    // =========================================================================
+    // 3. Rejections Collection (48-Hour Discovery Hide Records)
+    // =========================================================================
+
+    match /rejections/{rejectionId} {
+      allow read: if isAuthenticated() && (
+        resource == null ||
+        request.auth.uid == existing().rejectorUid ||
+        canReadAdminData()
+      );
+
+      allow create: if isValidId(rejectionId) &&
+        isActiveAccount() &&
+        isValidRejection(incoming()) &&
+        (
+          (request.auth.uid == incoming().rejectorUid &&
+           rejectionId == (request.auth.uid + '_' + incoming().rejectedUid)) ||
+          isAdmin()
+        );
+
+      allow update: if isActiveAccount() &&
+        resource != null &&
+        isValidRejection(incoming()) &&
+        (
+          (
+            request.auth.uid == existing().rejectorUid &&
+            incoming().rejectorUid == existing().rejectorUid &&
+            incoming().rejectedUid == existing().rejectedUid
+          ) || isAdmin()
+        );
+
+      allow delete: if isAuthenticated() && (
+        (resource != null && request.auth.uid == existing().rejectorUid) ||
+        isAdmin()
+      );
+    }
+
+    // =========================================================================
+    // 4. Match / Interest Requests Collection
+    // =========================================================================
+
+    match /match_requests/{requestId} {
+      allow read: if isAuthenticated() && (
+        resource == null ||
+        request.auth.uid == existing().senderId ||
+        request.auth.uid == existing().receiverId ||
+        canReadAdminData()
+      );
+
+      allow create: if isValidId(requestId) &&
+        isActiveAccount() &&
+        isValidMatchRequest(incoming()) &&
+        (
+          (
+            request.auth.uid == incoming().senderId &&
+            requestId == (request.auth.uid + '_' + incoming().receiverId) &&
+            !isBlockedPair(request.auth.uid, incoming().receiverId) &&
+            (
+              incoming().status == 'pending' ||
+              (incoming().status == 'accepted' && hasConfirmedMatch(request.auth.uid, incoming().receiverId))
+            )
+          ) || isAdmin()
+        );
+
+      // Strict state transition control:
+      // - Only 'status' and 'updatedAt' may be modified by participants.
+      // - Receiver may accept or reject a pending request.
+      // - Sender may mark their own pending request 'accepted' ONLY if a confirmed match exists.
+      // - Terminal 'rejected' requests cannot be reopened by normal users.
+      allow update: if isActiveAccount() &&
+        resource != null &&
+        isValidMatchRequest(incoming()) &&
+        (
+          isAdmin() ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+            incoming().senderId == existing().senderId &&
+            incoming().receiverId == existing().receiverId &&
+            existing().status == 'pending' &&
+            (
+              (request.auth.uid == existing().receiverId && incoming().status in ['accepted', 'rejected']) ||
+              (request.auth.uid == existing().senderId && incoming().status == 'accepted' &&
+               hasConfirmedMatchAfter(existing().senderId, existing().receiverId))
+            )
+          )
+        );
+
+      allow delete: if isAdmin() || (
+        isAuthenticated() &&
+        resource != null &&
+        (request.auth.uid == existing().senderId || request.auth.uid == existing().receiverId)
+      );
+    }
+
+    // =========================================================================
+    // 5. Likes Collection (Discovery Interests)
+    // =========================================================================
+
+    match /likes/{likeId} {
+      allow read: if isAuthenticated() && (
+        resource == null ||
+        request.auth.uid == existing().fromUserId ||
+        request.auth.uid == existing().toUserId ||
+        canReadAdminData()
+      );
+
+      allow create: if isValidId(likeId) &&
+        isActiveAccount() &&
+        isValidLike(incoming()) &&
+        (
+          (
+            request.auth.uid == incoming().fromUserId &&
+            likeId == (request.auth.uid + '_' + incoming().toUserId) &&
+            !isBlockedPair(request.auth.uid, incoming().toUserId)
+          ) || isAdmin()
+        );
+
+      allow update: if isActiveAccount() &&
+        resource != null &&
+        isValidLike(incoming()) &&
+        (
+          (
+            request.auth.uid == existing().fromUserId &&
+            incoming().fromUserId == existing().fromUserId &&
+            incoming().toUserId == existing().toUserId
+          ) || isAdmin()
+        );
+
+      allow delete: if isAuthenticated() && (
+        (resource != null && request.auth.uid == existing().fromUserId) ||
+        isAdmin()
+      );
+    }
+
+    // =========================================================================
+    // 6. Confirmed Matches & Real-Time Chat Messages
+    // =========================================================================
+
+    match /matches/{matchId} {
+      function isMatchMemberData(data) {
+        return (data.users is list && request.auth.uid in data.users) ||
+          request.auth.uid == data.user1Id ||
+          request.auth.uid == data.user2Id;
+      }
+
+      // Strictly private: only match participants or active admins can read match metadata.
+      // Split get vs list so Firestore's query analyzer statically authorizes
+      // whereArrayContains("users", uid) queries without tripping on `users is list`.
+      allow get: if isAuthenticated() && (
+        resource == null ||
+        isMatchMemberData(existing()) ||
+        canReadAdminData()
+      );
+      allow list: if isAuthenticated() && (
+        request.auth.uid in resource.data.users ||
+        request.auth.uid == resource.data.user1Id ||
+        request.auth.uid == resource.data.user2Id ||
+        canReadAdminData()
+      );
+
+      // Normal users can ONLY create a match when:
+      // 1. Deterministic sorted matchId == min(u1, u2) + '_' + max(u1, u2)
+      // 2. Caller is either user1Id or user2Id (not blocked)
+      // 3. The other user ALREADY expressed mutual interest via match_requests or likes
+      // Verified Admins can create direct admin_${adminUid}_${targetUid} channels.
+      allow create: if isValidId(matchId) &&
+        isValidMatch(incoming()) &&
+        incoming().users is list &&
+        incoming().users.size() == 2 &&
+        incoming().user1Id in incoming().users &&
+        incoming().user2Id in incoming().users &&
+        (
+          isSuperAdmin() ||
+          (
+            isActiveAccount() &&
+            (incoming().user1Id == request.auth.uid || incoming().user2Id == request.auth.uid) &&
+            matchId == sortedMatchId(incoming().user1Id, incoming().user2Id) &&
+            !isBlockedPair(incoming().user1Id, incoming().user2Id) &&
+            hasMutualInterestFrom(
+              incoming().user1Id == request.auth.uid ? incoming().user2Id : incoming().user1Id,
+              request.auth.uid
+            )
+          )
+        );
+
+      // Participants can ONLY update conversation metadata (lastMessage, timestamps, display snapshots).
+      // Participant lists and IDs (user1Id, user2Id, users, id, createdAt) are immutable.
+      allow update: if isValidMatch(incoming()) && (
+        isModerator() ||
+        (
+          isActiveAccount() &&
+          resource != null &&
+          isMatchMemberData(existing()) &&
+          !isBlockedPair(existing().user1Id, existing().user2Id) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'lastMessage', 'lastMessageSenderId', 'lastMessageTimestamp',
+            'user1Name', 'user2Name', 'user1Photo', 'user2Photo',
+            'user1MemberId', 'user2MemberId', 'unreadCounts'
+          ]) &&
+          incoming().user1Id == existing().user1Id &&
+          incoming().user2Id == existing().user2Id &&
+          (!('users' in existing()) || incoming().users == existing().users) &&
+          (!('lastMessageSenderId' in incoming()) ||
+           incoming().lastMessageSenderId == request.auth.uid ||
+           ('lastMessageSenderId' in existing() && incoming().lastMessageSenderId == existing().lastMessageSenderId))
+        )
+      );
+
+      allow delete: if isModerator();
+
+      // -----------------------------------------------------------------------
+      // Real-Time Chat Messages Subcollection
+      // -----------------------------------------------------------------------
+      match /messages/{messageId} {
+        function getParentMatch() {
+          return get(/databases/$(database)/documents/matches/$(matchId)).data;
+        }
+
+        function isParentMatchParticipant() {
+          return exists(/databases/$(database)/documents/matches/$(matchId)) &&
+            (
+              (getParentMatch().users is list && request.auth.uid in getParentMatch().users) ||
+              request.auth.uid == getParentMatch().user1Id ||
+              request.auth.uid == getParentMatch().user2Id
+            );
+        }
+
+        function isParentMatchBlocked() {
+          return exists(/databases/$(database)/documents/matches/$(matchId)) &&
+            isBlockedPair(getParentMatch().user1Id, getParentMatch().user2Id);
+        }
+
+        // Only confirmed match participants or moderators/super admins can read private chat messages.
+        allow read: if isAuthenticated() && (isParentMatchParticipant() || isModerator());
+
+        // Only confirmed, non-blocked match participants (or super admins) can create messages,
+        // and senderId MUST match request.auth.uid (no impersonation).
+        allow create: if isValidId(messageId) &&
+          isAuthenticated() &&
+          isValidChatMessage(incoming(), matchId) &&
+          incoming().senderId == request.auth.uid &&
+          (!('deletedForEveryone' in incoming()) || incoming().deletedForEveryone == false) &&
+          (!('deletedFor' in incoming()) || incoming().deletedFor == null || incoming().deletedFor.size() == 0) &&
+          (!('status' in incoming()) || incoming().status == null || incoming().status in ['sending', 'sent']) &&
+          (
+            isSuperAdmin() ||
+            (
+              isActiveAccount() &&
+              isParentMatchParticipant() &&
+              !isParentMatchBlocked()
+            )
+          );
+
+        // Action-based message updates:
+        // 1. Delivery/Seen receipts: recipient ONLY (senderId != auth.uid), status -> delivered/seen.
+        // 2. Delete for me: either participant may append ONLY their own UID to deletedFor.
+        // 3. Delete for everyone: original sender ONLY, sets deletedForEveryone = true.
+        // 4. Moderator/super admin safety override.
+        allow update: if isAuthenticated() &&
+          resource != null &&
+          isValidChatMessage(incoming(), matchId) &&
+          incoming().senderId == existing().senderId &&
+          incoming().matchId == existing().matchId &&
+          (
+            isModerator() ||
+            (
+              isActiveAccount() &&
+              isParentMatchParticipant() &&
+              (
+                // Action 1: Recipient updates delivery / seen status
+                (
+                  existing().senderId != request.auth.uid &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'seenAt']) &&
+                  incoming().status in ['delivered', 'seen']
+                ) ||
+                // Action 2: Participant soft-deletes message for themselves only
+                (
+                  incoming().diff(existing()).affectedKeys().hasOnly(['deletedFor']) &&
+                  incoming().deletedFor is list &&
+                  request.auth.uid in incoming().deletedFor &&
+                  (!('deletedFor' in existing()) || incoming().deletedFor.hasAll(existing().deletedFor)) &&
+                  (!('deletedFor' in existing()) || incoming().deletedFor.size() <= existing().deletedFor.size() + 1)
+                ) ||
+                // Action 3: Original sender deletes message for everyone
+                (
+                  existing().senderId == request.auth.uid &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['deletedForEveryone', 'text', 'deletedAt']) &&
+                  incoming().deletedForEveryone == true
+                )
+              )
+            )
+          );
+
+        // Hard delete: original sender or moderator/super admin only.
+        allow delete: if isModerator() || (
+          isAuthenticated() &&
+          resource != null &&
+          isParentMatchParticipant() &&
+          request.auth.uid == existing().senderId
+        );
+      }
+    }
+
+    // =========================================================================
+    // 7. WebRTC Audio / Video Calling & P2P Signaling
+    // =========================================================================
+
+    match /calls/{callId} {
+      function getCallData() {
+        return get(/databases/$(database)/documents/calls/$(callId)).data;
+      }
+
+      function isCallParticipantData(data) {
+        return request.auth.uid == data.callerUid || request.auth.uid == data.receiverUid;
+      }
+
+      function isTerminalCallStatus(status) {
+        return status in ['ended', 'rejected', 'missed', 'busy', 'timeout', 'failed'];
+      }
+
+      // Only caller, receiver, or active admins can read call records.
+      allow read: if isAuthenticated() && (
+        resource == null ||
+        isCallParticipantData(existing()) ||
+        canReadAdminData()
+      );
+
+      // Only active matched user (not blocked) or verified admin can initiate a call.
+      // Must start in 'ringing' status with callerUid == request.auth.uid.
+      allow create: if isValidId(callId) &&
+        isAuthenticated() &&
+        isValidCallSession(incoming()) &&
+        incoming().callerUid == request.auth.uid &&
+        incoming().status == 'ringing' &&
+        (!('quotaConsumed' in incoming()) || incoming().quotaConsumed == false) &&
+        (!('callConnected' in incoming()) || incoming().callConnected == false) &&
+        (
+          isAdmin() ||
+          (
+            isActiveAccount() &&
+            hasConfirmedMatch(request.auth.uid, incoming().receiverUid) &&
+            !isBlockedPair(request.auth.uid, incoming().receiverUid)
+          )
+        );
+
+      // Action-based signaling & call lifecycle updates:
+      // - callerUid, receiverUid, callType, channelName, createdAt are immutable.
+      // - Terminal calls cannot be reopened by normal users.
+      // - Only caller can set 'offer'.
+      // - Only receiver can set 'answer' or accept a ringing call.
+      // - Both caller and receiver can end/timeout/fail an active/ringing call.
+      function canUpdateCall(inc, ex) {
+        let diffKeys = inc.diff(ex).affectedKeys();
+        let uid = request.auth.uid;
+        let isCaller = uid == ex.callerUid;
+        let isReceiver = uid == ex.receiverUid;
+        return isActiveAccount() &&
+          (isCaller || isReceiver) &&
+          !isTerminalCallStatus(ex.status) &&
+          inc.callerUid == ex.callerUid &&
+          inc.receiverUid == ex.receiverUid &&
+          inc.callType == ex.callType &&
+          diffKeys.hasOnly([
+            'status', 'offer', 'answer', 'acceptedAt', 'endedAt', 'durationSeconds',
+            'callConnected', 'quotaConsumed', 'quotaConsumedDateKey', 'connectedAt',
+            'callerMicEnabled', 'callerCameraEnabled', 'receiverMicEnabled', 'receiverCameraEnabled'
+          ]) &&
+          (isCaller || !diffKeys.hasAny(['offer', 'callerMicEnabled', 'callerCameraEnabled'])) &&
+          (isReceiver || !diffKeys.hasAny(['answer', 'receiverMicEnabled', 'receiverCameraEnabled'])) &&
+          (isReceiver || !diffKeys.hasAny(['status']) || !(inc.status in ['active', 'accepted', 'rejected', 'busy'])) &&
+          (
+            !diffKeys.hasAny(['callConnected', 'quotaConsumed', 'quotaConsumedDateKey', 'connectedAt']) ||
+            (
+              isCaller &&
+              ex.status in ['active', 'accepted'] &&
+              (!('quotaConsumed' in ex) || ex.quotaConsumed != true) &&
+              inc.callConnected == true &&
+              inc.quotaConsumed == true &&
+              inc.quotaConsumedDateKey is string &&
+              inc.quotaConsumedDateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+            )
+          );
+      }
+
+      allow update: if isAuthenticated() &&
+        resource != null &&
+        isValidCallSession(incoming()) &&
+        (isAdmin() || canUpdateCall(incoming(), existing()));
+
+      allow delete: if isAdmin() || (
+        isAuthenticated() &&
+        resource != null &&
+        isCallParticipantData(existing())
+      );
+
+      // WebRTC Caller ICE Candidates
+      match /callerCandidates/{candidateId} {
+        allow read: if isAuthenticated() && (
+          isAdmin() ||
+          (
+            exists(/databases/$(database)/documents/calls/$(callId)) &&
+            (request.auth.uid == getCallData().callerUid ||
+             request.auth.uid == getCallData().receiverUid)
+          )
+        );
+        allow create: if isValidId(candidateId) &&
+          isAuthenticated() &&
+          isValidIceCandidate(incoming()) &&
+          (
+            isAdmin() ||
+            (
+              exists(/databases/$(database)/documents/calls/$(callId)) &&
+              request.auth.uid == getCallData().callerUid &&
+              !isTerminalCallStatus(getCallData().status)
+            )
+          );
+        allow update: if isAdmin();
+        allow delete: if isAuthenticated() && (
+          isAdmin() ||
+          (
+            exists(/databases/$(database)/documents/calls/$(callId)) &&
+            request.auth.uid == getCallData().callerUid
+          )
+        );
+      }
+
+      // WebRTC Receiver ICE Candidates
+      match /receiverCandidates/{candidateId} {
+        allow read: if isAuthenticated() && (
+          isAdmin() ||
+          (
+            exists(/databases/$(database)/documents/calls/$(callId)) &&
+            (request.auth.uid == getCallData().callerUid ||
+             request.auth.uid == getCallData().receiverUid)
+          )
+        );
+        allow create: if isValidId(candidateId) &&
+          isAuthenticated() &&
+          isValidIceCandidate(incoming()) &&
+          (
+            isAdmin() ||
+            (
+              exists(/databases/$(database)/documents/calls/$(callId)) &&
+              request.auth.uid == getCallData().receiverUid &&
+              !isTerminalCallStatus(getCallData().status)
+            )
+          );
+        allow update: if isAdmin();
+        allow delete: if isAuthenticated() && (
+          isAdmin() ||
+          (
+            exists(/databases/$(database)/documents/calls/$(callId)) &&
+            request.auth.uid == getCallData().receiverUid
+          )
+        );
+      }
+    }
+
+    // =========================================================================
+    // 8. User Blocking Collection
+    // =========================================================================
+
+    match /blocks/{blockId} {
+      allow read: if isAuthenticated() && (
+        resource == null ||
+        request.auth.uid == existing().blockerUid ||
+        request.auth.uid == existing().blockedUid ||
+        canReadAdminData()
+      );
+
+      allow create: if isValidId(blockId) &&
+        isAuthenticated() &&
+        isValidBlock(incoming()) &&
+        (
+          (request.auth.uid == incoming().blockerUid &&
+           blockId == (request.auth.uid + '_' + incoming().blockedUid)) ||
+          isAdmin()
+        );
+
+      allow update: if isAuthenticated() &&
+        resource != null &&
+        isValidBlock(incoming()) &&
+        (
+          (
+            request.auth.uid == existing().blockerUid &&
+            incoming().blockerUid == existing().blockerUid &&
+            incoming().blockedUid == existing().blockedUid
+          ) || isAdmin()
+        );
+
+      allow delete: if isAuthenticated() && (
+        (resource != null && request.auth.uid == existing().blockerUid) ||
+        isAdmin()
+      );
+    }
+
+    // =========================================================================
+    // 9. User Moderation Reports Collection
+    // =========================================================================
+
+    match /reports/{reportId} {
+      // Any authenticated user can submit a new 'pending' report against another user.
+      allow create: if isValidId(reportId) &&
+        isAuthenticated() &&
+        isValidReport(incoming()) &&
+        (
+          (
+            request.auth.uid == incoming().reporterUid &&
+            incoming().status == 'pending' &&
+            (!('adminNotes' in incoming()) || incoming().adminNotes == null || incoming().adminNotes == '')
+          ) || isAdmin()
+        );
+
+      // Reports are strictly confidential: only active moderators/analysts/super admins can read.
+      allow read: if canReadReports();
+
+      // Only moderators/super admins can update or dismiss reports.
+      allow update: if isModerator() && isValidReport(incoming());
+      allow delete: if isModerator();
+    }
+
+    // =========================================================================
+    // 10. User Sessions & Activity Analytics
+    // =========================================================================
+
+    match /user_sessions/{sessionId} {
+      allow create: if isValidId(sessionId) &&
+        isAuthenticated() &&
+        isValidUserSession(incoming()) &&
+        (request.auth.uid == incoming().userId || isAdmin());
+
+      allow read: if canReadAdminData() || (
+        isAuthenticated() &&
+        resource != null &&
+        request.auth.uid == existing().userId
+      );
+
+      allow update, delete: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // 11. Admin Audit Logs (Append-Only for Verified Admins)
+    // =========================================================================
+
+    match /admin_audit_logs/{logId} {
+      allow read: if canReadAdminData();
+
+      allow create: if isValidId(logId) &&
+        isAnyAdmin() &&
+        isValidAdminAuditLog(incoming()) &&
+        incoming().adminUid == request.auth.uid;
+
+      // Immutable audit trail: never allow client edits or deletions.
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // 12. Admin Broadcast Notifications Collection
+    // =========================================================================
+
+    match /broadcasts/{broadcastId} {
+      // Users can ONLY read published/sent broadcasts intended for 'all' or explicitly targeting their UID.
+      allow read: if canReadAdminData() || (
+        isAuthenticated() &&
+        resource != null &&
+        (!('status' in existing()) || existing().status in ['published', 'sent']) &&
+        (
+          existing().targetAudience == 'all' ||
+          (existing().targetUserIds is list && request.auth.uid in existing().targetUserIds)
+        )
+      );
+
+      // Strictly restricted to super admins.
+      allow create: if isValidId(broadcastId) &&
+        isSuperAdmin() &&
+        isValidBroadcast(incoming()) &&
+        incoming().adminUid == request.auth.uid;
+
+      allow update: if isSuperAdmin() && isValidBroadcast(incoming());
+
+      allow delete: if isSuperAdmin();
+    }
+
+    match /admin_broadcasts/{broadcastId} {
+      allow read: if canReadAdminData() || (
+        isAuthenticated() &&
+        resource != null &&
+        (!('status' in existing()) || existing().status in ['published', 'sent']) &&
+        (
+          existing().targetAudience == 'all' ||
+          (existing().targetUserIds is list && request.auth.uid in existing().targetUserIds)
+        )
+      );
+
+      allow create: if isValidId(broadcastId) &&
+        isSuperAdmin() &&
+        isValidBroadcast(incoming()) &&
+        incoming().adminUid == request.auth.uid;
+
+      allow update: if isSuperAdmin() && isValidBroadcast(incoming());
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // 13. Bcoin Wallets & Append-Only Immutable Transaction Ledger
+    // =========================================================================
+    // Spark Free plan note: Client transactions execute inside atomic Firestore
+    // transactions constrained by these strict schema, accounting-invariant,
+    // idempotency-ID, and non-negative balance rules. True server-only
+    // enforcement (preventing a modified client from skipping deduction calls)
+    // requires server-side Cloud Functions / backend execution.
+
+    function isValidBcoinWallet(data, userId) {
+      return data.keys().hasOnly([
+          'userId', 'balance', 'totalEarned', 'totalSpent',
+          'welcomeBonusClaimed', 'lastTxId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.userId == userId &&
+        data.balance is int && data.balance >= 0 &&
+        data.totalEarned is int && data.totalEarned >= 0 &&
+        data.totalSpent is int && data.totalSpent >= 0 &&
+        data.welcomeBonusClaimed is bool &&
+        data.balance == data.totalEarned - data.totalSpent &&
+        optionalString(data, 'lastTxId', 128) &&
+        optionalTimestamp(data, 'createdAt') &&
+        optionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidBcoinTransaction(data, userId, txId) {
+      return data.keys().hasOnly([
+          'id', 'userId', 'type', 'amount', 'direction',
+          'reason', 'balanceAfter', 'referenceId', 'createdAt'
+        ]) &&
+        data.id == txId &&
+        data.userId == userId &&
+        data.type in ['welcome_bonus', 'match_request', 'message_sent', 'audio_call', 'video_call', 'future_reward'] &&
+        data.direction in ['credit', 'debit'] &&
+        data.amount is int && data.amount > 0 && data.amount <= 1000 &&
+        data.balanceAfter is int && data.balanceAfter >= 0 &&
+        data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 180 &&
+        optionalString(data, 'referenceId', 128) &&
+        optionalTimestamp(data, 'createdAt');
+    }
+
+    function isValidAdminBcoinTransaction(data, userId, txId) {
+      return data.keys().hasOnly([
+          'id', 'userId', 'type', 'amount', 'direction',
+          'reason', 'balanceAfter', 'referenceId',
+          'adminUid', 'adminEmail', 'note', 'createdAt'
+        ]) &&
+        data.id == txId &&
+        data.userId == userId &&
+        data.type in [
+          'welcome_bonus', 'match_request', 'message_sent', 'audio_call', 'video_call', 'future_reward',
+          'admin_credit', 'admin_debit', 'admin_adjustment', 'refund', 'reward'
+        ] &&
+        data.direction in ['credit', 'debit'] &&
+        data.amount is int && data.amount > 0 && data.amount <= 100000 &&
+        data.balanceAfter is int && data.balanceAfter >= 0 &&
+        data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 180 &&
+        optionalString(data, 'referenceId', 128) &&
+        (!('adminUid' in data) || data.adminUid == request.auth.uid) &&
+        optionalString(data, 'adminEmail', 160) &&
+        optionalString(data, 'note', 500) &&
+        optionalTimestamp(data, 'createdAt');
+    }
+
+    // Allows authorized finance admins / analysts / super admins to run
+    // collectionGroup('transactions') queries across wallets in the Admin Panel.
+    // Normal users remain strictly blocked from collectionGroup reads.
+    match /{path=**}/transactions/{txId} {
+      allow read: if canReadFinance();
+    }
+
+    match /bcoin_wallets/{userId} {
+      allow read: if isOwner(userId) || canReadFinance();
+
+      // Wallet creation: normal users can initialize their own wallet EXACTLY ONCE
+      // with the 10 Bcoin welcome bonus ONLY after completing their profile, paired
+      // atomically with deterministic ledger entry welcome_{userId}.
+      // Finance admins & super admins may initialize wallets with valid accounting invariants.
+      allow create: if isValidId(userId) && (
+        (canManageFinance() && isValidBcoinWallet(incoming(), userId)) ||
+        (
+          isOwner(userId) &&
+          isActiveAccount() &&
+          isValidBcoinWallet(incoming(), userId) &&
+          incoming().balance == 10 &&
+          incoming().totalEarned == 10 &&
+          incoming().totalSpent == 0 &&
+          incoming().welcomeBonusClaimed == true &&
+          incoming().lastTxId == 'welcome_' + userId &&
+          exists(/databases/$(database)/documents/users/$(userId)) &&
+          get(/databases/$(database)/documents/users/$(userId)).data.profileCompleted == true &&
+          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.type == 'welcome_bonus' &&
+          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.amount == 10 &&
+          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.direction == 'credit' &&
+          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.balanceAfter == 10
+        )
+      );
+
+      // Wallet updates: normal users can NEVER increase balance, increase totalEarned,
+      // replay welcomeBonusClaimed, go negative, or skip creating a matching immutable
+      // ledger record. Only exact valid deduction amounts (1, 3, 5) are allowed.
+      // Finance admins & super admins may adjust balances while preserving accounting invariants.
+      allow update: if isValidId(userId) && (
+        (canManageFinance() && isValidBcoinWallet(incoming(), userId)) ||
+        (
+          isOwner(userId) &&
+          isActiveAccount() &&
+          isValidBcoinWallet(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().totalEarned == existing().totalEarned &&
+          incoming().welcomeBonusClaimed == existing().welcomeBonusClaimed &&
+          ((!('createdAt' in existing()) && !('createdAt' in incoming())) || ('createdAt' in existing() && 'createdAt' in incoming() && incoming().createdAt == existing().createdAt)) &&
+          incoming().balance >= 0 &&
+          incoming().balance < existing().balance &&
+          incoming().totalSpent > existing().totalSpent &&
+          (existing().balance - incoming().balance) == (incoming().totalSpent - existing().totalSpent) &&
+          (existing().balance - incoming().balance) in [1, 3, 5] &&
+          incoming().lastTxId is string &&
+          incoming().lastTxId.size() >= 1 &&
+          !exists(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)) &&
+          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.direction == 'debit' &&
+          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.amount == (existing().balance - incoming().balance) &&
+          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.balanceAfter == incoming().balance
+        )
+      );
+
+      // Never allow deleting wallets from clients (even by admins).
+      allow delete: if false;
+
+      match /transactions/{txId} {
+        allow read: if isOwner(userId) || canReadFinance();
+
+        allow create: if isValidId(userId) && isValidId(txId) && (
+          (canManageFinance() && isValidAdminBcoinTransaction(incoming(), userId, txId)) ||
+          (
+            isOwner(userId) &&
+            isActiveAccount() &&
+            isValidBcoinTransaction(incoming(), userId, txId) &&
+            (
+              // Case 1: One-time 10 Bcoin Welcome Bonus tied to initial wallet create
+              (
+                txId == 'welcome_' + userId &&
+                incoming().type == 'welcome_bonus' &&
+                incoming().direction == 'credit' &&
+                incoming().amount == 10 &&
+                incoming().balanceAfter == 10 &&
+                !exists(/databases/$(database)/documents/bcoin_wallets/$(userId)) &&
+                getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)).data.balance == 10 &&
+                getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)).data.welcomeBonusClaimed == true &&
+                getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)).data.lastTxId == txId
+              ) ||
+              // Case 2: Atomic debit tied strictly to a valid wallet balance reduction
+              (
+                incoming().direction == 'debit' &&
+                (
+                  (incoming().type in ['match_request', 'message_sent'] && incoming().amount == 1) ||
+                  (incoming().type == 'audio_call' && incoming().amount == 3) ||
+                  (incoming().type == 'video_call' && incoming().amount == 5)
+                ) &&
+                exists(/databases/$(database)/documents/bcoin_wallets/$(userId)) &&
+                getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)).data.lastTxId == txId &&
+                getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)).data.balance == incoming().balanceAfter &&
+                (get(/databases/$(database)/documents/bcoin_wallets/$(userId)).data.balance - incoming().amount) == incoming().balanceAfter
+              )
+            )
+          )
+        );
+
+        // Strictly append-only immutable ledger: never edit or delete transaction history.
+        allow update, delete: if false;
+      }
+    }
+  }
+}
