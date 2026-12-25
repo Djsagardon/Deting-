@@ -53,6 +53,7 @@
         "type": {
           "type": "string",
           "enum": [
+            "welcome",
             "match_request",
             "match_accepted",
             "match_rejected",
@@ -62,6 +63,7 @@
             "call",
             "voice_call",
             "video_call",
+            "missed_call",
             "admin_announcement",
             "system",
             "safety"
@@ -420,6 +422,42 @@
         "lastDateKey": { "type": "string" }
       },
       "required": ["targetUid"]
+    },
+    "BcoinWallet": {
+      "title": "BcoinWallet",
+      "description": "Owner-only Bcoin balance and accounting summary synchronized with immutable ledger",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "balance": { "type": "integer" },
+        "totalEarned": { "type": "integer" },
+        "totalSpent": { "type": "integer" },
+        "welcomeBonusClaimed": { "type": "boolean" },
+        "lastTxId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "balance", "totalEarned", "totalSpent", "welcomeBonusClaimed"]
+    },
+    "BcoinTransaction": {
+      "title": "BcoinTransaction",
+      "description": "Append-only immutable Bcoin ledger transaction entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "type": {
+          "type": "string",
+          "enum": ["welcome_bonus", "match_request", "message_sent", "audio_call", "video_call", "future_reward"]
+        },
+        "amount": { "type": "integer" },
+        "direction": { "type": "string", "enum": ["credit", "debit"] },
+        "reason": { "type": "string" },
+        "balanceAfter": { "type": "integer" },
+        "referenceId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "type", "amount", "direction", "reason", "balanceAfter"]
     }
   },
   "firestore": {
@@ -518,6 +556,14 @@
     "/admin_stats/{statId}": {
       "schema": { "$ref": "#/entities/AdminStats" },
       "description": "Server-managed platform analytics counters"
+    },
+    "/bcoin_wallets/{userId}": {
+      "schema": { "$ref": "#/entities/BcoinWallet" },
+      "description": "Owner-only Bcoin wallet with strict non-negative accounting invariants"
+    },
+    "/bcoin_wallets/{userId}/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/BcoinTransaction" },
+      "description": "Append-only immutable Bcoin transaction history ledger"
     }
   }
 }

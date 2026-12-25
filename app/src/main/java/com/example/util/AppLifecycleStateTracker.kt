@@ -6,6 +6,7 @@ import android.os.Bundle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -55,6 +56,19 @@ object AppLifecycleStateTracker {
 
     private val registered = AtomicBoolean(false)
     private val startedActivities = AtomicInteger(0)
+    private val hasEnteredForegroundOnce = AtomicBoolean(false)
+
+    @Volatile
+    private var currentActivityRef: WeakReference<Activity>? = null
+
+    @Volatile
+    var onInitialColdStartForeground: ((Activity?) -> Unit)? = null
+
+    @Volatile
+    var onAppEnteredBackground: (() -> Unit)? = null
+
+    @Volatile
+    var onAppReturnedToForeground: ((Activity?) -> Unit)? = null
 
     private val _isAppInForeground = MutableStateFlow(false)
     val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
@@ -71,21 +85,40 @@ object AppLifecycleStateTracker {
     private val _isInAlertsScreen = MutableStateFlow(false)
     val isInAlertsScreen: StateFlow<Boolean> = _isInAlertsScreen.asStateFlow()
 
+    val currentActivity: Activity?
+        get() = currentActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+
     fun register(application: Application) {
         if (!registered.compareAndSet(false, true)) return
         application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
-            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                currentActivityRef = WeakReference(activity)
+            }
 
             override fun onActivityStarted(activity: Activity) {
+                currentActivityRef = WeakReference(activity)
                 val count = startedActivities.incrementAndGet()
                 if (count > 0 && !_isAppInForeground.value) {
+                    val isGenuineReturn = hasEnteredForegroundOnce.getAndSet(true)
                     _isAppInForeground.value = true
+                    if (isGenuineReturn) {
+                        onAppReturnedToForeground?.invoke(activity)
+                    } else {
+                        onInitialColdStartForeground?.invoke(activity)
+                    }
                 }
             }
 
             override fun onActivityResumed(activity: Activity) {
+                currentActivityRef = WeakReference(activity)
                 if (startedActivities.get() > 0 && !_isAppInForeground.value) {
+                    val isGenuineReturn = hasEnteredForegroundOnce.getAndSet(true)
                     _isAppInForeground.value = true
+                    if (isGenuineReturn) {
+                        onAppReturnedToForeground?.invoke(activity)
+                    } else {
+                        onInitialColdStartForeground?.invoke(activity)
+                    }
                 }
             }
 
@@ -96,11 +129,17 @@ object AppLifecycleStateTracker {
                 startedActivities.set(remaining)
                 if (remaining == 0 && !activity.isChangingConfigurations) {
                     _isAppInForeground.value = false
+                    onAppEnteredBackground?.invoke()
                 }
             }
 
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-            override fun onActivityDestroyed(activity: Activity) = Unit
+
+            override fun onActivityDestroyed(activity: Activity) {
+                if (currentActivityRef?.get() === activity) {
+                    currentActivityRef = null
+                }
+            }
         })
     }
 

@@ -3,6 +3,7 @@ package com.example
 import android.app.Application
 import coil.ImageLoader
 import coil.ImageLoaderFactory
+import com.example.ads.BondlyAdManager
 import com.example.service.BondlyNotificationManager
 import com.example.util.AppLifecycleStateTracker
 import com.example.util.BondlyImageCache
@@ -16,6 +17,7 @@ class BondlyApplication : Application(), ImageLoaderFactory {
         ThemePreferenceManager.initialize(this)
         BondlyNotificationManager.createNotificationChannels(this)
         AppLifecycleStateTracker.register(this)
+        BondlyAdManager.registerLifecycleHooks(this)
     }
 
     override fun newImageLoader(): ImageLoader {

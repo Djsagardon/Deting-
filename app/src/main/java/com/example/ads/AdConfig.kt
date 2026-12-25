@@ -25,7 +25,8 @@ data class AppOpenFrequencyConfig(
     val minGapAfterAnyAdMs: Long = 60_000L,   // Minimum gap after ANY full-screen ad dismissal
     val maxPerSession: Int = 4,               // Max App Open ads per session
     val cacheMaxAgeMs: Long = 4 * 60 * 60_000L, // Google guidance: expire App Open cache after 4 hours
-    val minBackgroundDurationMs: Long = 5_000L  // Skip rapid app switches under 5 seconds
+    val minBackgroundDurationMs: Long = 5_000L, // Skip rapid app switches under 5 seconds
+    val coldStartWaitWindowMs: Long = 4_000L  // Non-blocking cold-start window to prevent late pop-ins
 )
 
 sealed class AdLoadState {
@@ -279,6 +280,94 @@ class AppOpenFrequencyTracker(
 
     @Synchronized
     fun sessionShownCount(): Int = shownCountInSession
+}
+
+/**
+ * Pure, thread-safe coordinator for the initial cold-start App Open Ad window.
+ *
+ * Solves the cold-start race condition cleanly without freezing the splash screen or violating
+ * AdMob policy:
+ * - Opens a short bounded window (default 4s) on eligible cold launches.
+ * - If the App Open Ad loads (or is already cached) within the window and the app is in an
+ *   eligible state, `tryConsumeForShow` grants EXACTLY ONE show attempt for this launch.
+ * - Once the window expires, is cancelled (e.g. call/notification/load failure), or is consumed,
+ *   late-loaded ads NEVER pop up unexpectedly mid-session; they remain cached for the next
+ *   eligible background/lock-screen return.
+ */
+class ColdStartAppOpenCoordinator(
+    private val configProvider: () -> AppOpenFrequencyConfig = { AdConfig.appOpenPolicy }
+) {
+    private var launchTimestampMs: Long = 0L
+    private var windowActive: Boolean = false
+    private var consumedForLaunch: Boolean = false
+
+    @Synchronized
+    fun beginLaunch(launchTimeMs: Long, isSuppressed: Boolean) {
+        if (consumedForLaunch) return
+        if (isSuppressed) {
+            windowActive = false
+            consumedForLaunch = true
+            launchTimestampMs = launchTimeMs
+            return
+        }
+        if (launchTimestampMs <= 0L) {
+            launchTimestampMs = launchTimeMs
+            windowActive = configProvider().enabled
+        }
+    }
+
+    @Synchronized
+    fun isWindowActive(nowMs: Long): Boolean {
+        if (!windowActive || consumedForLaunch || launchTimestampMs <= 0L) return false
+        val maxWait = configProvider().coldStartWaitWindowMs.coerceAtLeast(0L)
+        if ((nowMs - launchTimestampMs) > maxWait) {
+            windowActive = false
+            return false
+        }
+        return true
+    }
+
+    @Synchronized
+    fun remainingWindowMs(nowMs: Long): Long {
+        if (!isWindowActive(nowMs)) return 0L
+        val maxWait = configProvider().coldStartWaitWindowMs.coerceAtLeast(0L)
+        return (maxWait - (nowMs - launchTimestampMs)).coerceAtLeast(0L)
+    }
+
+    @Synchronized
+    fun tryConsumeForShow(
+        nowMs: Long,
+        isAdReady: Boolean,
+        isEligible: Boolean
+    ): Boolean {
+        if (!isWindowActive(nowMs)) return false
+        if (!isAdReady || !isEligible) return false
+        consumedForLaunch = true
+        windowActive = false
+        return true
+    }
+
+    @Synchronized
+    fun markConsumed() {
+        consumedForLaunch = true
+        windowActive = false
+    }
+
+    @Synchronized
+    fun cancelWindow() {
+        windowActive = false
+        consumedForLaunch = true
+    }
+
+    @Synchronized
+    fun isConsumed(): Boolean = consumedForLaunch
+
+    @Synchronized
+    fun resetForNewLaunch() {
+        launchTimestampMs = 0L
+        windowActive = false
+        consumedForLaunch = false
+    }
 }
 
 /**

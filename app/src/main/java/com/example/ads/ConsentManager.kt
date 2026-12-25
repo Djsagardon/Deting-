@@ -36,6 +36,9 @@ object ConsentManager {
     private val _isPrivacyOptionsRequired = MutableStateFlow(false)
     val isPrivacyOptionsRequired: StateFlow<Boolean> = _isPrivacyOptionsRequired.asStateFlow()
 
+    private val _isConsentFormShowing = MutableStateFlow(false)
+    val isConsentFormShowing: StateFlow<Boolean> = _isConsentFormShowing.asStateFlow()
+
     private val _consentStatusLabel = MutableStateFlow("Checking privacy preferences...")
     val consentStatusLabel: StateFlow<String> = _consentStatusLabel.asStateFlow()
 
@@ -47,11 +50,20 @@ object ConsentManager {
         onConsentGatheringComplete: (canRequestAds: Boolean) -> Unit
     ) {
         val consentInfo = UserMessagingPlatform.getConsentInformation(activity)
-        updateStateFromInfo(consentInfo, umpHadError = false, errorSummary = null)
+        val cachedAllowed = updateStateFromInfo(consentInfo, umpHadError = false, errorSummary = null)
+
+        // Google UMP guidance: if cached consent already allows ads, start SDK init + preload
+        // immediately in parallel with requestConsentInfoUpdate() so cold-start App Open Ads
+        // are not delayed behind the UMP network round-trip.
+        if (cachedAllowed) {
+            onConsentGatheringComplete(true)
+        }
 
         if (!isGatherInProgress.compareAndSet(false, true)) {
             Log.d(TAG, "UMP consent gather already in progress; reusing current canRequestAds=${_canRequestAds.value}.")
-            onConsentGatheringComplete(_canRequestAds.value)
+            if (!cachedAllowed) {
+                onConsentGatheringComplete(_canRequestAds.value)
+            }
             return
         }
 
@@ -78,7 +90,13 @@ object ConsentManager {
                     onConsentGatheringComplete(allowed)
                     return@requestConsentInfoUpdate
                 }
+                if (consentInfo.consentStatus == ConsentInformation.ConsentStatus.REQUIRED &&
+                    consentInfo.isConsentFormAvailable
+                ) {
+                    _isConsentFormShowing.value = true
+                }
                 UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) { loadAndShowError ->
+                    _isConsentFormShowing.value = false
                     val errText = if (loadAndShowError != null) {
                         "UMP form error (${loadAndShowError.errorCode}): ${loadAndShowError.message}"
                     } else null
@@ -97,6 +115,7 @@ object ConsentManager {
                 }
             },
             { requestError ->
+                _isConsentFormShowing.value = false
                 val errText = "UMP update failed (${requestError.errorCode}): ${requestError.message}"
                 Log.w(TAG, errText)
                 isGatherInProgress.set(false)

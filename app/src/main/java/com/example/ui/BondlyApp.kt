@@ -81,10 +81,25 @@ fun BondlyApp(
     val authState by authViewModel.authState.collectAsState()
     val isOnline by NetworkConnectivityManager.isOnline.collectAsState()
 
-    LaunchedEffect(authState) {
+    LaunchedEffect(authState, incomingNotification) {
         if (authState is AppAuthState.Unauthenticated) {
             onboardingViewModel.resetForSignOut()
             sessionUiViewModel.resetForSignOut()
+        }
+        val isCallNotif = incomingNotification?.type?.lowercase() in setOf("call", "voice_call", "video_call")
+        if (isCallNotif) {
+            BondlyAdManager.cancelColdStartWindow()
+        }
+        // Keep Onboarding form entry protected from App Open Ad overlays;
+        // Initializing splash and Home/Main are eligible.
+        val isOnboarding = authState is AppAuthState.AuthenticatedProfileNotCreated ||
+            authState is AppAuthState.AuthenticatedProfileIncomplete ||
+            authState is AppAuthState.ProfileSetupInProgress
+        if (authState !is AppAuthState.AuthenticatedProfileCompleted) {
+            BondlyAdManager.setRuntimeAdContext(
+                isCallActive = isCallNotif,
+                isImportantFlowActive = isOnboarding
+            )
         }
     }
 
@@ -490,40 +505,20 @@ private fun AuthenticatedAppContent(
         )
     }
 
-    // Track cold-start & foreground return for dedicated App Open Ad (non-blocking, never interrupts calls/chat)
-    var hasAttemptedLaunchAppOpen by remember(currentUserId) { mutableStateOf(false) }
-    var wasPreviouslyInForeground by remember(currentUserId) { mutableStateOf(isAppInForeground) }
+    // Keep BondlyAdManager synchronized with live call, active chat, and notification context.
+    // Cold-start & foreground-return App Open Ads are orchestrated by BondlyAdManager +
+    // AppLifecycleStateTracker so initial cold launch never loses the race before ad load completes.
     val isAnyCallActive = currentScreen is Screen.Call ||
         AppLifecycleStateTracker.isOnCallScreen.value ||
         incomingCall != null ||
-        tappedRingingCall != null
+        tappedRingingCall != null ||
+        incomingNotification?.type?.lowercase() in setOf("call", "voice_call", "video_call")
 
-    LaunchedEffect(currentUserId) {
-        if (!hasAttemptedLaunchAppOpen && isAppInForeground) {
-            hasAttemptedLaunchAppOpen = true
-            if (incomingNotification == null) {
-                BondlyAdManager.showAppOpenAdIfEligible(
-                    activity = context.findActivity(),
-                    isCallActive = isAnyCallActive,
-                    isImportantFlowActive = isInActiveChat,
-                    isForegroundReturn = false
-                )
-            }
-        }
-    }
-
-    LaunchedEffect(isAppInForeground) {
-        if (wasPreviouslyInForeground && !isAppInForeground) {
-            BondlyAdManager.recordAppBackgrounded()
-        } else if (!wasPreviouslyInForeground && isAppInForeground) {
-            BondlyAdManager.showAppOpenAdIfEligible(
-                activity = context.findActivity(),
-                isCallActive = isAnyCallActive || incomingNotification?.type?.lowercase() in setOf("call", "voice_call", "video_call"),
-                isImportantFlowActive = isInActiveChat,
-                isForegroundReturn = true
-            )
-        }
-        wasPreviouslyInForeground = isAppInForeground
+    LaunchedEffect(isAnyCallActive, isInActiveChat) {
+        BondlyAdManager.setRuntimeAdContext(
+            isCallActive = isAnyCallActive,
+            isImportantFlowActive = isInActiveChat
+        )
     }
 
     DisposableEffect(currentUserId) {

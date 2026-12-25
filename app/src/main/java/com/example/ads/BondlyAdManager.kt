@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.example.util.AppLifecycleStateTracker
 import com.google.ads.mediation.admob.AdMobAdapter
 import com.google.android.gms.ads.AdError
 import com.google.android.gms.ads.AdRequest
@@ -56,8 +57,10 @@ object BondlyAdManager {
     private val RETRY_DELAYS_MS = longArrayOf(30_000L, 60_000L, 120_000L)
 
     private val appOpenTracker = AppOpenFrequencyTracker()
+    private val coldStartCoordinator = ColdStartAppOpenCoordinator()
     private val frequencyTracker = InterstitialFrequencyTracker()
     private val rewardDeduplicator = RewardCallbackDeduplicator()
+    private val lifecycleHooksRegistered = AtomicBoolean(false)
 
     @Volatile
     private var appOpenRetryAttempt = 0
@@ -68,12 +71,22 @@ object BondlyAdManager {
     private var appOpenRetryRunnable: Runnable? = null
     private var interstitialRetryRunnable: Runnable? = null
     private var rewardedRetryRunnable: Runnable? = null
+    private var coldStartExpiryRunnable: Runnable? = null
 
     @Volatile
     private var appContext: Context? = null
 
     @Volatile
+    private var coldStartActivityRef: WeakReference<Activity>? = null
+
+    @Volatile
     private var pendingRewardedActivityRef: WeakReference<Activity>? = null
+
+    @Volatile
+    private var runtimeIsCallActive: Boolean = false
+
+    @Volatile
+    private var runtimeIsImportantFlowActive: Boolean = false
 
     @Volatile
     private var loadedAppOpen: AppOpenAd? = null
@@ -132,8 +145,87 @@ object BondlyAdManager {
     }
 
     /**
+     * Registers process-level foreground/background hooks once in BondlyApplication.onCreate().
+     * Distinguishes true background/lock-screen returns from initial cold starts so App Open Ads
+     * are evaluated reliably on BOTH cold launch and returning to the app.
+     */
+    fun registerLifecycleHooks(context: Context) {
+        appContext = context.applicationContext
+        if (!lifecycleHooksRegistered.compareAndSet(false, true)) return
+
+        AppLifecycleStateTracker.onInitialColdStartForeground = { activity ->
+            tryShowPendingColdStartAppOpen(activity ?: coldStartActivityRef?.get())
+        }
+
+        AppLifecycleStateTracker.onAppEnteredBackground = {
+            cancelColdStartWindow()
+            recordAppBackgrounded()
+            Log.d(TAG, "App moved to background; recorded timestamp for App Open return cooldown.")
+        }
+
+        AppLifecycleStateTracker.onAppReturnedToForeground = { activity ->
+            val targetActivity = activity ?: AppLifecycleStateTracker.currentActivity
+            val callActive = runtimeIsCallActive || AppLifecycleStateTracker.isOnCallScreen.value
+            val importantFlow = runtimeIsImportantFlowActive || ConsentManager.isConsentFormShowing.value
+            showAppOpenAdIfEligible(
+                activity = targetActivity,
+                isCallActive = callActive,
+                isImportantFlowActive = importantFlow,
+                isForegroundReturn = true
+            )
+        }
+    }
+
+    /**
+     * Updates live UI context guards (active/incoming calls, active chat, onboarding, consent form)
+     * so App Open Ads never interrupt sensitive screens or overlap calls.
+     */
+    fun setRuntimeAdContext(
+        isCallActive: Boolean,
+        isImportantFlowActive: Boolean
+    ) {
+        runtimeIsCallActive = isCallActive
+        runtimeIsImportantFlowActive = isImportantFlowActive
+        if (isCallActive) {
+            cancelColdStartWindow()
+        } else if (!isImportantFlowActive && loadedAppOpen != null) {
+            tryShowPendingColdStartAppOpen(AppLifecycleStateTracker.currentActivity ?: coldStartActivityRef?.get())
+        }
+    }
+
+    /**
+     * Call from MainActivity.onCreate on initial cold launch (savedInstanceState == null).
+     * Opens a bounded non-blocking cold-start window so an App Open Ad that finishes loading
+     * during startup displays ONCE without freezing the splash screen or popping up late.
+     */
+    fun onColdStartLaunch(
+        activity: Activity,
+        isSuppressedLaunch: Boolean
+    ) {
+        val ctx = activity.applicationContext
+        appContext = ctx
+        coldStartActivityRef = WeakReference(activity)
+        val nowMs = System.currentTimeMillis()
+        coldStartCoordinator.beginLaunch(launchTimeMs = nowMs, isSuppressed = isSuppressedLaunch)
+
+        if (!isSuppressedLaunch && coldStartCoordinator.isWindowActive(nowMs)) {
+            scheduleColdStartWindowExpiry(coldStartCoordinator.remainingWindowMs(nowMs))
+            Log.i(
+                TAG,
+                "Cold-start App Open window opened (${AdConfig.appOpenPolicy.coldStartWaitWindowMs}ms max wait)."
+            )
+        } else if (isSuppressedLaunch) {
+            Log.i(TAG, "Cold-start App Open suppressed (launched from notification/call intent).")
+        }
+
+        initializeAndGatherConsent(activity)
+        tryShowPendingColdStartAppOpen(activity)
+    }
+
+    /**
      * Call from MainActivity.onCreate on every launch.
-     * Gathers/updates UMP consent first and initializes Mobile Ads once permitted.
+     * Gathers/updates UMP consent first and initializes Mobile Ads immediately if cached consent
+     * already allows requests (or once consent gathering finishes).
      */
     fun initializeAndGatherConsent(activity: Activity) {
         val ctx = activity.applicationContext
@@ -281,12 +373,17 @@ object BondlyAdManager {
                             appOpenLoadTimeMs = System.currentTimeMillis()
                             _appOpenState.value = AdLoadState.Ready
                             Log.i(TAG, "App Open ad loaded successfully.")
+                            tryShowPendingColdStartAppOpen(
+                                AppLifecycleStateTracker.currentActivity ?: coldStartActivityRef?.get()
+                            )
                         }
 
                         override fun onAdFailedToLoad(error: LoadAdError) {
                             isAppOpenLoading.set(false)
                             loadedAppOpen = null
                             appOpenLoadTimeMs = 0L
+                            // Close cold-start window on load failure so a later retry never pops up unexpectedly mid-app.
+                            cancelColdStartWindow()
                             _appOpenState.value = AdLoadState.Failed(
                                 message = friendlyAdLoadMessage(error.code, error.message),
                                 errorCode = error.code
@@ -339,7 +436,7 @@ object BondlyAdManager {
             safeProceed()
             return
         }
-        if (!ConsentManager.canRequestAds.value) {
+        if (!ConsentManager.canRequestAds.value || ConsentManager.isConsentFormShowing.value) {
             safeProceed()
             return
         }
@@ -374,7 +471,17 @@ object BondlyAdManager {
             return
         }
 
+        // Prevent duplicate cold-start attempts for the same launch
+        if (!isForegroundReturn && coldStartCoordinator.isConsumed()) {
+            safeProceed()
+            return
+        }
+
         runOnMain {
+            if (!isForegroundReturn) {
+                coldStartCoordinator.markConsumed()
+                cancelColdStartWindowExpiry()
+            }
             loadedAppOpen = null
             appOpenLoadTimeMs = 0L
             _appOpenState.value = AdLoadState.Idle
@@ -383,7 +490,7 @@ object BondlyAdManager {
             ad.fullScreenContentCallback = object : FullScreenContentCallback() {
                 override fun onAdShowedFullScreenContent() {
                     appOpenTracker.markShown(System.currentTimeMillis())
-                    Log.i(TAG, "App Open ad displayed (sessionCount=${appOpenTracker.sessionShownCount()}).")
+                    Log.i(TAG, "App Open ad displayed (coldStart=${!isForegroundReturn}, sessionCount=${appOpenTracker.sessionShownCount()}).")
                 }
 
                 override fun onAdDismissedFullScreenContent() {
@@ -947,10 +1054,103 @@ object BondlyAdManager {
         mainHandler.postDelayed(runnable, delayMs)
     }
 
+    private fun tryShowPendingColdStartAppOpen(activity: Activity?) {
+        val nowMs = System.currentTimeMillis()
+        if (!coldStartCoordinator.isWindowActive(nowMs)) return
+        val targetActivity = activity?.takeIf { !it.isFinishing && !it.isDestroyed }
+            ?: AppLifecycleStateTracker.currentActivity
+            ?: return
+        val ad = loadedAppOpen ?: return
+        if (!appOpenTracker.isCacheFresh(appOpenLoadTimeMs, nowMs)) {
+            loadedAppOpen = null
+            appOpenLoadTimeMs = 0L
+            _appOpenState.value = AdLoadState.Idle
+            return
+        }
+        val isCallActive = runtimeIsCallActive || AppLifecycleStateTracker.isOnCallScreen.value
+        val isImportantFlow = runtimeIsImportantFlowActive || ConsentManager.isConsentFormShowing.value
+        val isEligible = ConsentManager.canRequestAds.value &&
+            AppLifecycleStateTracker.isAppInForeground.value &&
+            appOpenTracker.canShow(
+                nowMs = nowMs,
+                loadTimeMs = appOpenLoadTimeMs,
+                isAdShowing = _isAdCurrentlyShowing.value,
+                isCallActive = isCallActive,
+                isImportantFlowActive = isImportantFlow,
+                isForegroundReturn = false
+            )
+        if (!coldStartCoordinator.tryConsumeForShow(nowMs, isAdReady = true, isEligible = isEligible)) {
+            return
+        }
+        cancelColdStartWindowExpiry()
+        runOnMain {
+            loadedAppOpen = null
+            appOpenLoadTimeMs = 0L
+            _appOpenState.value = AdLoadState.Idle
+            _isAdCurrentlyShowing.value = true
+
+            ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+                override fun onAdShowedFullScreenContent() {
+                    appOpenTracker.markShown(System.currentTimeMillis())
+                    Log.i(TAG, "App Open ad displayed on cold start (sessionCount=${appOpenTracker.sessionShownCount()}).")
+                }
+
+                override fun onAdDismissedFullScreenContent() {
+                    Log.i(TAG, "Cold-start App Open ad dismissed.")
+                    _isAdCurrentlyShowing.value = false
+                    recordAnyFullScreenAdDismissed()
+                    preloadAppOpenAd(targetActivity.applicationContext)
+                }
+
+                override fun onAdFailedToShowFullScreenContent(adError: AdError) {
+                    Log.e(TAG, "Cold-start App Open ad failed to show (code=${adError.code}): ${adError.message}")
+                    _isAdCurrentlyShowing.value = false
+                    preloadAppOpenAd(targetActivity.applicationContext)
+                }
+            }
+
+            try {
+                ad.show(targetActivity)
+            } catch (e: Exception) {
+                Log.e(TAG, "Cold-start App Open show exception: ${e.message}", e)
+                _isAdCurrentlyShowing.value = false
+                preloadAppOpenAd(targetActivity.applicationContext)
+            }
+        }
+    }
+
+    private fun scheduleColdStartWindowExpiry(delayMs: Long) {
+        cancelColdStartWindowExpiry()
+        val runnable = Runnable {
+            coldStartExpiryRunnable = null
+            if (!coldStartCoordinator.isConsumed()) {
+                coldStartCoordinator.cancelWindow()
+                Log.i(
+                    TAG,
+                    "Cold-start App Open window expired before ad became ready; keeping any later load cached for next foreground return."
+                )
+            }
+        }
+        coldStartExpiryRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs.coerceAtLeast(0L))
+    }
+
+    private fun cancelColdStartWindowExpiry() {
+        coldStartExpiryRunnable?.let { mainHandler.removeCallbacks(it) }
+        coldStartExpiryRunnable = null
+    }
+
+    fun cancelColdStartWindow() {
+        cancelColdStartWindowExpiry()
+        coldStartCoordinator.cancelWindow()
+    }
+
     fun resetSessionState() {
         appOpenTracker.resetSession()
+        coldStartCoordinator.resetForNewLaunch()
         frequencyTracker.resetSession()
         rewardDeduplicator.reset()
+        cancelColdStartWindowExpiry()
         cancelPendingRewardedShow()
         cancelAppOpenRetry()
         cancelInterstitialRetry()
@@ -958,6 +1158,8 @@ object BondlyAdManager {
         appOpenRetryAttempt = 0
         interstitialRetryAttempt = 0
         rewardedRetryAttempt = 0
+        runtimeIsCallActive = false
+        runtimeIsImportantFlowActive = false
         _lastRewardFeedback.value = null
     }
 }

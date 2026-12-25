@@ -3,6 +3,7 @@ package com.example
 import com.example.ads.AdConfig
 import com.example.ads.AppOpenFrequencyConfig
 import com.example.ads.AppOpenFrequencyTracker
+import com.example.ads.ColdStartAppOpenCoordinator
 import com.example.ads.InterstitialFrequencyConfig
 import com.example.ads.InterstitialFrequencyTracker
 import com.example.ads.RewardCallbackDeduplicator
@@ -234,5 +235,147 @@ class AdMobUnitTest {
                 umpHadError = true
             )
         )
+    }
+
+    @Test
+    fun coldStartCoordinator_firstLaunchAndNormalColdStartShowOnceWithinWindow() {
+        val cfg = AppOpenFrequencyConfig(enabled = true, coldStartWaitWindowMs = 4_000L)
+        val coordinator = ColdStartAppOpenCoordinator { cfg }
+        val launchMs = 10_000L
+
+        // Begin cold launch -> window open for 4s
+        coordinator.beginLaunch(launchMs, isSuppressed = false)
+        assertTrue(coordinator.isWindowActive(launchMs))
+        assertEquals(2_500L, coordinator.remainingWindowMs(launchMs + 1_500L))
+
+        // Ad not loaded yet at 500ms -> do not consume; keep window open
+        assertFalse(coordinator.tryConsumeForShow(launchMs + 500L, isAdReady = false, isEligible = true))
+        assertTrue(coordinator.isWindowActive(launchMs + 500L))
+        assertFalse(coordinator.isConsumed())
+
+        // Ad ready but blocked by active flow/consent form -> do not consume yet
+        assertFalse(coordinator.tryConsumeForShow(launchMs + 1_000L, isAdReady = true, isEligible = false))
+        assertTrue(coordinator.isWindowActive(launchMs + 1_000L))
+
+        // Ad loads at 1.8s and app is eligible -> consumes strictly ONCE
+        assertTrue(coordinator.tryConsumeForShow(launchMs + 1_800L, isAdReady = true, isEligible = true))
+        assertTrue(coordinator.isConsumed())
+        assertFalse(coordinator.isWindowActive(launchMs + 1_800L))
+
+        // Duplicate attempt for the same launch (e.g. second listener/recomposition) MUST be rejected
+        assertFalse(coordinator.tryConsumeForShow(launchMs + 2_000L, isAdReady = true, isEligible = true))
+    }
+
+    @Test
+    fun coldStartCoordinator_windowExpiresCleanlySoLateAdNeverPopsUpMidSession() {
+        val cfg = AppOpenFrequencyConfig(enabled = true, coldStartWaitWindowMs = 4_000L)
+        val coordinator = ColdStartAppOpenCoordinator { cfg }
+        val launchMs = 50_000L
+
+        coordinator.beginLaunch(launchMs, isSuppressed = false)
+        assertTrue(coordinator.isWindowActive(launchMs + 4_000L))
+
+        // Ad arrives 1ms AFTER the 4s startup window -> MUST NOT show unexpectedly mid-app
+        assertFalse(coordinator.tryConsumeForShow(launchMs + 4_001L, isAdReady = true, isEligible = true))
+        assertFalse(coordinator.isWindowActive(launchMs + 4_001L))
+        assertEquals(0L, coordinator.remainingWindowMs(launchMs + 4_001L))
+    }
+
+    @Test
+    fun coldStartCoordinator_suppressedLaunchAndLoadFailureCancelWindow() {
+        val cfg = AppOpenFrequencyConfig(enabled = true, coldStartWaitWindowMs = 4_000L)
+
+        // Incoming call / notification launch suppresses cold-start App Open immediately
+        val callLaunch = ColdStartAppOpenCoordinator { cfg }
+        callLaunch.beginLaunch(launchTimeMs = 1_000L, isSuppressed = true)
+        assertTrue(callLaunch.isConsumed())
+        assertFalse(callLaunch.isWindowActive(1_000L))
+        assertFalse(callLaunch.tryConsumeForShow(1_200L, isAdReady = true, isEligible = true))
+
+        // Load failure cancels window so a later retry never pops up mid-session
+        val failedLoad = ColdStartAppOpenCoordinator { cfg }
+        failedLoad.beginLaunch(launchTimeMs = 2_000L, isSuppressed = false)
+        failedLoad.cancelWindow()
+        assertFalse(failedLoad.isWindowActive(2_500L))
+        assertFalse(failedLoad.tryConsumeForShow(2_500L, isAdReady = true, isEligible = true))
+    }
+
+    @Test
+    fun appOpenTracker_distinguishesColdStartFromBackgroundAndLockScreenReturns() {
+        val cfg = AppOpenFrequencyConfig(
+            enabled = true,
+            cooldownMs = 15 * 60_000L,
+            minGapAfterAnyAdMs = 60_000L,
+            maxPerSession = 4,
+            cacheMaxAgeMs = 4 * 60 * 60_000L,
+            minBackgroundDurationMs = 5_000L
+        )
+        val tracker = AppOpenFrequencyTracker { cfg }
+        val loadTime = 1_000_000L
+
+        // Cold start does NOT require prior background timestamp
+        assertTrue(
+            tracker.canShow(
+                nowMs = loadTime + 1_000L,
+                loadTimeMs = loadTime,
+                isAdShowing = false,
+                isCallActive = false,
+                isImportantFlowActive = false,
+                isForegroundReturn = false
+            )
+        )
+
+        // Mistaken foregroundReturn=true before ever entering background MUST be blocked
+        assertFalse(
+            tracker.canShow(
+                nowMs = loadTime + 1_000L,
+                loadTimeMs = loadTime,
+                isAdShowing = false,
+                isCallActive = false,
+                isImportantFlowActive = false,
+                isForegroundReturn = true
+            )
+        )
+
+        // Cold start ad shown and dismissed -> enforces global 60s gap & 15m cooldown
+        tracker.markShown(loadTime + 1_000L)
+        tracker.recordAnyFullScreenAdDismissed(loadTime + 15_000L)
+
+        // Returning after lock screen / background >= 5s while still in cooldown -> blocked
+        tracker.recordBackgrounded(loadTime + 20_000L)
+        assertFalse(
+            tracker.canShow(
+                nowMs = loadTime + 60_000L,
+                loadTimeMs = loadTime,
+                isAdShowing = false,
+                isCallActive = false,
+                isImportantFlowActive = false,
+                isForegroundReturn = true
+            )
+        )
+
+        // Returning after lock screen / background once cooldown elapsed -> allowed
+        val afterLockReturn = loadTime + 16 * 60_000L
+        tracker.recordBackgrounded(afterLockReturn - 30_000L)
+        assertTrue(
+            tracker.canShow(
+                nowMs = afterLockReturn,
+                loadTimeMs = loadTime,
+                isAdShowing = false,
+                isCallActive = false,
+                isImportantFlowActive = false,
+                isForegroundReturn = true
+            )
+        )
+    }
+
+    @Test
+    fun coldStartCoordinator_disabledPolicyNeverOpensWindow() {
+        val disabled = ColdStartAppOpenCoordinator {
+            AppOpenFrequencyConfig(enabled = false, coldStartWaitWindowMs = 4_000L)
+        }
+        disabled.beginLaunch(launchTimeMs = 1_000L, isSuppressed = false)
+        assertFalse(disabled.isWindowActive(1_000L))
+        assertFalse(disabled.tryConsumeForShow(1_500L, isAdReady = true, isEligible = true))
     }
 }

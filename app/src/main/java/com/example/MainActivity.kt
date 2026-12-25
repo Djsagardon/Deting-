@@ -37,11 +37,21 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         NetworkConnectivityManager.initialize(applicationContext)
         ThemePreferenceManager.initialize(applicationContext)
-        // Updates UMP consent on every launch and initializes Mobile Ads strictly once when permitted
-        BondlyAdManager.initializeAndGatherConsent(this)
         enableEdgeToEdge()
         if (savedInstanceState == null) {
             extractNotificationPayload(intent)
+        }
+        val launchedFromNotification = activeNotificationPayload != null ||
+            !intent?.getStringExtra("call_action").isNullOrBlank()
+        // Opens bounded non-blocking cold-start App Open Ad window (suppressed on rotation or call/notification launch),
+        // gathers UMP consent, and initializes Mobile Ads immediately if cached consent already allows requests.
+        if (savedInstanceState == null) {
+            BondlyAdManager.onColdStartLaunch(
+                activity = this,
+                isSuppressedLaunch = launchedFromNotification
+            )
+        } else {
+            BondlyAdManager.initializeAndGatherConsent(this)
         }
         setContent {
             val themeMode by ThemePreferenceManager.themeMode.collectAsState()
