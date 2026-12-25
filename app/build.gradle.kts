@@ -1,8 +1,28 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.google.services)
     alias(libs.plugins.google.devtools.ksp)
+}
+
+val versionPropsFile = rootProject.file("version.properties")
+if (!versionPropsFile.exists()) {
+    throw GradleException("Missing version.properties at project root: ${versionPropsFile.absolutePath}")
+}
+val versionProps = Properties().apply {
+    versionPropsFile.inputStream().use { load(it) }
+}
+val appVersionCode = versionProps.getProperty("VERSION_CODE")?.trim()?.toIntOrNull()
+    ?: throw GradleException("Invalid or missing VERSION_CODE in version.properties")
+val appVersionName = versionProps.getProperty("VERSION_NAME")?.trim()
+    ?: throw GradleException("Invalid or missing VERSION_NAME in version.properties")
+if (appVersionCode <= 0) {
+    throw GradleException("VERSION_CODE in version.properties must be a positive integer (found $appVersionCode)")
+}
+if (!Regex("""^\d+\.\d+\.\d+$""").matches(appVersionName)) {
+    throw GradleException("VERSION_NAME in version.properties must follow MAJOR.MINOR.PATCH (found '$appVersionName')")
 }
 
 android {
@@ -13,8 +33,8 @@ android {
         applicationId = "com.dating.bondly.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -271,3 +291,55 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 }
+
+tasks.register("bumpReleaseVersion") {
+    group = "versioning"
+    description = "Manually increments VERSION_CODE (+1) and VERSION_NAME (minor by default) in version.properties for a new production release."
+    doLast {
+        val propsFile = rootProject.file("version.properties")
+        val props = Properties().apply {
+            propsFile.inputStream().use { load(it) }
+        }
+        val oldCode = props.getProperty("VERSION_CODE")?.trim()?.toIntOrNull()
+            ?: throw GradleException("Invalid VERSION_CODE in version.properties")
+        val oldName = props.getProperty("VERSION_NAME")?.trim()
+            ?: throw GradleException("Invalid VERSION_NAME in version.properties")
+        val match = Regex("""^(\d+)\.(\d+)\.(\d+)$""").matchEntire(oldName)
+            ?: throw GradleException("VERSION_NAME must match MAJOR.MINOR.PATCH (found '$oldName')")
+
+        val (majorStr, minorStr, patchStr) = match.destructured
+        var major = majorStr.toInt()
+        var minor = minorStr.toInt()
+        var patch = patchStr.toInt()
+        val bumpPart = (project.findProperty("bumpPart") as? String)?.trim()?.lowercase() ?: "minor"
+        when (bumpPart) {
+            "major" -> {
+                major += 1
+                minor = 0
+                patch = 0
+            }
+            "minor" -> {
+                minor += 1
+                patch = 0
+            }
+            "patch" -> {
+                patch += 1
+            }
+            else -> throw GradleException("Invalid -PbumpPart='$bumpPart'. Use major, minor, or patch.")
+        }
+
+        val newCode = oldCode + 1
+        val newName = "$major.$minor.$patch"
+
+        val updatedLines = propsFile.readLines().map { line ->
+            when {
+                line.startsWith("VERSION_CODE=") -> "VERSION_CODE=$newCode"
+                line.startsWith("VERSION_NAME=") -> "VERSION_NAME=$newName"
+                else -> line
+            }
+        }
+        propsFile.writeText(updatedLines.joinToString("\n") + "\n")
+        logger.lifecycle("Bumped Mini Match release version: $oldName ($oldCode) -> $newName ($newCode)")
+    }
+}
+

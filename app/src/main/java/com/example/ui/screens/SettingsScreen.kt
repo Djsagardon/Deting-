@@ -45,6 +45,7 @@ import com.example.data.repository.BondlyRepository
 import com.example.ui.components.BondlyScreenContainer
 import com.example.ui.theme.*
 import com.example.util.AppLinksConfig
+import com.example.util.AppVersionInfo
 import com.example.util.BondlyThemeMode
 import com.example.util.ThemePreferenceManager
 
@@ -530,7 +531,28 @@ fun SettingsScreen(
                 }
             }
 
-            item { Spacer(modifier = Modifier.height(8.dp)) }
+            item {
+                val installedVersion = remember(context) { AppVersionInfo.read(context) }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp, bottom = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = AppVersionInfo.formatLabel(installedVersion),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.textMuted,
+                        modifier = Modifier.testTag("settings_app_version_text")
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = context.packageName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textMuted.copy(alpha = 0.7f)
+                    )
+                }
+            }
         }
         }
     }
