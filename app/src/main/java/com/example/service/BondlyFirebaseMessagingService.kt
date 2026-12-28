@@ -221,7 +221,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                         }
                     }
                 }
-                if (shouldPost && NotificationDeduplicator.markIfNew(applicationContext, signedInUid, dedupKey)) {
+                val posted = if (shouldPost && NotificationDeduplicator.markIfNew(applicationContext, signedInUid, dedupKey)) {
                     BondlyNotificationManager.showSystemNotification(
                         context = applicationContext,
                         title = title,
@@ -235,8 +235,10 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                         notificationDocId = notificationDocId,
                         recipientUid = signedInUid
                     )
+                } else {
+                    false
                 }
-                if (notificationDocId.isNotBlank()) {
+                if (notificationDocId.isNotBlank() && (posted || !shouldPost)) {
                     try {
                         withTimeoutOrNull(3_000L) {
                             repository.markNotificationAsDelivered(notificationDocId, signedInUid)
@@ -256,7 +258,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
             activeCallId = activeCallId
         )
 
-        if (shouldPost && NotificationDeduplicator.markIfNew(applicationContext, signedInUid, dedupKey)) {
+        val posted = if (shouldPost && NotificationDeduplicator.markIfNew(applicationContext, signedInUid, dedupKey)) {
             BondlyNotificationManager.showSystemNotification(
                 context = applicationContext,
                 title = title,
@@ -270,9 +272,10 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
             )
         } else {
             Log.d(TAG, "Skipped system tray post for type=$normalizedType shouldPost=$shouldPost isForeground=$isForeground")
+            false
         }
 
-        if (notificationDocId.isNotBlank()) {
+        if (notificationDocId.isNotBlank() && (posted || !shouldPost)) {
             try {
                 runBlocking {
                     withTimeoutOrNull(3_000L) {

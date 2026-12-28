@@ -54,8 +54,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$FIREBASE_SA_SECRET" ]; then
-            echo "::warning::Secret FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581 is not configured yet. Skipping live FCM dispatch."
-            exit 0
+            echo "::error::Secret FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581 is missing or empty. Closed-app FCM pushes CANNOT be sent on the Spark plan without this secret."
+            echo "### Spark FCM Push Dispatcher Failed" >> "$GITHUB_STEP_SUMMARY"
+            echo "Missing GitHub Actions secret \`FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581\`." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
 
           SA_FILE="$RUNNER_TEMP/fcm-sa.json"

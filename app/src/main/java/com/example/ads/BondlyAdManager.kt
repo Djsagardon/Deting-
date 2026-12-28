@@ -19,10 +19,15 @@ import com.google.android.gms.ads.appopen.AppOpenAd
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
 import com.google.android.gms.ads.rewarded.RewardedAd
+import com.example.util.BcoinPolicy
 import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -46,7 +51,16 @@ object BondlyAdManager {
     private const val TAG = "BondlyAdManager"
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val rewardScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val isSdkInitStarted = AtomicBoolean(false)
+
+    /**
+     * Hook wired by the signed-in session (BondlyApp / BcoinCenterScreen) to persist
+     * deduplicated rewarded-ad Bcoin credits atomically in Firestore strictly after
+     * Google AdMob invokes `OnUserEarnedRewardListener`.
+     */
+    @Volatile
+    var onRewardVerifiedForCredit: (suspend (sessionToken: String, isTestMode: Boolean) -> Result<Long>)? = null
     private val isSdkReady = AtomicBoolean(false)
     private val isAppOpenLoading = AtomicBoolean(false)
     private val isInterstitialLoading = AtomicBoolean(false)
@@ -949,28 +963,60 @@ object BondlyAdManager {
             return
         }
 
-        if (AdConfig.isTestMode) {
+        val isTest = AdConfig.isTestMode
+        val rewardAmount = BcoinPolicy.activeConfig.rewardedAdAmount.coerceAtLeast(1L)
+        if (isTest) {
             val event = TestRewardEvent(
                 sessionId = sessionToken.take(8),
-                rewardAmount = amount,
+                rewardAmount = rewardAmount.toInt(),
                 rewardType = type,
                 sourceLabel = sourceLabel,
                 timestampMs = System.currentTimeMillis()
             )
             _testRewardEvents.value = (listOf(event) + _testRewardEvents.value).take(10)
-            _lastRewardFeedback.value = RewardUiFeedback.EarnedTestMode(
-                amount = amount,
-                rewardType = type,
-                isSimulated = isSimulated
-            )
-            Log.i(TAG, "Test Mode reward recorded locally (session=${event.sessionId}); real Firestore Bcoin balance unchanged.")
-        } else {
-            // Production credits MUST be verified server-side (AdMob SSV) before touching Firestore wallets.
-            _lastRewardFeedback.value = RewardUiFeedback.EarnedPendingVerification(
-                amount = amount,
-                rewardType = type
-            )
-            Log.i(TAG, "Production reward callback received; awaiting server-side verification.")
+        }
+
+        val creditHandler = onRewardVerifiedForCredit
+        if (creditHandler == null) {
+            _lastRewardFeedback.value = if (isTest) {
+                RewardUiFeedback.EarnedTestMode(
+                    amount = amount,
+                    rewardType = type,
+                    isSimulated = isSimulated
+                )
+            } else {
+                RewardUiFeedback.EarnedPendingVerification(
+                    amount = amount,
+                    rewardType = type
+                )
+            }
+            Log.w(TAG, "Reward callback received (testMode=$isTest), but no wallet credit handler is attached.")
+            return
+        }
+
+        _lastRewardFeedback.value = RewardUiFeedback.Crediting(rewardAmount)
+        rewardScope.launch {
+            val result = creditHandler(sessionToken, isTest)
+            result.onSuccess { newBalance ->
+                _lastRewardFeedback.value = RewardUiFeedback.Credited(
+                    amount = rewardAmount,
+                    newBalance = newBalance,
+                    isTestMode = isTest
+                )
+                Log.i(TAG, "Rewarded ad credited +$rewardAmount Bcoin (testMode=$isTest, newBalance=$newBalance).")
+            }.onFailure { err ->
+                val message = when {
+                    err is com.example.util.NoInternetException ->
+                        "No internet connection. Your reward could not be saved yet."
+                    err is com.google.firebase.firestore.FirebaseFirestoreException &&
+                        err.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                        "Could not add Bcoin right now (please wait a few seconds or update app rules)."
+                    else ->
+                        "Your reward could not be credited right now. Please try again in a moment."
+                }
+                _lastRewardFeedback.value = RewardUiFeedback.Unavailable(message)
+                Log.w(TAG, "Rewarded ad wallet credit failed (testMode=$isTest): ${err.message}")
+            }
         }
     }
 
@@ -1161,6 +1207,7 @@ object BondlyAdManager {
         runtimeIsCallActive = false
         runtimeIsImportantFlowActive = false
         _lastRewardFeedback.value = null
+        onRewardVerifiedForCredit = null
     }
 }
 

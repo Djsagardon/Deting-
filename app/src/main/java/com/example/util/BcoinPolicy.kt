@@ -25,6 +25,7 @@ class InsufficientBcoinException(
  */
 data class BcoinConfig(
     val welcomeBonusAmount: Long = BcoinPolicy.WELCOME_BONUS_AMOUNT,
+    val rewardedAdAmount: Long = BcoinPolicy.REWARDED_AD_AMOUNT,
     val matchRequestCost: Long = BcoinPolicy.MATCH_REQUEST_COST,
     val messageCost: Long = BcoinPolicy.MESSAGE_COST,
     val videoCallCostPerBlock: Long = BcoinPolicy.VIDEO_CALL_COST_PER_BLOCK,
@@ -40,6 +41,8 @@ data class BcoinConfig(
 
 object BcoinPolicy {
     const val WELCOME_BONUS_AMOUNT = 10L
+    const val REWARDED_AD_AMOUNT = 1L
+    const val REWARDED_AD_COOLDOWN_MS = 10_000L
     const val MATCH_REQUEST_COST = 1L
     const val MESSAGE_COST = 1L
     const val VIDEO_CALL_COST_PER_BLOCK = 5L
@@ -61,6 +64,9 @@ object BcoinPolicy {
 
     fun callBlockTxId(callId: String, blockIndex: Int): String =
         "call_${sanitizeId(callId)}_b${blockIndex.coerceAtLeast(1)}"
+
+    fun rewardedAdTxId(sessionToken: String): String =
+        "ad_${sanitizeId(sessionToken)}"
 
     /**
      * Computes billable 5-minute call blocks from connected call duration.

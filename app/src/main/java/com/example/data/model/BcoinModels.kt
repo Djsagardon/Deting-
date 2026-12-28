@@ -15,6 +15,7 @@ enum class BcoinTransactionType(
     MESSAGE_SENT("message_sent", "Message Sent", false),
     AUDIO_CALL("audio_call", "Audio Call", false),
     VIDEO_CALL("video_call", "Video Call", false),
+    REWARDED_AD("rewarded_ad", "Rewarded Ad", true),
     FUTURE_REWARD("future_reward", "Reward", true);
 
     companion object {

@@ -10,9 +10,13 @@ import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.ToneGenerator
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkRequest
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.example.BuildConfig
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,7 +45,11 @@ class WebRtcCallManager(
 ) {
     companion object {
         private const val TAG = "WebRtcCallManager"
-        private const val ICE_DISCONNECT_TIMEOUT_MS = 10_000L
+        private const val ICE_DISCONNECT_TIMEOUT_MS = 15_000L
+        private const val ICE_RESTART_DEBOUNCE_MS = 2_500L
+        private val factoryInitLock = Any()
+        @Volatile
+        private var isFactorySdkInitialized = false
     }
 
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
@@ -70,6 +78,10 @@ class WebRtcCallManager(
     private var remoteRenderer: SurfaceViewRenderer? = null
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var activeNetworkId: Long? = null
+    private var lastIceRestartMs: Long = 0L
     private var audioFocusRequest: AudioFocusRequest? = null
     private var toneGenerator: ToneGenerator? = null
     private var ringtone: Ringtone? = null
@@ -79,6 +91,10 @@ class WebRtcCallManager(
     private var isRemoteDescriptionSet: Boolean = false
     private var hasReceivedRemoteAnswer: Boolean = false
     private var hasStartedAnswer: Boolean = false
+    private var lastRemoteOfferSdp: String? = null
+    private var lastRemoteAnswerSdp: String? = null
+    private var pendingRemoteOfferSdp: String? = null
+    private var pendingRemoteAnswerSdp: String? = null
     private val hasEnded = AtomicBoolean(false)
     private val isReleased = AtomicBoolean(false)
     private val isInitialized = AtomicBoolean(false)
@@ -144,6 +160,8 @@ class WebRtcCallManager(
         isRemoteDescriptionSet = false
         hasReceivedRemoteAnswer = false
         hasStartedAnswer = false
+        lastRemoteOfferSdp = null
+        lastRemoteAnswerSdp = null
         pendingRemoteCandidates.clear()
 
         configureCallAudioSession(_isSpeakerOn.value)
@@ -151,6 +169,7 @@ class WebRtcCallManager(
         buildPeerConnectionFactory()
         createLocalTracks(isVideo)
         createPeerConnection()
+        registerNetworkCallback()
 
         // Ensure UI state reflects ACTUAL created & enabled tracks (never report ON when hardware/permission failed)
         val actualMicEnabled = localAudioTrack?.enabled() == true
@@ -167,6 +186,11 @@ class WebRtcCallManager(
             // keep incoming ringtone stopped and transition directly to handshake.
             com.example.service.IncomingCallRingtoneController.stop()
             _connectionState.value = CallConnectionState.Connecting
+            // Drain any offer that arrived before peerConnection finished initializing
+            pendingRemoteOfferSdp?.let { queuedOffer ->
+                pendingRemoteOfferSdp = null
+                answerIncomingCall(queuedOffer)
+            }
         }
     }
 
@@ -262,10 +286,15 @@ class WebRtcCallManager(
         if (peerConnectionFactory != null) return
 
         val egl = getOrCreateEglBase()
-        val initOptions = PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
-            .setEnableInternalTracer(false)
-            .createInitializationOptions()
-        PeerConnectionFactory.initialize(initOptions)
+        synchronized(factoryInitLock) {
+            if (!isFactorySdkInitialized) {
+                val initOptions = PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                    .setEnableInternalTracer(false)
+                    .createInitializationOptions()
+                PeerConnectionFactory.initialize(initOptions)
+                isFactorySdkInitialized = true
+            }
+        }
 
         val adm = JavaAudioDeviceModule.builder(context.applicationContext)
             .setUseHardwareAcousticEchoCanceler(true)
@@ -324,7 +353,16 @@ class WebRtcCallManager(
                         surfaceTextureHelper = SurfaceTextureHelper.create("BondlyCaptureThread", egl.eglBaseContext)
                         videoSource = factory.createVideoSource(videoCapturer!!.isScreencast)
                         videoCapturer!!.initialize(surfaceTextureHelper, context.applicationContext, videoSource!!.capturerObserver)
-                        videoCapturer!!.startCapture(640, 480, 30)
+                        val startedPrimary = try {
+                            videoCapturer!!.startCapture(640, 480, 30)
+                            true
+                        } catch (capErr: Exception) {
+                            Log.w(TAG, "Primary 640x480@30 capture failed, trying 320x240@15 fallback: ${capErr.message}")
+                            false
+                        }
+                        if (!startedPrimary) {
+                            videoCapturer!!.startCapture(320, 240, 15)
+                        }
 
                         localVideoTrack = factory.createVideoTrack("bondly_video_track", videoSource).apply {
                             setEnabled(true)
@@ -387,18 +425,31 @@ class WebRtcCallManager(
     private fun createPeerConnection() {
         val factory = peerConnectionFactory ?: return
 
-        // Free public Google STUN servers (no paid TURN servers configured under Spark Free constraint)
-        val iceServers = listOf(
+        // Free public Google STUN servers (Spark Free compatible).
+        // Optional TURN server may be injected via BuildConfig/env secrets without enabling paid billing.
+        val iceServers = mutableListOf(
             PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
             PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
             PeerConnection.IceServer.builder("stun:stun2.l.google.com:19302").createIceServer(),
             PeerConnection.IceServer.builder("stun:stun3.l.google.com:19302").createIceServer(),
             PeerConnection.IceServer.builder("stun:stun4.l.google.com:19302").createIceServer()
         )
+        val turnUrl = BuildConfig.WEBRTC_TURN_URL.trim()
+        if (turnUrl.isNotEmpty()) {
+            val turnBuilder = PeerConnection.IceServer.builder(turnUrl)
+            val turnUser = BuildConfig.WEBRTC_TURN_USERNAME.trim()
+            val turnCred = BuildConfig.WEBRTC_TURN_CREDENTIAL.trim()
+            if (turnUser.isNotEmpty()) turnBuilder.setUsername(turnUser)
+            if (turnCred.isNotEmpty()) turnBuilder.setPassword(turnCred)
+            iceServers.add(turnBuilder.createIceServer())
+            Log.i(TAG, "Configured optional TURN relay server.")
+        }
 
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+            iceCandidatePoolSize = 10
         }
 
         val observer = object : PeerConnection.Observer {
@@ -486,6 +537,7 @@ class WebRtcCallManager(
                         remoteAudioTrack = track
                         try {
                             track.setEnabled(true)
+                            track.setVolume(1.0)
                         } catch (e: Exception) {
                             Log.w(TAG, "Error enabling remote audio track: ${e.message}")
                         }
@@ -537,8 +589,100 @@ class WebRtcCallManager(
         }
     }
 
+    private fun registerNetworkCallback() {
+        val cm = connectivityManager ?: return
+        if (networkCallback != null) return
+        try {
+            activeNetworkId = cm.activeNetwork?.networkHandle
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (hasEnded.get() || isReleased.get()) return
+                    val newId = network.networkHandle
+                    val prevId = activeNetworkId
+                    activeNetworkId = newId
+                    if (prevId != null && prevId != newId && isCaller) {
+                        scope.launch {
+                            if (!hasEnded.get() && !isReleased.get()) {
+                                Log.i(TAG, "Active network changed ($prevId -> $newId); triggering ICE restart.")
+                                attemptIceRestart()
+                            }
+                        }
+                    }
+                }
+            }
+            networkCallback = callback
+            val request = NetworkRequest.Builder().build()
+            cm.registerNetworkCallback(request, callback)
+        } catch (e: Exception) {
+            Log.w(TAG, "registerNetworkCallback warning: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        try {
+            connectivityManager?.unregisterNetworkCallback(callback)
+        } catch (_: Exception) {}
+    }
+
+    private fun attemptIceRestart() {
+        val pc = peerConnection ?: return
+        if (!isCaller || hasEnded.get() || isReleased.get()) return
+        if (pc.signalingState() != PeerConnection.SignalingState.STABLE) return
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastIceRestartMs < ICE_RESTART_DEBOUNCE_MS) return
+        lastIceRestartMs = nowMs
+
+        try {
+            pc.restartIce()
+        } catch (e: Exception) {
+            Log.w(TAG, "restartIce warning: ${e.message}")
+        }
+        val constraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (isVideoCall) "true" else "false"))
+        }
+        pc.createOffer(object : SdpObserver {
+            override fun onCreateSuccess(desc: SessionDescription?) {
+                if (desc != null && !hasEnded.get() && !isReleased.get()) {
+                    pc.setLocalDescription(object : SdpObserver {
+                        override fun onCreateSuccess(p0: SessionDescription?) {}
+                        override fun onSetSuccess() {
+                            scope.launch {
+                                if (!hasEnded.get() && !isReleased.get()) {
+                                    onSendOffer(desc.description)
+                                }
+                            }
+                        }
+                        override fun onCreateFailure(err: String?) {}
+                        override fun onSetFailure(err: String?) {
+                            Log.w(TAG, "ICE restart setLocalDescription failed: $err")
+                        }
+                    }, desc)
+                }
+            }
+            override fun onSetSuccess() {}
+            override fun onCreateFailure(err: String?) {
+                Log.w(TAG, "ICE restart createOffer failed: $err")
+            }
+            override fun onSetFailure(err: String?) {}
+        }, constraints)
+    }
+
     private fun startDisconnectWatchdog() {
         if (disconnectWatchdogJob?.isActive == true) return
+        if (isCaller) {
+            scope.launch {
+                delay(2_000L)
+                if (!hasEnded.get() && !isReleased.get() &&
+                    peerConnection?.iceConnectionState() == PeerConnection.IceConnectionState.DISCONNECTED
+                ) {
+                    attemptIceRestart()
+                }
+            }
+        }
         disconnectWatchdogJob = scope.launch {
             delay(ICE_DISCONNECT_TIMEOUT_MS)
             if (!hasEnded.get() && !isReleased.get()) {
@@ -592,6 +736,11 @@ class WebRtcCallManager(
                             scope.launch {
                                 if (!hasEnded.get() && !isReleased.get()) {
                                     onSendOffer(desc.description)
+                                    // If answer arrived before setLocalDescription(offer) completed, apply it now
+                                    pendingRemoteAnswerSdp?.let { queuedAnswer ->
+                                        pendingRemoteAnswerSdp = null
+                                        onRemoteAnswerReceived(queuedAnswer)
+                                    }
                                 }
                             }
                         }
@@ -618,19 +767,28 @@ class WebRtcCallManager(
     }
 
     fun answerIncomingCall(offerSdp: String) {
-        val pc = peerConnection ?: return
-        if (hasEnded.get() || isReleased.get()) return
-        if (hasStartedAnswer) {
-            Log.d(TAG, "Ignoring duplicate answerIncomingCall")
+        if (hasEnded.get() || isReleased.get() || offerSdp.isBlank()) return
+        val pc = peerConnection
+        if (pc == null) {
+            Log.d(TAG, "Queuing incoming offer until PeerConnection is initialized")
+            pendingRemoteOfferSdp = offerSdp
+            return
+        }
+        if (offerSdp == lastRemoteOfferSdp) {
+            Log.d(TAG, "Ignoring duplicate offer SDP")
             return
         }
         if (pc.signalingState() != PeerConnection.SignalingState.STABLE) {
-            Log.w(TAG, "Unexpected signaling state before setting remote offer: ${pc.signalingState()}")
+            Log.w(TAG, "Unexpected signaling state before setting remote offer: ${pc.signalingState()}; queuing offer")
+            pendingRemoteOfferSdp = offerSdp
             return
         }
         hasStartedAnswer = true
+        lastRemoteOfferSdp = offerSdp
         stopRingtones()
-        _connectionState.value = CallConnectionState.Connecting
+        if (_connectionState.value !is CallConnectionState.Connected) {
+            _connectionState.value = CallConnectionState.Connecting
+        }
 
         val offerDesc = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
         pc.setRemoteDescription(object : SdpObserver {
@@ -693,10 +851,15 @@ class WebRtcCallManager(
     }
 
     fun onRemoteAnswerReceived(answerSdp: String) {
-        val pc = peerConnection ?: return
-        if (hasEnded.get() || isReleased.get()) return
-        if (hasReceivedRemoteAnswer) {
-            Log.d(TAG, "Ignoring duplicate remote answer")
+        if (hasEnded.get() || isReleased.get() || answerSdp.isBlank()) return
+        val pc = peerConnection
+        if (pc == null) {
+            Log.d(TAG, "Queuing remote answer until PeerConnection is initialized")
+            pendingRemoteAnswerSdp = answerSdp
+            return
+        }
+        if (answerSdp == lastRemoteAnswerSdp) {
+            Log.d(TAG, "Ignoring duplicate remote answer SDP")
             return
         }
         // Immediately stop ringback tone and move caller into Connecting state
@@ -706,10 +869,12 @@ class WebRtcCallManager(
         }
 
         if (pc.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
-            Log.w(TAG, "Skipping remote answer because signalingState=${pc.signalingState()}")
+            Log.w(TAG, "Queuing remote answer because signalingState=${pc.signalingState()}")
+            pendingRemoteAnswerSdp = answerSdp
             return
         }
         hasReceivedRemoteAnswer = true
+        lastRemoteAnswerSdp = answerSdp
 
         val answerDesc = SessionDescription(SessionDescription.Type.ANSWER, answerSdp)
         pc.setRemoteDescription(object : SdpObserver {
@@ -766,7 +931,7 @@ class WebRtcCallManager(
     }
 
     private fun syncTracksAndNotify() {
-        val micOn = localAudioTrack?.enabled() == true && audioManager?.isMicrophoneMute != true
+        val micOn = localAudioTrack?.enabled() == true
         val camOn = isVideoCall && (localVideoTrack?.enabled() == true)
         _isMicMuted.value = !micOn
         _isCameraEnabled.value = camOn
@@ -793,6 +958,7 @@ class WebRtcCallManager(
                     renderer.init(egl.eglBaseContext, null)
                     renderer.setZOrderMediaOverlay(true)
                     renderer.setEnableHardwareScaler(true)
+                    renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
                     renderer.setMirror(_isFrontCamera.value)
                     localRendererInitialized = true
                 } catch (e: Exception) {
@@ -834,6 +1000,7 @@ class WebRtcCallManager(
                     renderer.init(egl.eglBaseContext, null)
                     renderer.setZOrderMediaOverlay(false)
                     renderer.setEnableHardwareScaler(true)
+                    renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
                     renderer.setMirror(false)
                     remoteRendererInitialized = true
                 } catch (e: Exception) {
@@ -867,7 +1034,6 @@ class WebRtcCallManager(
         }
         val nextEnabled = !track.enabled()
         track.setEnabled(nextEnabled)
-        audioManager?.isMicrophoneMute = !nextEnabled
         _isMicMuted.value = !nextEnabled
         onLocalMediaStateChanged(nextEnabled, isVideoCall && (localVideoTrack?.enabled() == true))
     }
@@ -965,6 +1131,7 @@ class WebRtcCallManager(
     }
 
     private fun cleanupWebRtc() {
+        unregisterNetworkCallback()
         try {
             try { localVideoTrack?.let { t -> localRenderer?.let { t.removeSink(it) } } } catch (_: Exception) {}
             try { remoteVideoTrack?.let { t -> remoteRenderer?.let { t.removeSink(it) } } } catch (_: Exception) {}

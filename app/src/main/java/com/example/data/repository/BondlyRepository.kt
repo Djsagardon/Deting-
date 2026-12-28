@@ -1231,13 +1231,25 @@ class BondlyRepository(
                     if (!foundUid.isNullOrBlank()) break
                 }
 
-                val pubQ = try {
+                val pubDoc = try {
                     firestore.collection("public_profiles")
                         .whereEqualTo("memberId", cand)
                         .limit(1)
                         .get(Source.SERVER).await()
-                } catch (_: Exception) { null }
-                val pubDoc = pubQ?.documents?.firstOrNull()
+                        .documents.firstOrNull()
+                } catch (e: Exception) {
+                    Log.w("BondlyRepo", "public_profiles memberId lookup ($cand) note: ${e.message}")
+                    null
+                } ?: try {
+                    firestore.collection("public_profiles")
+                        .whereEqualTo("publicUserId", cand)
+                        .limit(1)
+                        .get(Source.SERVER).await()
+                        .documents.firstOrNull()
+                } catch (e: Exception) {
+                    Log.w("BondlyRepo", "public_profiles publicUserId lookup ($cand) note: ${e.message}")
+                    null
+                }
                 if (pubDoc != null) {
                     foundUid = pubDoc.id
                     break
@@ -1261,7 +1273,8 @@ class BondlyRepository(
                 ?: return Result.success(MemberSearchResult(found = false, message = "No Member Found"))
 
             if (!isAdminRequester) {
-                if (profile.accountStatus in listOf("banned", "suspended") || !profile.profileCompleted) {
+                val statusLower = profile.accountStatus.trim().lowercase(Locale.ROOT)
+                if (statusLower in setOf("banned", "suspended", "deleted") || !profile.profileCompleted) {
                     return Result.success(MemberSearchResult(found = false, message = "No Member Found"))
                 }
                 val b1 = try {
@@ -1307,26 +1320,60 @@ class BondlyRepository(
     private fun buildMemberIdCandidates(raw: String): List<String> {
         val trimmed = raw.trim()
         val clean = trimmed.uppercase(Locale.ROOT)
+        val compact = clean
+            .replace(Regex("[\\s#]+"), "")
+            .removePrefix("@")
+        val noDash = compact.replace("-", "")
         val set = linkedSetOf<String>()
         if (clean.isNotEmpty()) set.add(clean)
+        if (compact.isNotEmpty()) set.add(compact)
+        if (noDash.isNotEmpty()) set.add(noDash)
         if (trimmed.isNotEmpty()) set.add(trimmed)
-        if (clean.startsWith("BD")) {
-            val digits = clean.removePrefix("BD").trim()
-            if (digits.isNotEmpty()) {
-                set.add("BD$digits")
-                set.add("BD-$digits")
-                set.add(digits)
+
+        fun expandToken(token: String) {
+            if (token.isEmpty()) return
+            set.add(token)
+            when {
+                token.startsWith("BD-") -> {
+                    val tail = token.removePrefix("BD-").trim()
+                    if (tail.isNotEmpty()) {
+                        set.add("BD$tail")
+                        set.add("BD-$tail")
+                        set.add("BND-$tail")
+                        set.add(tail)
+                    }
+                }
+                token.startsWith("BD") -> {
+                    val tail = token.removePrefix("BD").trimStart('-').trim()
+                    if (tail.isNotEmpty()) {
+                        set.add("BD$tail")
+                        set.add("BD-$tail")
+                        set.add("BND-$tail")
+                        set.add(tail)
+                    }
+                }
+                token.startsWith("BND-") -> {
+                    val tail = token.removePrefix("BND-").trim()
+                    if (tail.isNotEmpty()) {
+                        set.add("BND-$tail")
+                        set.add("BD$tail")
+                        set.add("BD-$tail")
+                        set.add(tail)
+                    }
+                }
+                token.all { it.isDigit() } -> {
+                    set.add("BD$token")
+                    set.add("BD-$token")
+                    set.add("BND-$token")
+                }
             }
-        } else if (clean.all { it.isDigit() }) {
-            set.add("BD$clean")
-            set.add("BD-$clean")
-            set.add("BND-$clean")
         }
-        val stripped = clean.removePrefix("BONDLY-").removePrefix("BND-").removePrefix("@").trim()
+
+        expandToken(compact)
+        expandToken(noDash)
+        val stripped = compact.removePrefix("BONDLY-").removePrefix("BONDLY").removePrefix("BND-").removePrefix("BND").trimStart('-').trim()
         if (stripped.isNotEmpty()) {
-            set.add(stripped)
-            set.add("BD$stripped")
-            set.add("BND-$stripped")
+            expandToken(stripped)
         }
         return set.toList()
     }
@@ -4731,26 +4778,56 @@ class BondlyRepository(
             val userRef = firestore.collection("users").document(uid)
             val privateRef = userRef.collection("private").document("account")
 
-            // Keep fcmTokens bounded to 20 entries so Firestore rules (max 20) never reject writes
-            val boundedUserTokens = readBoundedTokens(userRef, cleanToken)
-            val userPayload = mapOf(
-                "userId" to uid,
-                "fcmTokens" to (boundedUserTokens ?: FieldValue.arrayUnion(cleanToken)),
-                "fcmTokenUpdatedAt" to nowTs,
-                "lastActiveAt" to nowTs
-            )
-            userRef.set(userPayload, SetOptions.merge()).await()
+            // Keep fcmTokens bounded to 20 entries so Firestore rules (max 20) never reject writes.
+            var userSaved = false
+            var privateSaved = false
 
-            val boundedPrivateTokens = readBoundedTokens(privateRef, cleanToken)
-            privateRef.set(
-                mapOf(
+            try {
+                val boundedUserTokens = readBoundedTokens(userRef, cleanToken)
+                val userPayload = mapOf(
                     "userId" to uid,
-                    "fcmTokens" to (boundedPrivateTokens ?: FieldValue.arrayUnion(cleanToken)),
-                    "updatedAt" to nowTs
-                ),
-                SetOptions.merge()
-            ).await()
-            true
+                    "fcmTokens" to (boundedUserTokens ?: listOf(cleanToken)),
+                    "fcmTokenUpdatedAt" to nowTs,
+                    "lastActiveAt" to nowTs
+                )
+                if (boundedUserTokens != null) {
+                    userRef.set(userPayload, SetOptions.merge()).await()
+                } else {
+                    userRef.set(
+                        mapOf(
+                            "userId" to uid,
+                            "fcmTokens" to FieldValue.arrayUnion(cleanToken),
+                            "fcmTokenUpdatedAt" to nowTs,
+                            "lastActiveAt" to nowTs
+                        ),
+                        SetOptions.merge()
+                    ).await()
+                }
+                userSaved = true
+            } catch (userErr: Exception) {
+                Log.w("BondlyRepo", "registerFcmToken primary doc failed: ${userErr.message}")
+            }
+
+            try {
+                val boundedPrivateTokens = readBoundedTokens(privateRef, cleanToken)
+                privateRef.set(
+                    mapOf(
+                        "userId" to uid,
+                        "fcmTokens" to (boundedPrivateTokens ?: FieldValue.arrayUnion(cleanToken)),
+                        "updatedAt" to nowTs
+                    ),
+                    SetOptions.merge()
+                ).await()
+                privateSaved = true
+            } catch (privErr: Exception) {
+                Log.w("BondlyRepo", "registerFcmToken private doc failed: ${privErr.message}")
+            }
+
+            if (userSaved || privateSaved) {
+                Log.i("BondlyRepo", "registerFcmToken synced (primary=$userSaved, private=$privateSaved, length=${cleanToken.length})")
+            }
+            // Return true only when BOTH succeeded so callers retry cleanly on partial writes.
+            userSaved && privateSaved
         } catch (e: Exception) {
             Log.w("BondlyRepo", "registerFcmToken failed: ${e.message}")
             false

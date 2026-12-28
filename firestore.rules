@@ -384,35 +384,35 @@ service cloud.firestore {
         optionalTimestamp(data, 'deletedAt');
     }
 
-    function isValidCallSession(data) {
-      return data.callerUid is string && data.callerUid.size() >= 1 && data.callerUid.size() <= 128 &&
-        data.receiverUid is string && data.receiverUid.size() >= 1 && data.receiverUid.size() <= 128 &&
-        data.callerUid != data.receiverUid &&
-        data.callType is string && data.callType in ['voice', 'video'] &&
-        data.status is string && data.status in [
+    function isValidCallSession(d) {
+      return d.callerUid is string && d.callerUid.size() >= 1 && d.callerUid.size() <= 128 &&
+        d.receiverUid is string && d.receiverUid.size() >= 1 && d.receiverUid.size() <= 128 &&
+        d.callerUid != d.receiverUid &&
+        d.callType is string && d.callType in ['voice', 'video'] &&
+        d.status is string && d.status in [
           'ringing', 'accepted', 'active', 'rejected', 'ended', 'missed', 'busy', 'timeout', 'failed'
         ] &&
-        optionalString(data, 'callId', 128) &&
-        optionalString(data, 'callerName', 80) &&
-        optionalString(data, 'callerPhotoUrl', 1000) &&
-        optionalString(data, 'receiverName', 80) &&
-        optionalString(data, 'receiverPhotoUrl', 1000) &&
-        optionalString(data, 'channelName', 160) &&
-        (!('offer' in data) || data.offer == null || (data.offer is map && data.offer.size() <= 4)) &&
-        (!('answer' in data) || data.answer == null || (data.answer is map && data.answer.size() <= 4)) &&
-        optionalIntRange(data, 'durationSeconds', 0, 86400) &&
-        optionalBool(data, 'quotaConsumed') &&
-        optionalString(data, 'quotaConsumedDateKey', 16) &&
-        optionalBool(data, 'callConnected') &&
-        optionalBool(data, 'callPushDispatched') &&
-        optionalBool(data, 'callerMicEnabled') &&
-        optionalBool(data, 'callerCameraEnabled') &&
-        optionalBool(data, 'receiverMicEnabled') &&
-        optionalBool(data, 'receiverCameraEnabled') &&
-        optionalTimestamp(data, 'connectedAt') &&
-        optionalTimestamp(data, 'createdAt') &&
-        optionalTimestamp(data, 'acceptedAt') &&
-        optionalTimestamp(data, 'endedAt');
+        (d.get('callId', null) == null || (d.callId is string && d.callId.size() <= 128)) &&
+        (d.get('callerName', null) == null || (d.callerName is string && d.callerName.size() <= 80)) &&
+        (d.get('callerPhotoUrl', null) == null || (d.callerPhotoUrl is string && d.callerPhotoUrl.size() <= 1000)) &&
+        (d.get('receiverName', null) == null || (d.receiverName is string && d.receiverName.size() <= 80)) &&
+        (d.get('receiverPhotoUrl', null) == null || (d.receiverPhotoUrl is string && d.receiverPhotoUrl.size() <= 1000)) &&
+        (d.get('channelName', null) == null || (d.channelName is string && d.channelName.size() <= 160)) &&
+        (d.get('offer', null) == null || (d.offer is map && d.offer.size() <= 4)) &&
+        (d.get('answer', null) == null || (d.answer is map && d.answer.size() <= 4)) &&
+        (d.get('durationSeconds', null) == null || (d.durationSeconds is int && d.durationSeconds >= 0 && d.durationSeconds <= 86400)) &&
+        (d.get('quotaConsumed', null) == null || d.quotaConsumed is bool) &&
+        (d.get('quotaConsumedDateKey', null) == null || (d.quotaConsumedDateKey is string && d.quotaConsumedDateKey.size() <= 16)) &&
+        (d.get('callConnected', null) == null || d.callConnected is bool) &&
+        (d.get('callPushDispatched', null) == null || d.callPushDispatched is bool) &&
+        (d.get('callerMicEnabled', null) == null || d.callerMicEnabled is bool) &&
+        (d.get('callerCameraEnabled', null) == null || d.callerCameraEnabled is bool) &&
+        (d.get('receiverMicEnabled', null) == null || d.receiverMicEnabled is bool) &&
+        (d.get('receiverCameraEnabled', null) == null || d.receiverCameraEnabled is bool) &&
+        (d.get('connectedAt', null) == null || d.connectedAt is timestamp) &&
+        (d.get('createdAt', null) == null || d.createdAt is timestamp) &&
+        (d.get('acceptedAt', null) == null || d.acceptedAt is timestamp) &&
+        (d.get('endedAt', null) == null || d.endedAt is timestamp);
     }
 
     function isValidIceCandidate(data) {
@@ -1490,7 +1490,7 @@ service cloud.firestore {
       allow update: if isAuthenticated() &&
         resource != null &&
         isValidCallSession(incoming()) &&
-        (isAdmin() || canUpdateCall(incoming(), existing()));
+        (canUpdateCall(incoming(), existing()) || isAdmin());
 
       allow delete: if isAdmin() || (
         isAuthenticated() &&
@@ -1791,7 +1791,7 @@ service cloud.firestore {
         ]) &&
         data.id == txId &&
         data.userId == userId &&
-        data.type in ['welcome_bonus', 'match_request', 'message_sent', 'audio_call', 'video_call', 'future_reward'] &&
+        data.type in ['welcome_bonus', 'rewarded_ad', 'match_request', 'message_sent', 'audio_call', 'video_call', 'future_reward'] &&
         data.direction in ['credit', 'debit'] &&
         data.amount is int && data.amount > 0 && data.amount <= 1000 &&
         data.balanceAfter is int && data.balanceAfter >= 0 &&
@@ -1809,7 +1809,7 @@ service cloud.firestore {
         data.id == txId &&
         data.userId == userId &&
         data.type in [
-          'welcome_bonus', 'match_request', 'message_sent', 'audio_call', 'video_call', 'future_reward',
+          'welcome_bonus', 'rewarded_ad', 'match_request', 'message_sent', 'audio_call', 'video_call', 'future_reward',
           'admin_credit', 'admin_debit', 'admin_adjustment', 'refund', 'reward'
         ] &&
         data.direction in ['credit', 'debit'] &&
@@ -1863,15 +1863,32 @@ service cloud.firestore {
               getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.amount == 10 &&
               getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.direction == 'credit' &&
               getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$('welcome_' + userId)).data.balanceAfter == 10
+            ) ||
+            (
+              incoming().balance == 1 &&
+              incoming().totalEarned == 1 &&
+              incoming().totalSpent == 0 &&
+              incoming().welcomeBonusClaimed == false &&
+              incoming().lastTxId is string &&
+              incoming().lastTxId.matches('^ad_[A-Za-z0-9_-]{8,80}$') &&
+              incoming().updatedAt == request.time &&
+              !exists(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)) &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.type == 'rewarded_ad' &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.amount == 1 &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.direction == 'credit' &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.balanceAfter == 1
             )
           )
         ) ||
         (canManageFinance() && isValidBcoinWallet(incoming(), userId))
       );
 
-      // Wallet updates: normal users can NEVER increase balance, increase totalEarned,
-      // replay welcomeBonusClaimed, go negative, or skip creating a matching immutable
-      // ledger record. Only exact valid deduction amounts (1, 3, 5) are allowed.
+      // Wallet updates: normal users can NEVER replay welcomeBonusClaimed, go negative,
+      // skip creating a matching immutable ledger record, or credit arbitrary amounts.
+      // Allowed owner transitions:
+      //  - Exact valid debit amounts (1, 3, 5) with matching debit ledger entry.
+      //  - Rewarded ad credit of EXACTLY +1 Bcoin with unique `ad_<token>` ledger entry,
+      //    server `request.time` timestamp, and 10-second cooldown between ad credits.
       // Finance admins & super admins may adjust balances while preserving accounting invariants.
       allow update: if isValidId(userId) && (
         (
@@ -1879,20 +1896,43 @@ service cloud.firestore {
           isActiveAccount() &&
           isValidBcoinWallet(incoming(), userId) &&
           incoming().userId == existing().userId &&
-          incoming().totalEarned == existing().totalEarned &&
           incoming().welcomeBonusClaimed == existing().welcomeBonusClaimed &&
           ((!('createdAt' in existing()) && !('createdAt' in incoming())) || ('createdAt' in existing() && 'createdAt' in incoming() && incoming().createdAt == existing().createdAt)) &&
           incoming().balance >= 0 &&
-          incoming().balance < existing().balance &&
-          incoming().totalSpent > existing().totalSpent &&
-          (existing().balance - incoming().balance) == (incoming().totalSpent - existing().totalSpent) &&
-          (existing().balance - incoming().balance) in [1, 3, 5] &&
           incoming().lastTxId is string &&
           incoming().lastTxId.size() >= 1 &&
           !exists(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)) &&
-          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.direction == 'debit' &&
-          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.amount == (existing().balance - incoming().balance) &&
-          getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.balanceAfter == incoming().balance
+          (
+            (
+              incoming().totalEarned == existing().totalEarned &&
+              incoming().balance < existing().balance &&
+              incoming().totalSpent > existing().totalSpent &&
+              (existing().balance - incoming().balance) == (incoming().totalSpent - existing().totalSpent) &&
+              (existing().balance - incoming().balance) in [1, 3, 5] &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.direction == 'debit' &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.amount == (existing().balance - incoming().balance) &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.balanceAfter == incoming().balance
+            ) ||
+            (
+              incoming().totalSpent == existing().totalSpent &&
+              (incoming().balance - existing().balance) == 1 &&
+              (incoming().totalEarned - existing().totalEarned) == 1 &&
+              incoming().lastTxId.matches('^ad_[A-Za-z0-9_-]{8,80}$') &&
+              incoming().updatedAt == request.time &&
+              (
+                !('lastTxId' in existing()) ||
+                !(existing().lastTxId is string) ||
+                !existing().lastTxId.matches('^ad_.*') ||
+                !('updatedAt' in existing()) ||
+                !(existing().updatedAt is timestamp) ||
+                request.time >= existing().updatedAt + duration.value(10, 's')
+              ) &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.type == 'rewarded_ad' &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.direction == 'credit' &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.amount == 1 &&
+              getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)/transactions/$(incoming().lastTxId)).data.balanceAfter == incoming().balance
+            )
+          )
         ) ||
         (canManageFinance() && isValidBcoinWallet(incoming(), userId))
       );
@@ -1921,7 +1961,22 @@ service cloud.firestore {
                 getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)).data.welcomeBonusClaimed == true &&
                 getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)).data.lastTxId == txId
               ) ||
-              // Case 2: Atomic debit tied strictly to a valid wallet balance reduction
+              // Case 2: Atomic +1 Bcoin Rewarded Ad credit (deduplicated by unique ad_<token> txId)
+              (
+                txId.matches('^ad_[A-Za-z0-9_-]{8,80}$') &&
+                incoming().type == 'rewarded_ad' &&
+                incoming().direction == 'credit' &&
+                incoming().amount == 1 &&
+                incoming().createdAt == request.time &&
+                getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)).data.lastTxId == txId &&
+                getAfter(/databases/$(database)/documents/bcoin_wallets/$(userId)).data.balance == incoming().balanceAfter &&
+                (
+                  (!exists(/databases/$(database)/documents/bcoin_wallets/$(userId)) && incoming().balanceAfter == 1) ||
+                  (exists(/databases/$(database)/documents/bcoin_wallets/$(userId)) &&
+                    (get(/databases/$(database)/documents/bcoin_wallets/$(userId)).data.balance + 1) == incoming().balanceAfter)
+                )
+              ) ||
+              // Case 3: Atomic debit tied strictly to a valid wallet balance reduction
               (
                 incoming().direction == 'debit' &&
                 (

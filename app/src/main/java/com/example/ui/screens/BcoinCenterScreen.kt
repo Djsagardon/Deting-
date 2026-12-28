@@ -81,7 +81,14 @@ fun BcoinCenterScreen(
         }
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(currentUserId, bcoinRepository) {
+        BondlyAdManager.onRewardVerifiedForCredit = { sessionToken, isTestMode ->
+            bcoinRepository.creditForRewardedAd(
+                userId = currentUserId,
+                sessionToken = sessionToken,
+                isTestMode = isTestMode
+            )
+        }
         onDispose {
             BondlyAdManager.cancelPendingRewardedShow()
         }
@@ -890,6 +897,7 @@ internal fun BcoinTransactionRow(
         BcoinTransactionType.MESSAGE_SENT -> Icons.AutoMirrored.Filled.Chat to SuperLikeBlue
         BcoinTransactionType.AUDIO_CALL -> Icons.Filled.Call to OnlineGreen
         BcoinTransactionType.VIDEO_CALL -> Icons.Filled.Videocam to BondlyPurple
+        BcoinTransactionType.REWARDED_AD -> Icons.Filled.OndemandVideo to OnlineGreen
         BcoinTransactionType.FUTURE_REWARD -> Icons.Filled.Stars to BondlyGold
     }
     val amountColor = if (tx.isCredit) OnlineGreen else palette.brandPrimary

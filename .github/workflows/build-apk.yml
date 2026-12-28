@@ -714,8 +714,8 @@ jobs:
               if expected_name and version_name != expected_name:
                   print(f"::error::Release APK versionName mismatch: expected {expected_name}, got {version_name}")
                   sys.exit(1)
-              if version_code.isdigit() and int(version_code) <= 2:
-                  print(f"::error::Release APK versionCode ({version_code}) must be greater than previous baseline (2).")
+              if version_code.isdigit() and int(version_code) <= 3:
+                  print(f"::error::Release APK versionCode ({version_code}) must be greater than previous baseline (3).")
                   sys.exit(1)
 
           sha1_match = re.search(r"Signer #1 certificate SHA-1 digest:\s*([a-fA-F0-9]+)", verify_out)
@@ -753,16 +753,33 @@ jobs:
                       print(f"::error::Debug APK SHA-256 ({dbg_sha256}) and Release APK SHA-256 ({sha256}) do NOT match!")
                       sys.exit(1)
 
-          # Create clearly versioned APK copies alongside default Gradle outputs for downloads/website publishing
+          # Stage strictly ONE versioned Release APK (never alongside app-release.apk)
+          release_dist_dir = "release-dist"
+          if os.path.exists(release_dist_dir):
+              shutil.rmtree(release_dist_dir)
+          os.makedirs(release_dist_dir, exist_ok=True)
           versioned_release_name = f"MiniMatch-v{version_name}-build{version_code}-release.apk"
-          versioned_release_path = os.path.join(os.path.dirname(apk_path), versioned_release_name)
+          versioned_release_path = os.path.join(release_dist_dir, versioned_release_name)
           shutil.copy2(apk_path, versioned_release_path)
+          staged_release_apks = [n for n in os.listdir(release_dist_dir) if n.endswith(".apk")]
+          if staged_release_apks != [versioned_release_name]:
+              print(f"::error::Release staging directory must contain strictly [{versioned_release_name}], found {staged_release_apks}")
+              sys.exit(1)
 
+          # Stage strictly ONE versioned Debug APK separately from Release artifacts
+          debug_dist_dir = "debug-dist"
+          if os.path.exists(debug_dist_dir):
+              shutil.rmtree(debug_dist_dir)
           if os.path.isdir(debug_apk_dir):
               base_debug_apks = [os.path.join(debug_apk_dir, n) for n in os.listdir(debug_apk_dir) if n.endswith(".apk") and not n.startswith("MiniMatch-")]
               if base_debug_apks:
+                  os.makedirs(debug_dist_dir, exist_ok=True)
                   versioned_debug_name = f"MiniMatch-v{version_name}-build{version_code}-debug.apk"
-                  shutil.copy2(base_debug_apks[0], os.path.join(debug_apk_dir, versioned_debug_name))
+                  shutil.copy2(base_debug_apks[0], os.path.join(debug_dist_dir, versioned_debug_name))
+                  staged_debug_apks = [n for n in os.listdir(debug_dist_dir) if n.endswith(".apk")]
+                  if staged_debug_apks != [versioned_debug_name]:
+                      print(f"::error::Debug staging directory must contain strictly [{versioned_debug_name}], found {staged_debug_apks}")
+                      sys.exit(1)
 
           metadata = {
               "appName": "Mini Match",
@@ -807,7 +824,7 @@ jobs:
         with:
           name: MiniMatch-v${{ env.APP_VERSION_NAME }}-build${{ env.APP_VERSION_CODE }}-Debug-APK
           path: |
-            app/build/outputs/apk/debug/*.apk
+            debug-dist/*.apk
             signing-fingerprints.txt
           if-no-files-found: error
           retention-days: 14
@@ -818,7 +835,7 @@ jobs:
         with:
           name: MiniMatch-v${{ env.APP_VERSION_NAME }}-build${{ env.APP_VERSION_CODE }}-Release-APK
           path: |
-            app/build/outputs/apk/release/*.apk
+            release-dist/*.apk
             release-signing-fingerprints.txt
             release-metadata.json
           if-no-files-found: error

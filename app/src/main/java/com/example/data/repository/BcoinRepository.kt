@@ -13,6 +13,7 @@ import com.example.util.NetworkConnectivityManager
 import com.example.util.NoInternetException
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
@@ -457,6 +458,117 @@ class BcoinRepository(
             Result.failure(e)
         } finally {
             inFlightWalletInits.remove(cleanUid)
+        }
+    }
+
+    /**
+     * Atomically and idempotently credits exactly `BcoinPolicy.REWARDED_AD_AMOUNT` (1 Bcoin)
+     * after the official Google AdMob `OnUserEarnedRewardListener` callback fires.
+     *
+     * Uses `FieldValue.serverTimestamp()` for `updatedAt` so Firestore Security Rules enforce
+     * cooldown strictly against server `request.time` (zero clock skew or timestamp spoofing).
+     * Creates the wallet safely at the reward amount if it does not yet exist; never resets
+     * existing balances or `welcomeBonusClaimed`.
+     *
+     * Spark plan note: True AdMob SSV webhooks require a backend HTTP server (Blaze Cloud
+     * Functions). Without Blaze, Firestore Rules strictly cap credits to +1 Bcoin per unique
+     * `ad_<token>` ledger record with a 10-second cooldown and append-only audit trail.
+     */
+    suspend fun creditForRewardedAd(
+        userId: String,
+        sessionToken: String,
+        isTestMode: Boolean
+    ): Result<Long> {
+        val cleanUid = userId.trim()
+        val cleanToken = sessionToken.trim()
+        if (cleanUid.isEmpty() || cleanToken.length < 8) {
+            return Result.failure(IllegalArgumentException("Invalid rewarded ad session."))
+        }
+        if (!requireMatchingAuthUid(cleanUid)) {
+            return Result.failure(
+                FirebaseFirestoreException(
+                    mapFirestoreErrorMessage("UNAUTHENTICATED"),
+                    FirebaseFirestoreException.Code.UNAUTHENTICATED
+                )
+            )
+        }
+        if (!NetworkConnectivityManager.isConnected()) {
+            return Result.failure(NoInternetException())
+        }
+
+        val rewardAmount = BcoinPolicy.activeConfig.rewardedAdAmount.coerceIn(1L, 1L)
+        val txId = BcoinPolicy.rewardedAdTxId(cleanToken)
+        val wRef = walletDoc(cleanUid)
+        val tRef = txDoc(cleanUid, txId)
+        val reason = if (isTestMode) {
+            "Rewarded video ad completed (Test Ad)"
+        } else {
+            "Rewarded video ad completed"
+        }
+
+        return try {
+            val updatedBalance = firestore.runTransaction { tx ->
+                val existingTx = tx.get(tRef)
+                if (existingTx.exists()) {
+                    // Idempotent retry: already credited once for this ad presentation
+                    return@runTransaction existingTx.getLong("balanceAfter") ?: 0L
+                }
+                val walletSnap = tx.get(wRef)
+                val newBalance: Long
+                val newEarned: Long
+                if (!walletSnap.exists()) {
+                    newBalance = rewardAmount
+                    newEarned = rewardAmount
+                    tx.set(
+                        wRef,
+                        mapOf(
+                            "userId" to cleanUid,
+                            "balance" to newBalance,
+                            "totalEarned" to newEarned,
+                            "totalSpent" to 0L,
+                            "welcomeBonusClaimed" to false,
+                            "lastTxId" to txId,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                } else {
+                    val currentBalance = (walletSnap.getLong("balance") ?: 0L).coerceAtLeast(0L)
+                    val currentEarned = (walletSnap.getLong("totalEarned") ?: 0L).coerceAtLeast(0L)
+                    newBalance = currentBalance + rewardAmount
+                    newEarned = currentEarned + rewardAmount
+                    tx.update(
+                        wRef,
+                        mapOf(
+                            "balance" to newBalance,
+                            "totalEarned" to newEarned,
+                            "lastTxId" to txId,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                tx.set(
+                    tRef,
+                    mapOf(
+                        "id" to txId,
+                        "userId" to cleanUid,
+                        "type" to BcoinTransactionType.REWARDED_AD.key,
+                        "amount" to rewardAmount,
+                        "direction" to "credit",
+                        "reason" to reason,
+                        "balanceAfter" to newBalance,
+                        "referenceId" to cleanToken.take(128),
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                newBalance
+            }.await()
+            Result.success(updatedBalance)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "creditForRewardedAd($cleanUid, $txId) failed: ${e.message}")
+            Result.failure(e)
         }
     }
 

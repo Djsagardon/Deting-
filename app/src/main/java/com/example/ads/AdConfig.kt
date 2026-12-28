@@ -45,6 +45,8 @@ data class TestRewardEvent(
 )
 
 sealed class RewardUiFeedback {
+    data class Crediting(val amount: Long) : RewardUiFeedback()
+    data class Credited(val amount: Long, val newBalance: Long, val isTestMode: Boolean = false) : RewardUiFeedback()
     data class EarnedTestMode(val amount: Int, val rewardType: String, val isSimulated: Boolean = false) : RewardUiFeedback()
     data class EarnedPendingVerification(val amount: Int, val rewardType: String) : RewardUiFeedback()
     data object DismissedIncomplete : RewardUiFeedback()

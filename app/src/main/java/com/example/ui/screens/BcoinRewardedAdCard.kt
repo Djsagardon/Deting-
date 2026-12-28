@@ -124,6 +124,11 @@ internal fun BcoinRewardedAdCard(
 
             if (rewardFeedback != null) {
                 val (bannerColor, bannerText) = when (rewardFeedback) {
+                    is RewardUiFeedback.Crediting -> SuperLikeBlue to "Adding +${rewardFeedback.amount} Bcoin to your wallet..."
+                    is RewardUiFeedback.Credited -> OnlineGreen to (
+                        "+${rewardFeedback.amount} Bcoin added! New balance: ${rewardFeedback.newBalance} Bcoin" +
+                            if (rewardFeedback.isTestMode) " (Test Ad)." else "."
+                        )
                     is RewardUiFeedback.EarnedTestMode -> OnlineGreen to "Thanks for watching! Your reward was received."
                     is RewardUiFeedback.EarnedPendingVerification -> OnlineGreen to "Thanks for watching! Your Bcoin balance will update once the reward is confirmed."
                     is RewardUiFeedback.DismissedIncomplete -> WarningOrange to "The ad closed before finishing, so no Bcoin was earned."

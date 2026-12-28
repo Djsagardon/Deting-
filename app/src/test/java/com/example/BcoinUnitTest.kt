@@ -81,6 +81,8 @@ class BcoinUnitTest {
         assertEquals("call_c1_b1", BcoinPolicy.callBlockTxId("c1", 1))
         assertEquals("call_c1_b1", BcoinPolicy.callBlockTxId("c1", 0))
         assertEquals("call_c1_b3", BcoinPolicy.callBlockTxId("c1", 3))
+        assertEquals("ad_sess_12345678", BcoinPolicy.rewardedAdTxId("sess/12345678"))
+        assertEquals(1L, BcoinConfig().rewardedAdAmount)
     }
 
     @Test
@@ -90,6 +92,7 @@ class BcoinUnitTest {
         assertEquals("-1 Bcoin", BcoinPolicy.formatSignedAmount(1L, isCredit = false))
 
         assertEquals(BcoinTransactionType.WELCOME_BONUS, BcoinTransactionType.fromKey("welcome_bonus"))
+        assertEquals(BcoinTransactionType.REWARDED_AD, BcoinTransactionType.fromKey("rewarded_ad"))
         assertEquals(BcoinTransactionType.MATCH_REQUEST, BcoinTransactionType.fromKey("match_request"))
         assertEquals(BcoinTransactionType.MESSAGE_SENT, BcoinTransactionType.fromKey("message_sent"))
         assertEquals(BcoinTransactionType.AUDIO_CALL, BcoinTransactionType.fromKey("audio_call"))

@@ -5,12 +5,13 @@
  * Why this exists:
  * Firebase Cloud Functions Gen 2 requires the paid Blaze plan. On the free Spark
  * plan, `fcm.googleapis.com` IS enabled, so any trusted server/worker (for example,
- * GitHub Actions using a repo secret or any free-tier Node host) can read pending
- * Firestore notifications and dispatch high-priority FCM HTTP v1 pushes so
- * notifications arrive even when the Android app is closed / swiped away.
+ * GitHub Actions using a repo secret or any free-tier Node host running with
+ * LOOP_INTERVAL_MS) can read pending Firestore notifications and dispatch
+ * HIGH-priority FCM HTTP v1 pushes so notifications arrive even when the Android
+ * app is closed / swiped away on Infinix, Realme, POCO, and other Android devices.
  *
  * Zero external npm dependencies (uses Node.js 20+ built-in `crypto`, `fs`, `fetch`).
- * Zero secrets stored in code or logged.
+ * Zero secrets or raw FCM tokens logged.
  */
 
 const crypto = require("node:crypto");
@@ -21,6 +22,7 @@ const DRY_RUN = String(process.env.DRY_RUN || "false").toLowerCase() === "true";
 const FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
 const DATASTORE_SCOPE = "https://www.googleapis.com/auth/datastore";
 const CALL_MAX_AGE_MS = 65_000;
+const MAX_UNREAD_SCAN_LIMIT = 200;
 
 function resolveChannelId(type) {
   switch (String(type || "").trim().toLowerCase()) {
@@ -51,6 +53,12 @@ function resolveChannelId(type) {
 
 function isCallNotificationType(type) {
   return ["call", "voice_call", "video_call"].includes(String(type || "").trim().toLowerCase());
+}
+
+function isAccountActive(accountStatus) {
+  if (accountStatus === null || accountStatus === undefined) return true;
+  const norm = String(accountStatus).trim().toLowerCase();
+  return norm === "" || norm === "active";
 }
 
 function mergeUniqueFcmTokens(...lists) {
@@ -143,16 +151,63 @@ function buildFcmV1Message(token, recipientUid, payload = {}, nowMs = Date.now()
   const senderName = String(payload.senderName || payload.callerName || "").slice(0, 100);
   const senderId = String(payload.senderId || payload.callerUid || "");
 
-  if (isCallNotificationType(cleanType) || cleanType === "call_cancel") {
+  // Keep call_cancel strictly data-only so it silently cancels ringing notifications.
+  if (cleanType === "call_cancel") {
     return {
       message: {
         token,
         data: {
           type: cleanType,
           title,
-          body: body || "Incoming call on Mini Match",
+          body: body || "Call ended",
           targetId,
           callId: String(payload.callId || targetId),
+          callerUid: String(payload.callerUid || senderId),
+          callerName: senderName || "Caller",
+          callType: String(payload.callType || "voice"),
+          senderName: senderName || "Caller",
+          senderId,
+          recipientUid: String(recipientUid),
+          notificationId,
+          createdAtMs: String(payload.createdAtMs || nowMs),
+        },
+        android: {
+          priority: "HIGH",
+          ttl: "45s",
+        },
+      },
+    };
+  }
+
+  // For incoming voice/video calls, include BOTH notification + data + HIGH priority
+  // with channel_id bondly_calls_v2_channel so Google Play Services displays and rings
+  // even when Infinix XOS, Realme UI, or POCO HyperOS/MIUI killed the app process on swipe.
+  if (isCallNotificationType(cleanType)) {
+    const callId = String(payload.callId || targetId);
+    const callTag = notificationId || (callId ? `call_${callId}` : "");
+    const callAndroidNotification = {
+      channel_id: resolveChannelId(cleanType),
+      sound: "default",
+      visibility: "PUBLIC",
+      notification_priority: "PRIORITY_MAX",
+      default_vibrate_timings: true,
+    };
+    if (callTag) {
+      callAndroidNotification.tag = callTag.slice(0, 128);
+    }
+    return {
+      message: {
+        token,
+        notification: {
+          title,
+          body: body || "Incoming call on Mini Match",
+        },
+        data: {
+          type: cleanType,
+          title,
+          body: body || "Incoming call on Mini Match",
+          targetId,
+          callId,
           callerUid: String(payload.callerUid || senderId),
           callerName: senderName || "Caller",
           callerPhotoUrl: String(payload.callerPhotoUrl || "").slice(0, 1000),
@@ -166,6 +221,7 @@ function buildFcmV1Message(token, recipientUid, payload = {}, nowMs = Date.now()
         android: {
           priority: "HIGH",
           ttl: "45s",
+          notification: callAndroidNotification,
         },
       },
     };
@@ -187,6 +243,8 @@ function buildFcmV1Message(token, recipientUid, payload = {}, nowMs = Date.now()
     sound: "default",
     visibility: "PUBLIC",
     notification_priority: highPriorityTypes.has(cleanType) ? "PRIORITY_HIGH" : "PRIORITY_DEFAULT",
+    default_vibrate_timings: true,
+    default_light_settings: true,
   };
   if (notificationId) {
     androidNotification.tag = notificationId.slice(0, 128);
@@ -229,6 +287,12 @@ function isUnregisteredFcmError(statusCode, errorBody = {}) {
     if (msg.includes("registration token")) return true;
   }
   return false;
+}
+
+function shouldKeepPushClaimedAfterAttempt(docSuccess, hadTransientFailure) {
+  if (docSuccess > 0) return true;
+  // Reset pushDispatched so transient FCM/network failures are retried on the next run.
+  return !hadTransientFailure;
 }
 
 function base64UrlEncode(input) {
@@ -307,6 +371,32 @@ async function patchDocFields(accessToken, docName, fieldsMap) {
   });
 }
 
+async function removeTokensAtomically(accessToken, projectId, docName, staleTokens) {
+  if (!staleTokens || staleTokens.length === 0) return;
+  const commitUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents:commit`;
+  await firestoreRequest(accessToken, commitUrl, {
+    method: "POST",
+    body: JSON.stringify({
+      writes: [
+        {
+          transform: {
+            document: docName,
+            fieldTransforms: [
+              {
+                fieldPath: "fcmTokens",
+                removeAllFromArray: {
+                  values: staleTokens.map((t) => ({ stringValue: t })),
+                },
+              },
+            ],
+          },
+          currentDocument: { exists: true },
+        },
+      ],
+    }),
+  });
+}
+
 async function listActiveUsers(accessToken, projectId) {
   const users = [];
   let pageToken = "";
@@ -317,7 +407,7 @@ async function listActiveUsers(accessToken, projectId) {
     for (const rawDoc of data.documents || []) {
       const parsed = parseFirestoreDoc(rawDoc);
       if (!parsed) continue;
-      if (parsed.data.accountStatus && parsed.data.accountStatus !== "active") continue;
+      if (!isAccountActive(parsed.data.accountStatus)) continue;
       users.push(parsed);
     }
     pageToken = data.nextPageToken || "";
@@ -325,41 +415,82 @@ async function listActiveUsers(accessToken, projectId) {
   return users;
 }
 
+async function fetchUserTokensByUid(accessToken, projectId, uid) {
+  const baseUserUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/users/${encodeURIComponent(uid)}`;
+  let primaryTokens = [];
+  let privateTokens = [];
+  try {
+    const rawUser = await firestoreRequest(accessToken, baseUserUrl, { method: "GET" });
+    const parsedUser = parseFirestoreDoc(rawUser);
+    if (parsedUser && isAccountActive(parsedUser.data.accountStatus)) {
+      primaryTokens = parsedUser.data.fcmTokens || [];
+    }
+  } catch (_) {}
+  try {
+    const rawPriv = await firestoreRequest(accessToken, `${baseUserUrl}/private/account`, { method: "GET" });
+    const parsedPriv = parseFirestoreDoc(rawPriv);
+    if (parsedPriv) {
+      privateTokens = parsedPriv.data.fcmTokens || [];
+    }
+  } catch (_) {}
+  return mergeUniqueFcmTokens(primaryTokens, privateTokens);
+}
+
+// Always merge BOTH primary users/{uid}.fcmTokens AND users/{uid}/private/account.fcmTokens
+// so a stale token in the primary doc can never hide a fresher valid token in private/account.
 async function getUserTokens(accessToken, projectId, userDoc) {
-  let tokens = mergeUniqueFcmTokens(userDoc.data.fcmTokens);
-  if (tokens.length > 0) return tokens;
+  const primaryTokens = userDoc.data.fcmTokens || [];
+  let privateTokens = [];
   try {
     const privUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/users/${encodeURIComponent(userDoc.id)}/private/account`;
     const rawPriv = await firestoreRequest(accessToken, privUrl, { method: "GET" });
     const parsedPriv = parseFirestoreDoc(rawPriv);
     if (parsedPriv) {
-      tokens = mergeUniqueFcmTokens(parsedPriv.data.fcmTokens);
+      privateTokens = parsedPriv.data.fcmTokens || [];
     }
   } catch (_) {
     // Missing private doc is expected for older accounts
   }
-  return tokens;
+  return mergeUniqueFcmTokens(primaryTokens, privateTokens);
 }
 
 async function queryUnreadNotifications(accessToken, projectId, uid) {
   const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/users/${encodeURIComponent(uid)}:runQuery`;
-  const rows = await firestoreRequest(accessToken, url, {
-    method: "POST",
-    body: JSON.stringify({
-      structuredQuery: {
-        from: [{ collectionId: "notifications" }],
-        where: {
-          fieldFilter: {
-            field: { fieldPath: "read" },
-            op: "EQUAL",
-            value: { booleanValue: false },
-          },
+  try {
+    // Order by createdAt DESC (automatic single-field index; no composite index required)
+    // so new unread notifications are never buried behind 50 older unread documents.
+    const rows = await firestoreRequest(accessToken, url, {
+      method: "POST",
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: "notifications" }],
+          orderBy: [{ field: { fieldPath: "createdAt" }, direction: "DESCENDING" }],
+          limit: MAX_UNREAD_SCAN_LIMIT,
         },
-        limit: 50,
-      },
-    }),
-  });
-  return rows.map((r) => parseFirestoreDoc(r.document)).filter(Boolean);
+      }),
+    });
+    const docs = rows.map((r) => parseFirestoreDoc(r.document)).filter(Boolean);
+    return docs.filter((doc) => doc.data.read !== true);
+  } catch (_) {
+    // Fallback for legacy documents missing createdAt
+    const rows = await firestoreRequest(accessToken, url, {
+      method: "POST",
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: "notifications" }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: "read" },
+              op: "EQUAL",
+              value: { booleanValue: false },
+            },
+          },
+          limit: 50,
+        },
+      }),
+    });
+    return rows.map((r) => parseFirestoreDoc(r.document)).filter(Boolean);
+  }
 }
 
 async function queryRingingCalls(accessToken, projectId) {
@@ -383,40 +514,71 @@ async function queryRingingCalls(accessToken, projectId) {
   return rows.map((r) => parseFirestoreDoc(r.document)).filter(Boolean);
 }
 
-async function pruneStaleTokens(accessToken, projectId, uid, currentTokens, staleTokens) {
+async function pruneStaleTokens(accessToken, projectId, uid, staleTokens) {
   if (!staleTokens || staleTokens.length === 0) return;
-  const staleSet = new Set(staleTokens);
-  const kept = currentTokens.filter((t) => !staleSet.has(t));
   const userName = `projects/${projectId}/databases/(default)/documents/users/${encodeURIComponent(uid)}`;
   const privName = `${userName}/private/account`;
-  await patchDocFields(accessToken, userName, { fcmTokens: kept }).catch(() => {});
-  await patchDocFields(accessToken, privName, { fcmTokens: kept }).catch(() => {});
+  await removeTokensAtomically(accessToken, projectId, userName, staleTokens).catch(() => {});
+  await removeTokensAtomically(accessToken, projectId, privName, staleTokens).catch(() => {});
+}
+
+function extractFcmMessageId(responseJson) {
+  const name = responseJson && typeof responseJson.name === "string" ? responseJson.name.trim() : "";
+  return name.length > 0 ? name : "";
+}
+
+function classifyDispatchStatus({
+  activeUsersScanned = 0,
+  usersWithTokens = 0,
+  pendingAttempts = 0,
+  totalAccepted = 0,
+  totalFailed = 0,
+}) {
+  if (totalAccepted > 0) return "accepted_by_fcm";
+  if (pendingAttempts > 0 && totalFailed > 0) return "dispatch_failed";
+  if (activeUsersScanned > 0 && usersWithTokens === 0) return "no_registered_tokens";
+  return "idle_no_pending_notifications";
 }
 
 async function sendFcmV1(accessToken, projectId, body, validateOnly = false) {
   const url = `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`;
   const payload = validateOnly ? { ...body, validate_only: true } : body;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
-  });
-  if (res.ok) {
-    return { ok: true, unregistered: false };
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      const okJson = await res.json().catch(() => ({}));
+      return {
+        ok: true,
+        status: res.status,
+        messageId: extractFcmMessageId(okJson),
+        unregistered: false,
+        transient: false,
+      };
+    }
+    const errJson = await res.json().catch(() => ({}));
+    const unregistered = isUnregisteredFcmError(res.status, errJson);
+    const transient = !unregistered && (res.status === 429 || res.status >= 500);
+    return {
+      ok: false,
+      status: res.status,
+      messageId: "",
+      unregistered,
+      transient,
+      errorCode: errJson?.error?.details?.find((d) => d?.errorCode)?.errorCode || errJson?.error?.status || `HTTP_${res.status}`,
+    };
+  } catch (_) {
+    return { ok: false, status: 0, messageId: "", unregistered: false, transient: true, errorCode: "NETWORK_ERROR" };
   }
-  const errJson = await res.json().catch(() => ({}));
-  return {
-    ok: false,
-    status: res.status,
-    unregistered: isUnregisteredFcmError(res.status, errJson),
-    errorCode: errJson?.error?.details?.find((d) => d?.errorCode)?.errorCode || errJson?.error?.status || `HTTP_${res.status}`,
-  };
 }
 
-async function run() {
+async function runOnce() {
   const saPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
   if (!saPath || !fs.existsSync(saPath)) {
     throw new Error("Missing GOOGLE_APPLICATION_CREDENTIALS pointing to a service account JSON file.");
@@ -431,10 +593,19 @@ async function run() {
   const users = await listActiveUsers(accessToken, DEFAULT_PROJECT_ID);
   const userTokensMap = new Map();
 
-  let notifSent = 0;
+  let notifAccepted = 0;
   let notifFailed = 0;
-  let callsSent = 0;
+  let notifRetriedLater = 0;
+  let callsAccepted = 0;
+  let callsFailed = 0;
   let tokensPruned = 0;
+  const acceptedSampleMessageIds = [];
+  const errorBreakdown = {};
+
+  const recordErrorCode = (code) => {
+    const key = String(code || "UNKNOWN");
+    errorBreakdown[key] = (errorBreakdown[key] || 0) + 1;
+  };
 
   for (const userDoc of users) {
     const tokens = await getUserTokens(accessToken, DEFAULT_PROJECT_ID, userDoc);
@@ -450,6 +621,7 @@ async function run() {
         await patchDocFields(accessToken, notifDoc.name, { pushDispatched: true });
       }
       let docSuccess = 0;
+      let hadTransientFailure = false;
       for (const token of tokens) {
         const msg = buildFcmV1Message(
           token,
@@ -463,22 +635,29 @@ async function run() {
         const res = await sendFcmV1(accessToken, DEFAULT_PROJECT_ID, msg, DRY_RUN);
         if (res.ok) {
           docSuccess++;
-          notifSent++;
+          notifAccepted++;
+          if (res.messageId && acceptedSampleMessageIds.length < 5) {
+            acceptedSampleMessageIds.push(res.messageId);
+          }
         } else {
           notifFailed++;
+          recordErrorCode(res.errorCode);
           if (res.unregistered) staleSet.add(token);
+          if (res.transient) hadTransientFailure = true;
         }
       }
       if (!DRY_RUN) {
+        const keepClaimed = shouldKeepPushClaimedAfterAttempt(docSuccess, hadTransientFailure);
+        if (!keepClaimed) notifRetriedLater++;
         await patchDocFields(accessToken, notifDoc.name, {
           deliveryStatus: docSuccess > 0 ? "queued" : "saved",
-          pushDispatched: true,
+          pushDispatched: keepClaimed,
         }).catch(() => {});
       }
     }
 
     if (!DRY_RUN && staleSet.size > 0) {
-      await pruneStaleTokens(accessToken, DEFAULT_PROJECT_ID, userDoc.id, tokens, [...staleSet]);
+      await pruneStaleTokens(accessToken, DEFAULT_PROJECT_ID, userDoc.id, [...staleSet]);
       tokensPruned += staleSet.size;
     }
   }
@@ -492,7 +671,11 @@ async function run() {
     if (nowMs - createdAtMs > CALL_MAX_AGE_MS) continue;
     const receiverUid = String(d.receiverUid || "").trim();
     if (!receiverUid || receiverUid === String(d.callerUid || "").trim()) continue;
-    const tokens = userTokensMap.get(receiverUid) || [];
+    let tokens = userTokensMap.get(receiverUid) || [];
+    if (tokens.length === 0) {
+      tokens = await fetchUserTokensByUid(accessToken, DEFAULT_PROJECT_ID, receiverUid);
+      if (tokens.length > 0) userTokensMap.set(receiverUid, tokens);
+    }
     if (tokens.length === 0) continue;
 
     if (!DRY_RUN) {
@@ -500,6 +683,9 @@ async function run() {
     }
     const isVideo = d.callType === "video";
     const callerName = String(d.callerName || "Someone").trim() || "Someone";
+    let callSuccess = 0;
+    let callHadTransient = false;
+    const staleCallTokens = [];
     for (const token of tokens) {
       const msg = buildFcmV1Message(
         token,
@@ -520,22 +706,98 @@ async function run() {
         nowMs
       );
       const res = await sendFcmV1(accessToken, DEFAULT_PROJECT_ID, msg, DRY_RUN);
-      if (res.ok) callsSent++;
+      if (res.ok) {
+        callsAccepted++;
+        callSuccess++;
+        if (res.messageId && acceptedSampleMessageIds.length < 5) {
+          acceptedSampleMessageIds.push(res.messageId);
+        }
+      } else {
+        callsFailed++;
+        recordErrorCode(res.errorCode);
+        if (res.unregistered) staleCallTokens.push(token);
+        if (res.transient) callHadTransient = true;
+      }
+    }
+    if (!DRY_RUN && staleCallTokens.length > 0) {
+      await pruneStaleTokens(accessToken, DEFAULT_PROJECT_ID, receiverUid, staleCallTokens);
+      tokensPruned += staleCallTokens.length;
+    }
+    if (!DRY_RUN && !shouldKeepPushClaimedAfterAttempt(callSuccess, callHadTransient)) {
+      await patchDocFields(accessToken, callDoc.name, { callPushDispatched: false }).catch(() => {});
     }
   }
 
-  console.log(
-    JSON.stringify({
-      projectId: DEFAULT_PROJECT_ID,
-      dryRun: DRY_RUN,
-      activeUsersScanned: users.length,
-      usersWithTokens: userTokensMap.size,
-      notificationsSent: notifSent,
-      notificationsFailed: notifFailed,
-      callsSent,
-      staleTokensPruned: tokensPruned,
-    })
-  );
+  const totalAccepted = notifAccepted + callsAccepted;
+  const totalFailed = notifFailed + callsFailed;
+  const dispatchStatus = classifyDispatchStatus({
+    activeUsersScanned: users.length,
+    usersWithTokens: userTokensMap.size,
+    pendingAttempts: totalAccepted + totalFailed,
+    totalAccepted,
+    totalFailed,
+  });
+
+  const summary = {
+    projectId: DEFAULT_PROJECT_ID,
+    dryRun: DRY_RUN,
+    dispatchStatus,
+    deliveryEvidenceNote:
+      "FCM HTTP v1 acceptance confirms Google accepted the message; actual device tray display is only confirmed by the Android device.",
+    activeUsersScanned: users.length,
+    usersWithTokens: userTokensMap.size,
+    notificationsAcceptedByFcm: notifAccepted,
+    notificationsFailed: notifFailed,
+    notificationsQueuedForRetry: notifRetriedLater,
+    callsAcceptedByFcm: callsAccepted,
+    callsFailed,
+    staleTokensPruned: tokensPruned,
+    acceptedSampleMessageIds,
+    errorBreakdown,
+  };
+  console.log(JSON.stringify(summary));
+
+  const stepSummaryPath = process.env.GITHUB_STEP_SUMMARY;
+  if (stepSummaryPath) {
+    try {
+      const md = [
+        "### Spark FCM Push Dispatcher Run",
+        `- Status: **\`${summary.dispatchStatus}\`** (dryRun: \`${summary.dryRun}\`)`,
+        `- Project: \`${summary.projectId}\``,
+        `- Active users scanned: **${summary.activeUsersScanned}**`,
+        `- Users with registered FCM tokens: **${summary.usersWithTokens}**`,
+        `- Notifications accepted by FCM (NOT confirmed device display): **${summary.notificationsAcceptedByFcm}** (failed: ${summary.notificationsFailed}, retry queued: ${summary.notificationsQueuedForRetry})`,
+        `- Incoming call pushes accepted by FCM: **${summary.callsAcceptedByFcm}** (failed: ${summary.callsFailed})`,
+        `- Stale tokens pruned atomically: **${summary.staleTokensPruned}**`,
+        `- Sample FCM message IDs: ${summary.acceptedSampleMessageIds.length > 0 ? summary.acceptedSampleMessageIds.map((m) => `\`${m}\``).join(", ") : "none"}`,
+        `- Note: ${summary.deliveryEvidenceNote}`,
+      ].join("\n") + "\n";
+      fs.appendFileSync(stepSummaryPath, md);
+    } catch (_) {}
+  }
+
+  return summary;
+}
+
+async function run() {
+  const loopMsRaw = Number(process.env.LOOP_INTERVAL_MS || "0");
+  if (!Number.isFinite(loopMsRaw) || loopMsRaw <= 0) {
+    const summary = await runOnce();
+    if (summary.dispatchStatus === "dispatch_failed") {
+      throw new Error("All attempted FCM HTTP v1 pushes failed (see errorBreakdown above).");
+    }
+    return;
+  }
+  const intervalMs = Math.max(2_000, Math.floor(loopMsRaw));
+  console.log(`Starting Spark FCM dispatcher loop (interval=${intervalMs}ms, dryRun=${DRY_RUN})`);
+  while (true) {
+    try {
+      await runOnce();
+    } catch (err) {
+      console.error(`FCM dispatcher loop tick failed: ${err.message}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
 }
 
 if (require.main === module) {
@@ -548,10 +810,14 @@ if (require.main === module) {
 module.exports = {
   resolveChannelId,
   isCallNotificationType,
+  isAccountActive,
   mergeUniqueFcmTokens,
   shouldDispatchNotificationDoc,
+  shouldKeepPushClaimedAfterAttempt,
   buildFcmV1Message,
   isUnregisteredFcmError,
+  extractFcmMessageId,
+  classifyDispatchStatus,
   fromFirestoreValue,
   parseFirestoreDoc,
 };

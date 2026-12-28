@@ -56,8 +56,8 @@ fun CallScreen(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
-    var handledAnswer by remember(callId) { mutableStateOf(false) }
-    var handledOffer by remember(callId) { mutableStateOf(false) }
+    var lastHandledAnswerSdp by remember(callId) { mutableStateOf("") }
+    var lastHandledOfferSdp by remember(callId) { mutableStateOf("") }
     var hasRecordedQuota by remember(callId) { mutableStateOf(false) }
     var hasEndedRemotelyOrFinished by remember(callId) { mutableStateOf(false) }
     var remoteMicEnabled by remember(callId) { mutableStateOf(true) }
@@ -217,7 +217,7 @@ fun CallScreen(
                 // 45-second unanswered ring timeout so calls never hang indefinitely in "ringing"
                 launch {
                     delay(45_000L)
-                    if (!handledAnswer && !hasEndedRemotelyOrFinished &&
+                    if (lastHandledAnswerSdp.isEmpty() && !hasEndedRemotelyOrFinished &&
                         callManager.connectionState.value is CallConnectionState.OutgoingRinging
                     ) {
                         hasEndedRemotelyOrFinished = true
@@ -258,12 +258,10 @@ fun CallScreen(
                                 }
                             }
 
-                            if (!handledAnswer && session.answer != null) {
-                                val answerSdp = session.answer["sdp"]
-                                if (!answerSdp.isNullOrEmpty()) {
-                                    handledAnswer = true
-                                    callManager.onRemoteAnswerReceived(answerSdp)
-                                }
+                            val answerSdp = session.answer?.get("sdp")
+                            if (!answerSdp.isNullOrEmpty() && answerSdp != lastHandledAnswerSdp) {
+                                lastHandledAnswerSdp = answerSdp
+                                callManager.onRemoteAnswerReceived(answerSdp)
                             }
 
                             if (!hasEndedRemotelyOrFinished) {
@@ -329,12 +327,10 @@ fun CallScreen(
                         if (session != null) {
                             remoteMicEnabled = session.callerMicEnabled
                             remoteCameraEnabled = session.callerCameraEnabled
-                            if (!handledOffer && session.offer != null) {
-                                val offerSdp = session.offer["sdp"]
-                                if (!offerSdp.isNullOrEmpty()) {
-                                    handledOffer = true
-                                    callManager.answerIncomingCall(offerSdp)
-                                }
+                            val offerSdp = session.offer?.get("sdp")
+                            if (!offerSdp.isNullOrEmpty() && offerSdp != lastHandledOfferSdp) {
+                                lastHandledOfferSdp = offerSdp
+                                callManager.answerIncomingCall(offerSdp)
                             }
 
                             if (!hasEndedRemotelyOrFinished &&
@@ -486,19 +482,20 @@ fun CallScreen(
                         .background(CharcoalCard)
                         .border(2.dp, BondlyPink, RoundedCornerShape(16.dp))
                 ) {
-                    if (isCameraEnabled) {
-                        AndroidView(
-                            factory = { ctx ->
-                                SurfaceViewRenderer(ctx).apply {
-                                    callManager.setLocalRenderer(this)
-                                }
-                            },
-                            onRelease = { renderer ->
-                                callManager.releaseLocalRendererIfSame(renderer)
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
+                    AndroidView(
+                        factory = { ctx ->
+                            SurfaceViewRenderer(ctx).apply {
+                                callManager.setLocalRenderer(this)
+                            }
+                        },
+                        onRelease = { renderer ->
+                            callManager.releaseLocalRendererIfSame(renderer)
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(CharcoalCard)
+                    )
+                    if (!isCameraEnabled) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -507,7 +504,7 @@ fun CallScreen(
                         ) {
                             Icon(
                                 Icons.Default.VideocamOff,
-                                contentDescription = null,
+                                contentDescription = "Camera off",
                                 tint = TextMuted,
                                 modifier = Modifier.size(32.dp)
                             )

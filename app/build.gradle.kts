@@ -180,6 +180,24 @@ android {
         buildConfigField("String", "ADMOB_INTERSTITIAL_AD_UNIT_ID", "\"$admobInterstitialId\"")
         buildConfigField("String", "ADMOB_REWARDED_AD_UNIT_ID", "\"$admobRewardedId\"")
         buildConfigField("boolean", "ADMOB_TEST_MODE", isAdMobTestMode.toString())
+
+        fun resolveOptionalConfig(keys: List<String>): String {
+            for (k in keys) {
+                val p = sanitizeSecret(project.findProperty(k) as? String)
+                if (p != null) return p
+            }
+            for (k in keys) {
+                val e = sanitizeSecret(System.getenv(k))
+                if (e != null) return e
+            }
+            return sanitizeSecret(readDotEnv(keys)) ?: ""
+        }
+        val webrtcTurnUrl = resolveOptionalConfig(listOf("WEBRTC_TURN_URL", "webrtcTurnUrl")).replace("\"", "")
+        val webrtcTurnUser = resolveOptionalConfig(listOf("WEBRTC_TURN_USERNAME", "webrtcTurnUsername")).replace("\"", "")
+        val webrtcTurnCred = resolveOptionalConfig(listOf("WEBRTC_TURN_CREDENTIAL", "webrtcTurnCredential")).replace("\"", "")
+        buildConfigField("String", "WEBRTC_TURN_URL", "\"$webrtcTurnUrl\"")
+        buildConfigField("String", "WEBRTC_TURN_USERNAME", "\"$webrtcTurnUser\"")
+        buildConfigField("String", "WEBRTC_TURN_CREDENTIAL", "\"$webrtcTurnCred\"")
     }
 
     signingConfigs {

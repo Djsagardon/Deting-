@@ -183,7 +183,7 @@ object BondlyNotificationManager {
         callerUid: String = "",
         notificationDocId: String = "",
         recipientUid: String = ""
-    ) {
+    ): Boolean {
         try {
             val appContext = context.applicationContext ?: context
             createNotificationChannels(appContext)
@@ -191,7 +191,7 @@ object BondlyNotificationManager {
             val managerCompat = NotificationManagerCompat.from(appContext)
             if (!managerCompat.areNotificationsEnabled()) {
                 Log.w(TAG, "Notification permission is not granted by user.")
-                return
+                return false
             }
 
             val safeType = type.trim().ifBlank { "system" }
@@ -337,10 +337,13 @@ object BondlyNotificationManager {
 
             managerCompat.notify(notificationId, notification)
             Log.d(TAG, "System notification posted: '$safeTitle' [ID: $notificationId, Channel: $channelId]")
+            return true
         } catch (e: SecurityException) {
             Log.w(TAG, "SecurityException posting notification: ${e.message}")
+            return false
         } catch (e: RuntimeException) {
             Log.e(TAG, "RuntimeException posting notification: ${e.message}", e)
+            return false
         }
     }
 }

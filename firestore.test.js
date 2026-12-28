@@ -3556,5 +3556,239 @@ test("53. Profile creation & update security invariants remain strictly enforced
   );
 });
 
+// =============================================================================
+// 54. Rewarded Ad Atomic +1 Bcoin Credits, Deduplication & Cooldown
+// =============================================================================
+
+test("54. Rewarded ad credits allow atomic +1 Bcoin with unique ad_<token>, enforce 10s cooldown, and block abuse", async () => {
+  const rulesPkgPath = require.resolve("@firebase/rules-unit-testing");
+  const firebaseCompat = require(require.resolve("firebase/compat/app", { paths: [rulesPkgPath] }));
+  require(require.resolve("firebase/compat/firestore", { paths: [rulesPkgPath] }));
+  const serverTimestamp = () => firebaseCompat.firestore.FieldValue.serverTimestamp();
+
+  const uid = "rewardUser1";
+  const otherUid = "rewardUser2";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminDb = ctx.firestore();
+    await adminDb.collection("users").doc(uid).set({
+      userId: uid,
+      displayName: "Reward User",
+      accountStatus: "active",
+      profileCompleted: true,
+    });
+    await adminDb.collection("users").doc(otherUid).set({
+      userId: otherUid,
+      displayName: "Other User",
+      accountStatus: "active",
+      profileCompleted: true,
+    });
+  });
+
+  const db = testEnv.authenticatedContext(uid).firestore();
+  const otherDb = testEnv.authenticatedContext(otherUid).firestore();
+
+  // 1. First rewarded ad creates wallet at balance=1, totalEarned=1, welcomeBonusClaimed=false
+  const tx1 = "ad_session_11111111";
+  const batch1 = db.batch();
+  batch1.set(db.collection("bcoin_wallets").doc(uid), {
+    userId: uid,
+    balance: 1,
+    totalEarned: 1,
+    totalSpent: 0,
+    welcomeBonusClaimed: false,
+    lastTxId: tx1,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch1.set(db.collection("bcoin_wallets").doc(uid).collection("transactions").doc(tx1), {
+    id: tx1,
+    userId: uid,
+    type: "rewarded_ad",
+    amount: 1,
+    direction: "credit",
+    reason: "Rewarded Ad completed (Test)",
+    balanceAfter: 1,
+    referenceId: "session_11111111",
+    createdAt: serverTimestamp(),
+  });
+  await assertSucceeds(batch1.commit());
+
+  // 2. Duplicate replay of same ad_<token> is denied
+  const replayBatch = db.batch();
+  replayBatch.update(db.collection("bcoin_wallets").doc(uid), {
+    balance: 2,
+    totalEarned: 2,
+    lastTxId: tx1,
+    updatedAt: serverTimestamp(),
+  });
+  replayBatch.set(db.collection("bcoin_wallets").doc(uid).collection("transactions").doc(tx1), {
+    id: tx1,
+    userId: uid,
+    type: "rewarded_ad",
+    amount: 1,
+    direction: "credit",
+    reason: "Replay attempt",
+    balanceAfter: 2,
+    referenceId: "session_11111111",
+    createdAt: serverTimestamp(),
+  });
+  await assertFails(replayBatch.commit());
+
+  // 3. Back-to-back credit with new token within 10s cooldown is denied
+  const txFast = "ad_session_22222222";
+  const fastBatch = db.batch();
+  fastBatch.update(db.collection("bcoin_wallets").doc(uid), {
+    balance: 2,
+    totalEarned: 2,
+    lastTxId: txFast,
+    updatedAt: serverTimestamp(),
+  });
+  fastBatch.set(db.collection("bcoin_wallets").doc(uid).collection("transactions").doc(txFast), {
+    id: txFast,
+    userId: uid,
+    type: "rewarded_ad",
+    amount: 1,
+    direction: "credit",
+    reason: "Rapid spam attempt",
+    balanceAfter: 2,
+    referenceId: "session_22222222",
+    createdAt: serverTimestamp(),
+  });
+  await assertFails(fastBatch.commit());
+
+  // 4. Cross-user rewarded_ad credit is denied
+  const txCross = "ad_session_cross111";
+  const crossBatch = otherDb.batch();
+  crossBatch.update(otherDb.collection("bcoin_wallets").doc(uid), {
+    balance: 2,
+    totalEarned: 2,
+    lastTxId: txCross,
+    updatedAt: serverTimestamp(),
+  });
+  crossBatch.set(otherDb.collection("bcoin_wallets").doc(uid).collection("transactions").doc(txCross), {
+    id: txCross,
+    userId: uid,
+    type: "rewarded_ad",
+    amount: 1,
+    direction: "credit",
+    reason: "Cross-user attempt",
+    balanceAfter: 2,
+    referenceId: "session_cross111",
+    createdAt: serverTimestamp(),
+  });
+  await assertFails(crossBatch.commit());
+
+  // 5. Modifying or deleting rewarded_ad ledger entry is denied (immutable)
+  await assertFails(
+    db.collection("bcoin_wallets").doc(uid).collection("transactions").doc(tx1).update({
+      amount: 100,
+    })
+  );
+  await assertFails(
+    db.collection("bcoin_wallets").doc(uid).collection("transactions").doc(tx1).delete()
+  );
+
+  // 6. Existing wallet (welcome bonus claimed, balance=10) accepts +1 rewarded_ad credit
+  const uid2 = "rewardExistingUser";
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminDb = ctx.firestore();
+    await adminDb.collection("users").doc(uid2).set({
+      userId: uid2,
+      displayName: "Existing User",
+      accountStatus: "active",
+      profileCompleted: true,
+    });
+    await adminDb.collection("bcoin_wallets").doc(uid2).set({
+      userId: uid2,
+      balance: 10,
+      totalEarned: 10,
+      totalSpent: 0,
+      welcomeBonusClaimed: true,
+      lastTxId: `welcome_${uid2}`,
+      createdAt: new Date(Date.now() - 60_000),
+      updatedAt: new Date(Date.now() - 60_000),
+    });
+  });
+
+  const db2 = testEnv.authenticatedContext(uid2).firestore();
+
+  // Self-credit of +5 via rewarded_ad must fail
+  const txInflate = "ad_session_inflate1";
+  const inflateBatch = db2.batch();
+  inflateBatch.update(db2.collection("bcoin_wallets").doc(uid2), {
+    balance: 15,
+    totalEarned: 15,
+    lastTxId: txInflate,
+    updatedAt: serverTimestamp(),
+  });
+  inflateBatch.set(db2.collection("bcoin_wallets").doc(uid2).collection("transactions").doc(txInflate), {
+    id: txInflate,
+    userId: uid2,
+    type: "rewarded_ad",
+    amount: 5,
+    direction: "credit",
+    reason: "Inflated credit attempt",
+    balanceAfter: 15,
+    referenceId: "session_inflate1",
+    createdAt: serverTimestamp(),
+  });
+  await assertFails(inflateBatch.commit());
+
+  // Legitimate +1 rewarded_ad credit on existing wallet succeeds and preserves welcomeBonusClaimed=true
+  const txValid = "ad_session_valid123";
+  const validBatch = db2.batch();
+  validBatch.update(db2.collection("bcoin_wallets").doc(uid2), {
+    balance: 11,
+    totalEarned: 11,
+    lastTxId: txValid,
+    updatedAt: serverTimestamp(),
+  });
+  validBatch.set(db2.collection("bcoin_wallets").doc(uid2).collection("transactions").doc(txValid), {
+    id: txValid,
+    userId: uid2,
+    type: "rewarded_ad",
+    amount: 1,
+    direction: "credit",
+    reason: "Rewarded Ad completed",
+    balanceAfter: 11,
+    referenceId: "session_valid123",
+    createdAt: serverTimestamp(),
+  });
+  await assertSucceeds(validBatch.commit());
+
+  const updatedWallet = await db2.collection("bcoin_wallets").doc(uid2).get();
+  assert.strictEqual(updatedWallet.data().balance, 11);
+  assert.strictEqual(updatedWallet.data().totalEarned, 11);
+  assert.strictEqual(updatedWallet.data().welcomeBonusClaimed, true);
+
+  // 7. After cooldown (>10s elapsed), second rewarded_ad credit succeeds
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("bcoin_wallets").doc(uid2).update({
+      updatedAt: new Date(Date.now() - 15_000),
+    });
+  });
+  const txSecond = "ad_session_second12";
+  const secondBatch = db2.batch();
+  secondBatch.update(db2.collection("bcoin_wallets").doc(uid2), {
+    balance: 12,
+    totalEarned: 12,
+    lastTxId: txSecond,
+    updatedAt: serverTimestamp(),
+  });
+  secondBatch.set(db2.collection("bcoin_wallets").doc(uid2).collection("transactions").doc(txSecond), {
+    id: txSecond,
+    userId: uid2,
+    type: "rewarded_ad",
+    amount: 1,
+    direction: "credit",
+    reason: "Second Rewarded Ad",
+    balanceAfter: 12,
+    referenceId: "session_second12",
+    createdAt: serverTimestamp(),
+  });
+  await assertSucceeds(secondBatch.commit());
+});
+
 
 
