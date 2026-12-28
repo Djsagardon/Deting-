@@ -71,9 +71,11 @@ jobs:
 
           with open("firestore.indexes.json", "r") as f:
               idx = json.load(f)
-          assert isinstance(idx.get("indexes"), list) and len(idx["indexes"]) >= 14
+          indexes = idx.get("indexes")
+          assert isinstance(indexes, list) and len(indexes) >= 14
+          index_count = len(indexes)
 
-          print(f"Validated .firebaserc ({default_proj}), firebase.json, and {len(idx[\"indexes\"])} Firestore indexes.")
+          print(f"Validated .firebaserc ({default_proj}), firebase.json, and {index_count} Firestore indexes.")
           '
 
       - name: Install Firebase CLI & Rules Unit Testing (Temporary Tooling Dir)
