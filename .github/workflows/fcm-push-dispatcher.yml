@@ -50,24 +50,26 @@ jobs:
       - name: Authenticate & Run FCM HTTP v1 Dispatcher
         env:
           FIREBASE_SA_SECRET: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581 }}
-          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: |
           set -euo pipefail
-          if [ -z "$FIREBASE_SA_SECRET" ]; then
-            echo "::error::Secret FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581 is missing or empty. Closed-app FCM pushes CANNOT be sent on the Spark plan without this secret."
+          if [ -z "${FIREBASE_SA_SECRET:-}" ] || [ -z "${FIREBASE_SA_SECRET//[[:space:]]/}" ]; then
+            echo "::error::Repository secret FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581 is unavailable or empty in this run. Verify it is saved under Settings -> Secrets and variables -> Actions -> Repository secrets (not Environment secrets) on this repository, and that the latest workflow file is synced to the default branch."
             echo "### Spark FCM Push Dispatcher Failed" >> "$GITHUB_STEP_SUMMARY"
-            echo "Missing GitHub Actions secret \`FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581\`." >> "$GITHUB_STEP_SUMMARY"
+            echo "Secret \`FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581\` was empty or unavailable in the job environment." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
           SA_FILE="$RUNNER_TEMP/fcm-sa.json"
           trap 'rm -f "$SA_FILE"' EXIT
-          FIRST_CHAR=$(printf '%s' "$FIREBASE_SA_SECRET" | tr -d '[:space:]' | head -c 1)
+          TRIMMED_SA="${FIREBASE_SA_SECRET#"${FIREBASE_SA_SECRET%%[![:space:]]*}"}"
+          FIRST_CHAR="${TRIMMED_SA:0:1}"
           if [ "$FIRST_CHAR" = "{" ]; then
             printf '%s\n' "$FIREBASE_SA_SECRET" > "$SA_FILE"
           else
-            printf '%s' "$FIREBASE_SA_SECRET" | base64 -d > "$SA_FILE"
+            printf '%s' "$FIREBASE_SA_SECRET" | tr -d '[:space:]' | base64 -d > "$SA_FILE"
           fi
+          unset TRIMMED_SA FIRST_CHAR
           chmod 600 "$SA_FILE"
 
           GOOGLE_APPLICATION_CREDENTIALS="$SA_FILE" \
