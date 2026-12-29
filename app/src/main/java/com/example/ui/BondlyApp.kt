@@ -503,9 +503,11 @@ private fun AuthenticatedAppContent(
     }
 
     var isCurrentAdmin by remember(currentUserId) { mutableStateOf(false) }
-    LaunchedEffect(currentUserId) {
-        if (currentUserId.isNotEmpty()) {
-            isCurrentAdmin = repository.checkIsAdmin(currentUserId)
+    LaunchedEffect(currentUserId, liveProfile?.role, liveProfile?.accountStatus) {
+        isCurrentAdmin = if (currentUserId.isNotEmpty()) {
+            repository.checkIsAdmin(currentUserId)
+        } else {
+            false
         }
     }
 
@@ -855,6 +857,24 @@ private fun AuthenticatedAppContent(
         }
     }
 
+    fun handleAdminDirectMessage(targetUid: String) {
+        val cleanUid = targetUid.trim()
+        if (cleanUid.isEmpty()) return
+        coroutineScope.launch {
+            val res = repository.getOrCreateAdminMatch(cleanUid)
+            res.onSuccess { match ->
+                sessionUiViewModel.setPendingChatPartner(match.id)
+                sessionUiViewModel.resetToMainTab(1)
+            }.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    err.localizedMessage ?: "Unable to start direct conversation.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
     // Incoming Call Dialog (with foreground ringtone + permission & status verification)
     val call = incomingCall ?: tappedRingingCall
     if (call != null && currentScreen !is Screen.Call) {
@@ -1101,6 +1121,10 @@ private fun AuthenticatedAppContent(
                             },
                             onStartCall = { targetUid, targetName, isVideo ->
                                 handleStartCall(targetUid, targetName, isVideo)
+                            },
+                            isCurrentAdmin = isCurrentAdmin,
+                            onAdminDirectMessage = { targetUid ->
+                                handleAdminDirectMessage(targetUid)
                             }
                         )
                         1 -> MatchesAndChatScreen(
@@ -1145,6 +1169,10 @@ private fun AuthenticatedAppContent(
                         onViewProfile = { uid -> navigateTo(Screen.PublicProfile(uid)) },
                         onStartCall = { targetUid, targetName, isVideo ->
                             handleStartCall(targetUid, targetName, isVideo)
+                        },
+                        isCurrentAdmin = isCurrentAdmin,
+                        onNavigateToChat = { targetUid ->
+                            handleAdminDirectMessage(targetUid)
                         }
                     )
                 }
@@ -1164,7 +1192,8 @@ private fun AuthenticatedAppContent(
                         onNavigateToChat = { targetUid ->
                             sessionUiViewModel.setPendingChatPartner(targetUid)
                             sessionUiViewModel.resetToMainTab(1)
-                        }
+                        },
+                        adminStatusRefreshKey = "${liveProfile?.role.orEmpty()}:${liveProfile?.accountStatus.orEmpty()}"
                     )
                 }
 

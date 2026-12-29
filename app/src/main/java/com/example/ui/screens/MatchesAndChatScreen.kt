@@ -126,8 +126,12 @@ fun MatchesAndChatScreen(
     val canRequestAds by com.example.ads.ConsentManager.canRequestAds.collectAsState()
     val isAdsSdkReady by BondlyAdManager.isSdkInitialized.collectAsState()
 
-    LaunchedEffect(currentUserId) {
-        isTrustedAdmin = repository.checkIsAdmin(currentUserId)
+    LaunchedEffect(currentUserId, currentUserProfile.role, currentUserProfile.accountStatus) {
+        isTrustedAdmin = if (currentUserId.isNotBlank()) {
+            repository.checkIsAdmin(currentUserId)
+        } else {
+            false
+        }
     }
 
     LaunchedEffect(canRequestAds, isAdsSdkReady) {

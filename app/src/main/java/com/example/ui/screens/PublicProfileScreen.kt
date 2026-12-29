@@ -47,7 +47,8 @@ fun PublicProfileScreen(
     onBack: () -> Unit,
     onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit,
     onReportUser: (targetUid: String, targetName: String) -> Unit,
-    onNavigateToChat: ((String) -> Unit)? = null
+    onNavigateToChat: ((String) -> Unit)? = null,
+    adminStatusRefreshKey: String = ""
 ) {
     val palette = BondlyTheme.colors
     val context = LocalContext.current
@@ -87,8 +88,12 @@ fun PublicProfileScreen(
     }
 
     var isCurrentAdmin by remember(currentUserId) { mutableStateOf(false) }
-    LaunchedEffect(currentUserId) {
-        isCurrentAdmin = repository.checkIsAdmin(currentUserId)
+    LaunchedEffect(currentUserId, adminStatusRefreshKey) {
+        isCurrentAdmin = if (currentUserId.isNotBlank()) {
+            repository.checkIsAdmin(currentUserId)
+        } else {
+            false
+        }
     }
 
     val incomingRequestFlow = remember(effectiveTargetUid, currentUserId) {

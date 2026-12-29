@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -51,7 +52,9 @@ fun SearchByIdScreen(
     repository: BondlyRepository,
     onBack: () -> Unit,
     onViewProfile: (String) -> Unit,
-    onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit
+    onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit,
+    isCurrentAdmin: Boolean = false,
+    onNavigateToChat: ((String) -> Unit)? = null
 ) {
     val palette = BondlyTheme.colors
     val context = LocalContext.current
@@ -486,6 +489,76 @@ fun SearchByIdScreen(
                                                 .fillMaxWidth()
                                                 .testTag("search_view_profile_button")
                                         )
+                                    }
+                                }
+                            }
+
+                            if (isCurrentAdmin && !resultState.isMatched) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("search_admin_actions_bar"),
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = palette.cardElevated,
+                                    border = BorderStroke(1.dp, BondlyGold.copy(alpha = 0.5f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "Admin Direct",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = BondlyGold,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            IconButton(
+                                                onClick = {
+                                                    val targetUid = result.userId.trim()
+                                                    if (targetUid.isNotEmpty()) {
+                                                        onNavigateToChat?.invoke(targetUid)
+                                                    }
+                                                },
+                                                modifier = Modifier
+                                                    .size(48.dp)
+                                                    .testTag("search_admin_message_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Filled.Chat,
+                                                    contentDescription = "Direct message member",
+                                                    tint = palette.brandPrimary
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { onStartCall(result.userId, result.displayName, false) },
+                                                modifier = Modifier
+                                                    .size(48.dp)
+                                                    .testTag("search_admin_voice_call_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Call,
+                                                    contentDescription = "Direct voice call",
+                                                    tint = OnlineGreen
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { onStartCall(result.userId, result.displayName, true) },
+                                                modifier = Modifier
+                                                    .size(48.dp)
+                                                    .testTag("search_admin_video_call_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Videocam,
+                                                    contentDescription = "Direct video call",
+                                                    tint = SuperLikeBlue
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }

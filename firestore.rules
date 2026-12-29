@@ -67,11 +67,33 @@ service cloud.firestore {
         : (request.auth.token.get('admin', false) == true ? 'super_admin' : '');
     }
 
+    // Trusted Firestore user-profile admin check:
+    // Strictly reads /users/{request.auth.uid} (which ordinary users cannot create or update
+    // with role='admin') and requires the admin account itself to be active.
+    function isTrustedUserRoleAdmin() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return isAuthenticated() &&
+        exists(userPath) &&
+        get(userPath).data.get('role', 'user') == 'admin' &&
+        get(userPath).data.get('accountStatus', 'active') in [null, '', 'active'];
+    }
+
+    // Verifies the recipient exists as an active (non-banned/suspended) user and is not the caller.
+    function isValidActiveTarget(targetUid) {
+      let targetPath = /databases/$(database)/documents/users/$(targetUid);
+      return isValidId(targetUid) &&
+        targetUid != request.auth.uid &&
+        exists(targetPath) &&
+        get(targetPath).data.get('accountStatus', 'active') in [null, '', 'active'];
+    }
+
     function currentAdminRole() {
       let tRole = tokenAdminRole();
       return tRole != ''
         ? tRole
-        : (hasActiveAdminDoc() ? activeAdminDocRole() : '');
+        : (hasActiveAdminDoc()
+            ? activeAdminDocRole()
+            : (isTrustedUserRoleAdmin() ? 'admin' : ''));
     }
 
     function hasAnyAdminRole(allowedRoles) {
@@ -860,7 +882,14 @@ service cloud.firestore {
           isAuthenticated() &&
           isValidNotification(incoming(), userId) &&
           (
-            isAdmin() ||
+            (
+              isAdmin() &&
+              isActiveAccount() &&
+              (
+                !(incoming().type in ['chat', 'message', 'call', 'voice_call', 'video_call']) ||
+                (!isBlockedPair(request.auth.uid, userId) && isValidActiveTarget(userId))
+              )
+            ) ||
             (isModerator() && incoming().type == 'safety') ||
             (
               isActiveAccount() &&
@@ -1274,13 +1303,22 @@ service cloud.firestore {
         incoming().users.size() == 2 &&
         incoming().user1Id in incoming().users &&
         incoming().user2Id in incoming().users &&
+        isActiveAccount() &&
+        (incoming().user1Id == request.auth.uid || incoming().user2Id == request.auth.uid) &&
+        !isBlockedPair(incoming().user1Id, incoming().user2Id) &&
         (
-          isSuperAdmin() ||
           (
-            isActiveAccount() &&
-            (incoming().user1Id == request.auth.uid || incoming().user2Id == request.auth.uid) &&
+            isAdmin() &&
+            isValidActiveTarget(
+              incoming().user1Id == request.auth.uid ? incoming().user2Id : incoming().user1Id
+            ) &&
+            (
+              matchId == ('admin_' + request.auth.uid + '_' + (incoming().user1Id == request.auth.uid ? incoming().user2Id : incoming().user1Id)) ||
+              matchId == sortedMatchId(incoming().user1Id, incoming().user2Id)
+            )
+          ) ||
+          (
             matchId == sortedMatchId(incoming().user1Id, incoming().user2Id) &&
-            !isBlockedPair(incoming().user1Id, incoming().user2Id) &&
             hasMutualInterestFrom(
               incoming().user1Id == request.auth.uid ? incoming().user2Id : incoming().user1Id,
               request.auth.uid
@@ -1347,12 +1385,15 @@ service cloud.firestore {
           (!('deletedForEveryone' in incoming()) || incoming().deletedForEveryone == false) &&
           (!('deletedFor' in incoming()) || incoming().deletedFor == null || incoming().deletedFor.size() == 0) &&
           (!('status' in incoming()) || incoming().status == null || incoming().status in ['sending', 'sent']) &&
+          isActiveAccount() &&
+          isParentMatchParticipant() &&
+          !isParentMatchBlocked() &&
           (
-            isSuperAdmin() ||
-            (
-              isActiveAccount() &&
-              isParentMatchParticipant() &&
-              !isParentMatchBlocked()
+            !isAdmin() ||
+            isValidActiveTarget(
+              getParentMatch().user1Id == request.auth.uid
+                ? getParentMatch().user2Id
+                : getParentMatch().user1Id
             )
           );
 
@@ -1439,13 +1480,11 @@ service cloud.firestore {
         incoming().status == 'ringing' &&
         (!('quotaConsumed' in incoming()) || incoming().quotaConsumed == false) &&
         (!('callConnected' in incoming()) || incoming().callConnected == false) &&
+        isActiveAccount() &&
+        !isBlockedPair(request.auth.uid, incoming().receiverUid) &&
         (
-          isAdmin() ||
-          (
-            isActiveAccount() &&
-            hasConfirmedMatch(request.auth.uid, incoming().receiverUid) &&
-            !isBlockedPair(request.auth.uid, incoming().receiverUid)
-          )
+          (isAdmin() && isValidActiveTarget(incoming().receiverUid)) ||
+          hasConfirmedMatch(request.auth.uid, incoming().receiverUid)
         );
 
       // Action-based signaling & call lifecycle updates:

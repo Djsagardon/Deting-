@@ -3790,5 +3790,238 @@ test("54. Rewarded ad credits allow atomic +1 Bcoin with unique ad_<token>, enfo
   await assertSucceeds(secondBatch.commit());
 });
 
+// =============================================================================
+// 55. Trusted /users/{uid}.role == "admin" Permission Bypass (Scenarios A-I)
+// =============================================================================
+
+test("55. Firestore /users/{uid}.role == 'admin' bypasses mutual match safely while enforcing blocks, active status, and regular-user denials", async () => {
+  const adminUid = "profileRoleAdmin";
+  const suspendedAdminUid = "suspendedRoleAdmin";
+  const regularUid = "regularCaller";
+  const targetUid = "activeTarget";
+  const suspendedTargetUid = "suspendedTarget";
+  const blockedTargetUid = "blockedTarget";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    // Admin ONLY via /users/{uid}.role == "admin" (no /admins doc, no custom claims)
+    await db.collection("users").doc(adminUid).set({
+      userId: adminUid,
+      displayName: "Admin User",
+      role: "admin",
+      accountStatus: "active",
+    });
+    await db.collection("users").doc(suspendedAdminUid).set({
+      userId: suspendedAdminUid,
+      displayName: "Suspended Admin",
+      role: "admin",
+      accountStatus: "suspended",
+    });
+    await db.collection("users").doc(regularUid).set({
+      userId: regularUid,
+      displayName: "Regular User",
+      role: "user",
+      accountStatus: "active",
+    });
+    await db.collection("users").doc(targetUid).set({
+      userId: targetUid,
+      displayName: "Target User",
+      role: "user",
+      accountStatus: "active",
+    });
+    await db.collection("users").doc(suspendedTargetUid).set({
+      userId: suspendedTargetUid,
+      displayName: "Suspended Target",
+      role: "user",
+      accountStatus: "suspended",
+    });
+    await db.collection("users").doc(blockedTargetUid).set({
+      userId: blockedTargetUid,
+      displayName: "Blocked Target",
+      role: "user",
+      accountStatus: "active",
+    });
+    await db.collection("blocks").doc(`${blockedTargetUid}_${adminUid}`).set({
+      blockerUid: blockedTargetUid,
+      blockedUid: adminUid,
+    });
+  });
+
+  const adminDb = testEnv.authenticatedContext(adminUid).firestore();
+  const suspendedAdminDb = testEnv.authenticatedContext(suspendedAdminUid).firestore();
+  const regularDb = testEnv.authenticatedContext(regularUid).firestore();
+
+  // Scenario A: Verified role=='admin' messaging non-matched active user -> ALLOWED
+  const adminMatchId = `admin_${adminUid}_${targetUid}`;
+  await assertSucceeds(
+    adminDb.collection("matches").doc(adminMatchId).set({
+      id: adminMatchId,
+      user1Id: adminUid,
+      user2Id: targetUid,
+      users: [adminUid, targetUid],
+      lastMessage: "Hello from support",
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("matches").doc(adminMatchId).collection("messages").doc("msg1").set({
+      id: "msg1",
+      matchId: adminMatchId,
+      senderId: adminUid,
+      text: "How can we help?",
+      status: "sent",
+      deletedForEveryone: false,
+    })
+  );
+
+  // Scenario B: Verified role=='admin' audio calling non-matched active user -> ALLOWED
+  await assertSucceeds(
+    adminDb.collection("calls").doc("adminVoiceCall1").set({
+      callId: "adminVoiceCall1",
+      callerUid: adminUid,
+      receiverUid: targetUid,
+      callType: "voice",
+      status: "ringing",
+      channelName: "chan_voice_admin_1",
+      quotaConsumed: false,
+      callConnected: false,
+    })
+  );
+
+  // Scenario C: Verified role=='admin' video calling non-matched active user -> ALLOWED
+  await assertSucceeds(
+    adminDb.collection("calls").doc("adminVideoCall1").set({
+      callId: "adminVideoCall1",
+      callerUid: adminUid,
+      receiverUid: targetUid,
+      callType: "video",
+      status: "ringing",
+      channelName: "chan_video_admin_1",
+      quotaConsumed: false,
+      callConnected: false,
+    })
+  );
+
+  // Scenario D: Regular user messaging non-matched user -> DENIED
+  const fakeAdminMatchId = `admin_${regularUid}_${targetUid}`;
+  await assertFails(
+    regularDb.collection("matches").doc(fakeAdminMatchId).set({
+      id: fakeAdminMatchId,
+      user1Id: regularUid,
+      user2Id: targetUid,
+      users: [regularUid, targetUid],
+      lastMessage: "Hi",
+    })
+  );
+  const regularSortedMatchId = regularUid < targetUid ? `${regularUid}_${targetUid}` : `${targetUid}_${regularUid}`;
+  await assertFails(
+    regularDb.collection("matches").doc(regularSortedMatchId).set({
+      id: regularSortedMatchId,
+      user1Id: regularUid,
+      user2Id: targetUid,
+      users: [regularUid, targetUid],
+      lastMessage: "Hi",
+    })
+  );
+
+  // Scenario E: Regular user audio calling non-matched user -> DENIED
+  await assertFails(
+    regularDb.collection("calls").doc("regVoiceCall1").set({
+      callId: "regVoiceCall1",
+      callerUid: regularUid,
+      receiverUid: targetUid,
+      callType: "voice",
+      status: "ringing",
+      channelName: "chan_voice_reg_1",
+      quotaConsumed: false,
+      callConnected: false,
+    })
+  );
+
+  // Scenario F: Regular user video calling non-matched user -> DENIED
+  await assertFails(
+    regularDb.collection("calls").doc("regVideoCall1").set({
+      callId: "regVideoCall1",
+      callerUid: regularUid,
+      receiverUid: targetUid,
+      callType: "video",
+      status: "ringing",
+      channelName: "chan_video_reg_1",
+      quotaConsumed: false,
+      callConnected: false,
+    })
+  );
+
+  // Scenario G: Regular user accessing admin data -> DENIED
+  await assertFails(regularDb.collection("admin_stats").doc("daily").get());
+  await assertFails(regularDb.collection("admin_audit_logs").doc("a1").get());
+
+  // Scenario H: Verified role=='admin' accessing admin data -> ALLOWED
+  await assertSucceeds(adminDb.collection("admin_stats").doc("daily").get());
+  await assertSucceeds(adminDb.collection("users").doc(targetUid).get());
+
+  // Scenario I: Regular user attempting to impersonate an admin -> DENIED
+  await assertFails(
+    regularDb.collection("users").doc(regularUid).update({ role: "admin" })
+  );
+  await assertFails(
+    regularDb.collection("matches").doc(adminMatchId).collection("messages").doc("spoofMsg").set({
+      id: "spoofMsg",
+      matchId: adminMatchId,
+      senderId: adminUid,
+      text: "Impersonated",
+      status: "sent",
+      deletedForEveryone: false,
+    })
+  );
+
+  // Safety checks: Suspended admin, suspended target, and blocked target -> DENIED
+  await assertFails(
+    suspendedAdminDb.collection("calls").doc("suspAdminCall").set({
+      callId: "suspAdminCall",
+      callerUid: suspendedAdminUid,
+      receiverUid: targetUid,
+      callType: "voice",
+      status: "ringing",
+      channelName: "chan_susp_admin",
+      quotaConsumed: false,
+      callConnected: false,
+    })
+  );
+  await assertFails(
+    adminDb.collection("calls").doc("toSuspTarget").set({
+      callId: "toSuspTarget",
+      callerUid: adminUid,
+      receiverUid: suspendedTargetUid,
+      callType: "voice",
+      status: "ringing",
+      channelName: "chan_to_susp",
+      quotaConsumed: false,
+      callConnected: false,
+    })
+  );
+  await assertFails(
+    adminDb.collection("calls").doc("toBlockedTarget").set({
+      callId: "toBlockedTarget",
+      callerUid: adminUid,
+      receiverUid: blockedTargetUid,
+      callType: "voice",
+      status: "ringing",
+      channelName: "chan_to_blocked",
+      quotaConsumed: false,
+      callConnected: false,
+    })
+  );
+  await assertFails(
+    adminDb.collection("matches").doc(`admin_${adminUid}_${blockedTargetUid}`).set({
+      id: `admin_${adminUid}_${blockedTargetUid}`,
+      user1Id: adminUid,
+      user2Id: blockedTargetUid,
+      users: [adminUid, blockedTargetUid],
+      lastMessage: "Should be blocked",
+    })
+  );
+});
+
+
 
 

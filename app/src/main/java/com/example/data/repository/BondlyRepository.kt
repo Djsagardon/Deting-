@@ -68,13 +68,55 @@ class BondlyRepository(
     val bcoinRepository: BcoinRepository = BcoinRepository(firestore)
 
     companion object {
-        private val PRIMARY_ADMIN_EMAILS = setOf("ckdbengalhoney@gmail.com")
+        private val ALLOWED_ADMIN_ALLOWLIST_ROLES = setOf(
+            "super_admin", "admin", "moderator", "finance_admin", "analyst"
+        )
         private const val DAILY_MESSAGE_LIMIT = 20
         private const val DAILY_DISCOVER_LIMIT = 10
         private const val DAILY_CALL_LIMIT = 1
         private const val REJECTION_COOLDOWN_MS = 48L * 60L * 60L * 1000L
         const val MATCH_REJECTED_NOTIFICATION_MESSAGE = "Your match request was declined by the user."
         val MEMBER_ID_REGEX = Regex("^BD[0-9]{6,8}$")
+
+        /**
+         * Returns true only when accountStatus represents an active account.
+         * Missing/blank status defaults to active for legacy compatibility.
+         */
+        internal fun isAccountActive(accountStatus: String?): Boolean {
+            val normalized = accountStatus?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            return normalized.isEmpty() || normalized == "active"
+        }
+
+        /**
+         * Evaluates the trusted Firestore `/users/{uid}` admin role rule.
+         * Requires exact `role == "admin"` and an active account status.
+         */
+        internal fun isTrustedAdminUserRole(role: String?, accountStatus: String?): Boolean {
+            return isAccountActive(accountStatus) && role?.trim() == "admin"
+        }
+
+        /**
+         * Evaluates the preserved server-managed `/admins/{uid}` allowlist rule.
+         */
+        internal fun isTrustedAdminAllowlistEntry(active: Boolean?, role: String?): Boolean {
+            if (active == false) return false
+            val normalizedRole = role?.trim().orEmpty()
+            return normalizedRole.isEmpty() || normalizedRole in ALLOWED_ADMIN_ALLOWLIST_ROLES
+        }
+
+        /**
+         * Evaluates whether an admin direct-contact bypass (message/audio/video without mutual match)
+         * is permitted while strictly preserving self, active-account, and block safeguards.
+         */
+        internal fun canAdminInitiateDirectContact(
+            isVerifiedAdmin: Boolean,
+            senderActive: Boolean,
+            targetActive: Boolean,
+            isBlocked: Boolean,
+            isSelf: Boolean
+        ): Boolean {
+            return isVerifiedAdmin && senderActive && targetActive && !isBlocked && !isSelf
+        }
 
         private val secureRandom = SecureRandom()
 
@@ -188,16 +230,21 @@ class BondlyRepository(
     val currentUid: String
         get() = currentUser?.uid ?: ""
 
-    private fun isCurrentUserPrimaryAdminEmail(): Boolean {
-        val email = currentUser?.email?.trim()?.lowercase(Locale.ROOT) ?: return false
-        return email in PRIMARY_ADMIN_EMAILS
-    }
-
     private fun isCurrentUserAdminCached(): Boolean {
         val uid = currentUid
         if (uid.isEmpty()) return false
-        if (isCurrentUserPrimaryAdminEmail()) return true
         return cachedAdminUid == uid && cachedAdminStatus
+    }
+
+    private suspend fun isBlockedPairServer(uidA: String, uidB: String): Boolean {
+        if (uidA.isBlank() || uidB.isBlank()) return false
+        val b1 = try {
+            firestore.collection("blocks").document("${uidA}_$uidB").get(Source.SERVER).await().exists()
+        } catch (_: Exception) { false }
+        if (b1) return true
+        return try {
+            firestore.collection("blocks").document("${uidB}_$uidA").get(Source.SERVER).await().exists()
+        } catch (_: Exception) { false }
     }
 
     fun observeAuthState(): Flow<FirebaseUser?> = callbackFlow {
@@ -1720,45 +1767,68 @@ class BondlyRepository(
      */
     suspend fun getOrCreateAdminMatch(targetUid: String): Result<Match> {
         val myUid = currentUid
+        val cleanTarget = targetUid.trim()
         if (myUid.isEmpty()) return Result.failure(Exception("Not logged in"))
-        if (!checkIsAdmin(myUid)) return Result.failure(Exception("Unauthorized: Admin communication access required"))
+        if (cleanTarget.isEmpty() || myUid == cleanTarget) {
+            return Result.failure(Exception("Invalid recipient."))
+        }
+        if (!checkIsAdmin(myUid)) {
+            return Result.failure(Exception("Unauthorized: Admin communication access required"))
+        }
 
         return try {
-            val canonicalId = BondlyMatchKeyHelper.canonicalMatchId(myUid, targetUid)
+            val myProfile = getProfile(myUid)
+            if (myProfile != null && !isAccountActive(myProfile.accountStatus)) {
+                return Result.failure(Exception("Your account is currently suspended or inactive."))
+            }
+            val targetProfile = getProfile(cleanTarget)
+                ?: return Result.failure(Exception("Recipient profile is unavailable or no longer active."))
+            if (!isAccountActive(targetProfile.accountStatus)) {
+                return Result.failure(Exception("Cannot contact a suspended or inactive account."))
+            }
+            if (isBlockedPairServer(myUid, cleanTarget)) {
+                return Result.failure(Exception("Communication is unavailable because this user is blocked."))
+            }
+
+            val canonicalId = BondlyMatchKeyHelper.canonicalMatchId(myUid, cleanTarget)
             val canonicalSnap = firestore.collection("matches").document(canonicalId).get(Source.SERVER).await()
             parseMatchSnapshotSafely(canonicalSnap)?.let { return Result.success(it) }
 
+            val adminMatchId = "admin_${myUid}_$cleanTarget"
+            val adminSnap = firestore.collection("matches").document(adminMatchId).get(Source.SERVER).await()
+            parseMatchSnapshotSafely(adminSnap)?.let { return Result.success(it) }
+
+            val reverseAdminSnap = firestore.collection("matches").document("admin_${cleanTarget}_$myUid").get(Source.SERVER).await()
+            parseMatchSnapshotSafely(reverseAdminSnap)?.let { return Result.success(it) }
+
             val q1 = firestore.collection("matches")
                 .whereEqualTo("user1Id", myUid)
-                .whereEqualTo("user2Id", targetUid)
+                .whereEqualTo("user2Id", cleanTarget)
                 .limit(1).get(Source.SERVER).await()
             parseMatchSnapshotSafely(q1.documents.firstOrNull())?.let { return Result.success(it) }
 
             val q2 = firestore.collection("matches")
-                .whereEqualTo("user1Id", targetUid)
+                .whereEqualTo("user1Id", cleanTarget)
                 .whereEqualTo("user2Id", myUid)
                 .limit(1).get(Source.SERVER).await()
             parseMatchSnapshotSafely(q2.documents.firstOrNull())?.let { return Result.success(it) }
 
-            val myProfile = getProfile(myUid) ?: UserProfile(userId = myUid, displayName = "Admin", role = "admin")
-            val targetProfile = getProfile(targetUid) ?: UserProfile(userId = targetUid, displayName = "User")
-            val matchId = "admin_${myUid}_$targetUid"
             val adminMatch = Match(
-                id = matchId,
+                id = adminMatchId,
                 user1Id = myUid,
-                user2Id = targetUid,
-                user1Name = myProfile.displayName.take(80),
-                user2Name = targetProfile.displayName.take(80),
-                user1Photo = (myProfile.profilePhotoUrls.firstOrNull() ?: "").take(1000),
+                user2Id = cleanTarget,
+                user1Name = (myProfile?.displayName ?: "Admin").take(80),
+                user2Name = targetProfile.displayName.ifBlank { "User" }.take(80),
+                user1Photo = (myProfile?.profilePhotoUrls?.firstOrNull() ?: "").take(1000),
                 user2Photo = (targetProfile.profilePhotoUrls.firstOrNull() ?: "").take(1000),
-                users = listOf(myUid, targetUid),
+                users = listOf(myUid, cleanTarget),
                 lastMessage = "Official Admin Communication",
                 lastMessageSenderId = myUid,
                 lastMessageTimestamp = Timestamp.now(),
-                unreadCounts = mapOf(myUid to 0, targetUid to 0),
+                unreadCounts = mapOf(myUid to 0, cleanTarget to 0),
                 createdAt = Timestamp.now()
             )
-            firestore.collection("matches").document(matchId).set(adminMatch).await()
+            firestore.collection("matches").document(adminMatchId).set(adminMatch).await()
             Result.success(adminMatch)
         } catch (e: Exception) {
             Result.failure(e)
@@ -3300,7 +3370,12 @@ class BondlyRepository(
             val usersList = (preMatchSnap.get("users") as? List<*>)?.filterIsInstance<String>()
                 ?.takeIf { it.isNotEmpty() } ?: listOf(u1, u2).filter { it.isNotBlank() }
 
-            if (!isAdmin && myUid !in usersList) {
+            val myProfile = getProfile(myUid)
+            if (myProfile != null && !isAccountActive(myProfile.accountStatus)) {
+                return Result.failure(Exception("Your account is currently suspended or inactive."))
+            }
+
+            if (myUid !in usersList) {
                 return Result.failure(Exception("You are not a participant in this conversation."))
             }
 
@@ -3316,15 +3391,15 @@ class BondlyRepository(
                 }
             }
             val recipientUid = usersList.firstOrNull { it != myUid }.orEmpty()
-            if (!isAdmin && recipientUid.isNotBlank()) {
-                val blocked1 = try {
-                    firestore.collection("blocks").document("${myUid}_$recipientUid").get(Source.SERVER).await().exists()
-                } catch (_: Exception) { false }
-                val blocked2 = try {
-                    firestore.collection("blocks").document("${recipientUid}_$myUid").get(Source.SERVER).await().exists()
-                } catch (_: Exception) { false }
-                if (blocked1 || blocked2) {
+            if (recipientUid.isNotBlank()) {
+                if (isBlockedPairServer(myUid, recipientUid)) {
                     return Result.failure(Exception("Messaging is unavailable because this user is blocked."))
+                }
+                if (isAdmin) {
+                    val recipientProfile = getProfile(recipientUid)
+                    if (recipientProfile == null || !isAccountActive(recipientProfile.accountStatus)) {
+                        return Result.failure(Exception("Cannot send messages to a suspended or inactive account."))
+                    }
                 }
             }
 
@@ -4331,11 +4406,30 @@ class BondlyRepository(
         }
         return try {
             val myUid = currentUid
+            val cleanTargetUid = targetUid.trim()
             if (myUid.isEmpty()) return Result.failure(Exception("Not logged in"))
-            if (myUid == targetUid) return Result.failure(Exception("Cannot call yourself"))
+            if (cleanTargetUid.isEmpty() || myUid == cleanTargetUid) {
+                return Result.failure(Exception("Cannot call yourself"))
+            }
 
-            // Verify mutual match unless admin
-            if (!isMutuallyMatched(targetUid)) {
+            val myProfile = getProfile(myUid)
+            if (myProfile != null && !isAccountActive(myProfile.accountStatus)) {
+                return Result.failure(Exception("Your account is currently suspended or inactive."))
+            }
+
+            val targetProfile = getProfile(cleanTargetUid)
+                ?: return Result.failure(Exception("User profile is unavailable or no longer active."))
+            if (!isAccountActive(targetProfile.accountStatus)) {
+                return Result.failure(Exception("Cannot call a suspended or inactive account."))
+            }
+
+            // Preserve block protections for all callers (including verified admins)
+            if (isBlockedPairServer(myUid, cleanTargetUid)) {
+                return Result.failure(Exception("Calling is unavailable because this user is blocked."))
+            }
+
+            // Verify mutual match unless caller is a verified active Firestore admin
+            if (!isMutuallyMatched(cleanTargetUid)) {
                 return Result.failure(Exception("Calling is only available for mutually confirmed matches"))
             }
 
@@ -4343,21 +4437,19 @@ class BondlyRepository(
             if (isUserBusy(myUid)) {
                 return Result.failure(Exception("You are already on another call"))
             }
-            if (isUserBusy(targetUid)) {
+            if (isUserBusy(cleanTargetUid)) {
                 return Result.failure(Exception("User is currently on another call or unavailable"))
             }
 
-            val myProfile = getProfile(myUid)
-            val targetProfile = getProfile(targetUid)
             val docRef = firestore.collection("calls").document()
             val session = CallSession(
                 callId = docRef.id,
                 callerUid = myUid,
-                receiverUid = targetUid,
+                receiverUid = cleanTargetUid,
                 callerName = myProfile?.displayName ?: "Caller",
                 callerPhotoUrl = myProfile?.effectivePrimaryPhotoUrl ?: "",
-                receiverName = targetProfile?.displayName ?: "Receiver",
-                receiverPhotoUrl = targetProfile?.effectivePrimaryPhotoUrl ?: "",
+                receiverName = targetProfile.displayName.ifBlank { "Receiver" },
+                receiverPhotoUrl = targetProfile.effectivePrimaryPhotoUrl,
                 channelName = "bondly_${docRef.id}",
                 callType = if (isVideo) "video" else "voice",
                 status = "ringing",
@@ -4371,7 +4463,7 @@ class BondlyRepository(
 
             // Create notification for receiver (idempotent per callId)
             createNotification(
-                targetUid = targetUid,
+                targetUid = cleanTargetUid,
                 title = if (isVideo) "Incoming Video Call" else "Incoming Voice Call",
                 message = "${myProfile?.displayName ?: "Someone"} is calling you...",
                 type = if (isVideo) "video_call" else "voice_call",
@@ -5033,47 +5125,55 @@ class BondlyRepository(
     // =========================================================================
 
     /**
-     * Verifies trusted administrator privileges using ONLY trusted sources:
-     * 1. Verified primary admin email on the signed-in Firebase Auth token
-     * 2. Firebase Auth custom claims (`role == "admin"` or `admin == true`)
-     * 3. Server-side `verifyAdminAccess` Cloud Function (which checks `/admins/{uid}` allowlist)
-     * NEVER trusts client-writable `users/{uid}.role` for security authorization.
+     * Verifies trusted administrator privileges strictly from live Firestore data (`Source.SERVER`):
+     * 1. `/users/{uid}` where `role == "admin"` AND `accountStatus` is active.
+     * 2. Preserved server-managed `/admins/{uid}` allowlist (`active != false` and valid role)
+     *    while the user's account remains active.
+     * NEVER grants admin based on email addresses, hardcoded IDs, local preferences,
+     * cached UI state, or client-side claims.
      */
     suspend fun checkIsAdmin(uid: String = currentUid): Boolean {
         if (uid.isEmpty()) return false
         val activeUser = currentUser ?: return false
         if (uid != activeUser.uid) return false
-
-        if (isCurrentUserPrimaryAdminEmail()) {
-            cachedAdminUid = uid
-            cachedAdminStatus = true
-            return true
+        if (!NetworkConnectivityManager.isConnected()) {
+            return false
         }
 
-        // Check Firebase Auth ID Token custom claims
         try {
-            val tokenResult = activeUser.getIdToken(false).await()
-            val claims = tokenResult.claims
-            val hasAdminClaim = claims["role"] == "admin" || claims["admin"] == true
-            if (hasAdminClaim) {
-                cachedAdminUid = uid
-                cachedAdminStatus = true
-                return true
+            val userSnap = firestore.collection("users").document(uid).get(Source.SERVER).await()
+            if (userSnap.exists()) {
+                val accountStatus = userSnap.getString("accountStatus")
+                if (!isAccountActive(accountStatus)) {
+                    cachedAdminUid = uid
+                    cachedAdminStatus = false
+                    return false
+                }
+                val role = userSnap.getString("role")
+                if (isTrustedAdminUserRole(role, accountStatus)) {
+                    cachedAdminUid = uid
+                    cachedAdminStatus = true
+                    return true
+                }
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "checkIsAdmin(users/$uid) note: ${e.message}")
+        }
 
-        // Verify via server-managed /admins/{uid} allowlist through Cloud Function
-        if (NetworkConnectivityManager.isConnected()) {
-            try {
-                val res = functions.getHttpsCallable("verifyAdminAccess").call().await()
-                val data = res.getData() as? Map<*, *>
-                val ok = data?.get("isAdmin") as? Boolean ?: false
-                cachedAdminUid = uid
-                cachedAdminStatus = ok
-                return ok
-            } catch (e: Exception) {
-                Log.w("BondlyRepo", "verifyAdminAccess callable note: ${e.message}")
+        // Preserved server/console-managed /admins/{uid} allowlist check
+        try {
+            val adminSnap = firestore.collection("admins").document(uid).get(Source.SERVER).await()
+            if (adminSnap.exists()) {
+                val active = adminSnap.getBoolean("active")
+                val role = adminSnap.getString("role")
+                if (isTrustedAdminAllowlistEntry(active, role)) {
+                    cachedAdminUid = uid
+                    cachedAdminStatus = true
+                    return true
+                }
             }
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "checkIsAdmin(admins/$uid) note: ${e.message}")
         }
 
         cachedAdminUid = uid

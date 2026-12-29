@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.PersonSearch
 import androidx.compose.material.icons.outlined.Schedule
@@ -42,7 +43,9 @@ fun DiscoverScreen(
     onNavigateToSearchById: () -> Unit,
     onNavigateToProfileDetails: (String) -> Unit,
     onNavigateToChat: (String) -> Unit,
-    onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit
+    onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit,
+    isCurrentAdmin: Boolean = false,
+    onAdminDirectMessage: ((String) -> Unit)? = null
 ) {
     val palette = BondlyTheme.colors
     val coroutineScope = rememberCoroutineScope()
@@ -301,18 +304,20 @@ fun DiscoverScreen(
             } else {
                 val currentCandidate = candidates.first()
 
-                Box(
+                Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .widthIn(max = 520.dp)
                         .align(Alignment.CenterHorizontally),
-                    contentAlignment = Alignment.Center
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     ProfileCard(
                         profile = currentCandidate,
                         isProcessing = isSwiping,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
                         onLike = {
                             if (!isSwiping) {
                                 isSwiping = true
@@ -389,6 +394,74 @@ fun DiscoverScreen(
                             onNavigateToProfileDetails(currentCandidate.userId)
                         }
                     )
+
+                    if (isCurrentAdmin) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("discover_admin_actions_bar"),
+                            shape = RoundedCornerShape(16.dp),
+                            color = palette.card,
+                            border = BorderStroke(1.dp, BondlyGold.copy(alpha = 0.5f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Admin Direct",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = BondlyGold,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    IconButton(
+                                        onClick = { onAdminDirectMessage?.invoke(currentCandidate.userId) },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("discover_admin_message_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Chat,
+                                            contentDescription = "Direct message member",
+                                            tint = palette.brandPrimary
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            onStartCall(currentCandidate.userId, currentCandidate.displayName, false)
+                                        },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("discover_admin_voice_call_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Call,
+                                            contentDescription = "Direct voice call",
+                                            tint = OnlineGreen
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            onStartCall(currentCandidate.userId, currentCandidate.displayName, true)
+                                        },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("discover_admin_video_call_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Videocam,
+                                            contentDescription = "Direct video call",
+                                            tint = SuperLikeBlue
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
