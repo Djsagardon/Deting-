@@ -118,6 +118,30 @@ class BondlyRepository(
             return isVerifiedAdmin && senderActive && targetActive && !isBlocked && !isSelf
         }
 
+        /**
+         * Computes the updated fcmTokens list on token rotation:
+         * removes the previous token for THIS device (when different from the new token),
+         * preserves all tokens belonging to other devices, deduplicates, and caps at [maxTokens].
+         */
+        internal fun computeRotatedTokens(
+            existingTokens: List<String>,
+            newToken: String,
+            previousDeviceToken: String?,
+            maxTokens: Int = 20
+        ): List<String> {
+            val cleanNew = newToken.trim()
+            val cleanPrev = previousDeviceToken?.trim().orEmpty()
+            val preserved = existingTokens
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it != cleanNew && (cleanPrev.isEmpty() || it != cleanPrev) }
+                .distinct()
+            return if (cleanNew.isEmpty()) {
+                preserved.takeLast(maxTokens)
+            } else {
+                (preserved + cleanNew).takeLast(maxTokens)
+            }
+        }
+
         private val secureRandom = SecureRandom()
 
         /**
@@ -2546,7 +2570,8 @@ class BondlyRepository(
                     type = "match_accepted",
                     targetId = matchId,
                     senderName = myProfile.displayName,
-                    senderPhotoUrl = myProfile.profilePhotoUrls.firstOrNull() ?: ""
+                    senderPhotoUrl = myProfile.profilePhotoUrls.firstOrNull() ?: "",
+                    senderId = myUid
                 )
                 createNotification(
                     targetUid = myUid,
@@ -2555,7 +2580,8 @@ class BondlyRepository(
                     type = "match_accepted",
                     targetId = matchId,
                     senderName = targetProfile.displayName,
-                    senderPhotoUrl = targetProfile.profilePhotoUrls.firstOrNull() ?: ""
+                    senderPhotoUrl = targetProfile.profilePhotoUrls.firstOrNull() ?: "",
+                    senderId = targetUid
                 )
                 Result.success(true)
             } else {
@@ -2897,7 +2923,8 @@ class BondlyRepository(
                 type = "match_accepted",
                 targetId = canonicalMatchId,
                 senderName = myDisplayName,
-                senderPhotoUrl = myPhotoUrl
+                senderPhotoUrl = myPhotoUrl,
+                senderId = myUid
             )
             createNotification(
                 targetUid = myUid,
@@ -2906,7 +2933,8 @@ class BondlyRepository(
                 type = "match_accepted",
                 targetId = canonicalMatchId,
                 senderName = senderDisplayName,
-                senderPhotoUrl = senderPhotoUrl
+                senderPhotoUrl = senderPhotoUrl,
+                senderId = senderUid
             )
 
             Result.success(match)
@@ -3684,7 +3712,8 @@ class BondlyRepository(
                 type = "safety",
                 targetId = cleanMatchId,
                 senderName = "Mini Match Safety",
-                customId = "safety_warn_$reportId"
+                customId = "safety_warn_$reportId",
+                senderId = "system"
             )
         } catch (e: Exception) {
             Log.w("BondlyRepo", "Non-fatal safety warning notification failed: ${e.message}")
@@ -3942,7 +3971,8 @@ class BondlyRepository(
         senderPhotoUrl: String = "",
         actionStatus: String? = null,
         throwOnFailure: Boolean = false,
-        customId: String = ""
+        customId: String = "",
+        senderId: String = currentUid
     ): String {
         if (!NetworkConnectivityManager.isConnected()) {
             if (throwOnFailure) throw NoInternetException("No internet connection.")
@@ -3982,6 +4012,10 @@ class BondlyRepository(
                 "neverExpires" to isPermanentMatch,
                 "createdAt" to FieldValue.serverTimestamp()
             )
+            val resolvedSenderId = senderId.trim()
+            if (resolvedSenderId.isNotEmpty()) {
+                payload["senderId"] = resolvedSenderId
+            }
             if (resolvedActionStatus != null) {
                 payload["actionStatus"] = resolvedActionStatus
             }
@@ -4053,7 +4087,12 @@ class BondlyRepository(
                     null
                 }
             }.filter { item ->
-                !NotificationExpirationPolicy.isExpired(item) && !item.isDelivered && !item.read
+                !NotificationExpirationPolicy.isExpired(item) &&
+                    !com.example.util.ForegroundNotificationPolicy.shouldSuppressTrayNotification(
+                        alreadyDisplayedOrDelivered = item.isDelivered || item.read,
+                        pushDispatched = item.pushDispatched,
+                        deliveryStatus = item.deliveryStatus
+                    )
             }.sortedBy { it.createdAt?.toDate()?.time ?: 0L }
         } catch (e: Exception) {
             Log.w("BondlyRepo", "syncUndeliveredNotificationsOnReconnect note: ${e.message}")
@@ -4100,8 +4139,11 @@ class BondlyRepository(
 
                         val notifId = safeNotif.id.ifBlank { change.document.id }
                         if (!NotificationExpirationPolicy.isExpired(safeNotif) &&
-                            !safeNotif.isDelivered &&
-                            !safeNotif.read &&
+                            !com.example.util.ForegroundNotificationPolicy.shouldSuppressTrayNotification(
+                                alreadyDisplayedOrDelivered = safeNotif.isDelivered || safeNotif.read,
+                                pushDispatched = safeNotif.pushDispatched,
+                                deliveryStatus = safeNotif.deliveryStatus
+                            ) &&
                             dispatchedNotificationIds.add(notifId)
                         ) {
                             trySend(safeNotif.copy(id = notifId))
@@ -4579,7 +4621,8 @@ class BondlyRepository(
                             targetId = callId,
                             senderName = callerName,
                             senderPhotoUrl = session.callerPhotoUrl,
-                            customId = "missed_call_$callId"
+                            customId = "missed_call_$callId",
+                            senderId = session.callerUid
                         )
                     }
                 } catch (notifErr: Exception) {
@@ -4987,8 +5030,9 @@ class BondlyRepository(
     // 9. FCM TOKEN MANAGEMENT
     // =========================================================================
 
-    suspend fun registerFcmToken(token: String): Boolean {
+    suspend fun registerFcmToken(token: String, previousDeviceToken: String? = null): Boolean {
         val cleanToken = token.trim()
+        val cleanPrev = previousDeviceToken?.trim().orEmpty()
         val uid = currentUid
         if (uid.isEmpty() || cleanToken.isEmpty()) return false
         if (!NetworkConnectivityManager.isConnected()) return false
@@ -4998,19 +5042,22 @@ class BondlyRepository(
             val privateRef = userRef.collection("private").document("account")
 
             // Keep fcmTokens bounded to 20 entries so Firestore rules (max 20) never reject writes.
+            // Remove only the previous token belonging to THIS device so other devices stay active.
             var userSaved = false
             var privateSaved = false
 
             try {
-                val boundedUserTokens = readBoundedTokens(userRef, cleanToken)
-                val userPayload = mapOf(
-                    "userId" to uid,
-                    "fcmTokens" to (boundedUserTokens ?: listOf(cleanToken)),
-                    "fcmTokenUpdatedAt" to nowTs,
-                    "lastActiveAt" to nowTs
-                )
+                val boundedUserTokens = readBoundedTokens(userRef, cleanToken, cleanPrev)
                 if (boundedUserTokens != null) {
-                    userRef.set(userPayload, SetOptions.merge()).await()
+                    userRef.set(
+                        mapOf(
+                            "userId" to uid,
+                            "fcmTokens" to boundedUserTokens,
+                            "fcmTokenUpdatedAt" to nowTs,
+                            "lastActiveAt" to nowTs
+                        ),
+                        SetOptions.merge()
+                    ).await()
                 } else {
                     userRef.set(
                         mapOf(
@@ -5021,6 +5068,11 @@ class BondlyRepository(
                         ),
                         SetOptions.merge()
                     ).await()
+                    if (cleanPrev.isNotEmpty() && cleanPrev != cleanToken) {
+                        runCatching {
+                            userRef.update("fcmTokens", FieldValue.arrayRemove(cleanPrev)).await()
+                        }
+                    }
                 }
                 userSaved = true
             } catch (userErr: Exception) {
@@ -5028,7 +5080,7 @@ class BondlyRepository(
             }
 
             try {
-                val boundedPrivateTokens = readBoundedTokens(privateRef, cleanToken)
+                val boundedPrivateTokens = readBoundedTokens(privateRef, cleanToken, cleanPrev)
                 privateRef.set(
                     mapOf(
                         "userId" to uid,
@@ -5037,13 +5089,21 @@ class BondlyRepository(
                     ),
                     SetOptions.merge()
                 ).await()
+                if (boundedPrivateTokens == null && cleanPrev.isNotEmpty() && cleanPrev != cleanToken) {
+                    runCatching {
+                        privateRef.update("fcmTokens", FieldValue.arrayRemove(cleanPrev)).await()
+                    }
+                }
                 privateSaved = true
             } catch (privErr: Exception) {
                 Log.w("BondlyRepo", "registerFcmToken private doc failed: ${privErr.message}")
             }
 
             if (userSaved || privateSaved) {
-                Log.i("BondlyRepo", "registerFcmToken synced (primary=$userSaved, private=$privateSaved, length=${cleanToken.length})")
+                Log.i(
+                    "BondlyRepo",
+                    "registerFcmToken synced (primary=$userSaved, private=$privateSaved, rotated=${cleanPrev.isNotEmpty() && cleanPrev != cleanToken}, length=${cleanToken.length})"
+                )
             }
             // Return true only when BOTH succeeded so callers retry cleanly on partial writes.
             userSaved && privateSaved
@@ -5055,7 +5115,8 @@ class BondlyRepository(
 
     private suspend fun readBoundedTokens(
         docRef: com.google.firebase.firestore.DocumentReference,
-        cleanToken: String
+        cleanToken: String,
+        previousDeviceToken: String? = null
     ): List<String>? {
         val sources = listOf(Source.SERVER, Source.DEFAULT)
         for (source in sources) {
@@ -5063,11 +5124,13 @@ class BondlyRepository(
                 val snap = docRef.get(source).await()
                 val existing = (snap.get("fcmTokens") as? List<*>)
                     ?.mapNotNull { it as? String }
-                    ?.map { it.trim() }
-                    ?.filter { it.isNotEmpty() && it != cleanToken }
-                    ?.distinct()
                     .orEmpty()
-                return (existing + cleanToken).takeLast(20)
+                return computeRotatedTokens(
+                    existingTokens = existing,
+                    newToken = cleanToken,
+                    previousDeviceToken = previousDeviceToken,
+                    maxTokens = 20
+                )
             } catch (_: Exception) {
                 // Try fallback source before using arrayUnion
             }
@@ -5075,21 +5138,25 @@ class BondlyRepository(
         return null
     }
 
-    suspend fun unregisterCurrentFcmToken(tokenOverride: String = "") {
+    suspend fun unregisterCurrentFcmToken(tokenOverride: String = "", fallbackToken: String = "") {
         val uid = currentUid
         if (uid.isEmpty() || !NetworkConnectivityManager.isConnected()) return
         try {
-            val token = tokenOverride.trim().ifBlank {
+            val liveToken = tokenOverride.trim().ifBlank {
                 withTimeoutOrNull(1_500L) {
                     FirebaseMessaging.getInstance().token.await()
                 }?.trim().orEmpty()
             }
-            if (token.isEmpty()) return
+            val tokensToRemove = listOf(liveToken, fallbackToken.trim())
+                .filter { it.isNotEmpty() }
+                .distinct()
+            if (tokensToRemove.isEmpty()) return
             val nowTs = Timestamp.now()
+            val removeArg = tokensToRemove.toTypedArray()
             try {
                 firestore.collection("users").document(uid).update(
                     mapOf(
-                        "fcmTokens" to FieldValue.arrayRemove(token),
+                        "fcmTokens" to FieldValue.arrayRemove(*removeArg),
                         "isOnline" to false,
                         "appState" to "background",
                         "activeChatMatchId" to "",
@@ -5102,7 +5169,7 @@ class BondlyRepository(
                     .collection("private").document("account")
                     .update(
                         mapOf(
-                            "fcmTokens" to FieldValue.arrayRemove(token),
+                            "fcmTokens" to FieldValue.arrayRemove(*removeArg),
                             "updatedAt" to nowTs
                         )
                     ).await()
@@ -5483,7 +5550,8 @@ class BondlyRepository(
                 type = "admin_announcement",
                 targetId = "admin_announcement",
                 senderName = "Mini Match Official",
-                senderPhotoUrl = ""
+                senderPhotoUrl = "",
+                senderId = if (targetUid == currentUid) "system" else currentUid
             )
 
             if (notifId.isEmpty()) {

@@ -36,6 +36,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
         private const val TAG = "BondlyFCMService"
         private const val PREFS_NAME = "bondly_fcm_prefs"
         private const val KEY_PENDING_TOKEN = "pending_fcm_token"
+        private const val KEY_LAST_SYNCED_TOKEN_PREFIX = "last_synced_fcm_token_"
         private const val WORKER_TIMEOUT_MS = 8_000L
 
         const val CHANNEL_CALLS = BondlyNotificationManager.CHANNEL_CALLS
@@ -69,6 +70,37 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                 .remove(KEY_PENDING_TOKEN)
                 .apply()
         }
+
+        fun saveLastSyncedToken(context: Context, uid: String, token: String) {
+            val cleanUid = uid.trim()
+            val cleanToken = token.trim()
+            if (cleanUid.isEmpty() || cleanToken.isEmpty()) return
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString("$KEY_LAST_SYNCED_TOKEN_PREFIX$cleanUid", cleanToken)
+                .apply()
+        }
+
+        fun getLastSyncedToken(context: Context, uid: String): String? {
+            val cleanUid = uid.trim()
+            if (cleanUid.isEmpty()) return null
+            return context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString("$KEY_LAST_SYNCED_TOKEN_PREFIX$cleanUid", null)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }
+
+        fun clearLastSyncedToken(context: Context, uid: String) {
+            val cleanUid = uid.trim()
+            if (cleanUid.isEmpty()) return
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove("$KEY_LAST_SYNCED_TOKEN_PREFIX$cleanUid")
+                .apply()
+        }
     }
 
     override fun onNewToken(token: String) {
@@ -81,14 +113,23 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
         savePendingToken(applicationContext, cleanToken)
 
         val firebaseReady = ensureFirebaseReady()
-        val hasSignedInUser = firebaseReady && runCatching { Firebase.auth.currentUser != null }.getOrDefault(false)
+        val signedInUid = if (firebaseReady) {
+            runCatching { Firebase.auth.currentUser?.uid.orEmpty() }.getOrDefault("")
+        } else {
+            ""
+        }
+        val hasSignedInUser = signedInUid.isNotEmpty()
         Log.i(TAG, "onNewToken received (length=${cleanToken.length}, signedIn=$hasSignedInUser)")
         if (hasSignedInUser) {
+            val previousToken = getLastSyncedToken(applicationContext, signedInUid)
             // Execute synchronously on FCM worker thread so the OS doesn't freeze/kill before write finishes
             val synced = try {
                 runBlocking {
                     withTimeoutOrNull(WORKER_TIMEOUT_MS) {
-                        repository.registerFcmToken(cleanToken)
+                        repository.registerFcmToken(
+                            token = cleanToken,
+                            previousDeviceToken = previousToken
+                        )
                     } ?: false
                 }
             } catch (e: Exception) {
@@ -96,6 +137,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                 false
             }
             if (synced) {
+                saveLastSyncedToken(applicationContext, signedInUid, cleanToken)
                 clearPendingToken(applicationContext)
                 Log.i(TAG, "onNewToken synced to Firestore successfully.")
             } else {

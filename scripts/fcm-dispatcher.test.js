@@ -162,3 +162,120 @@ test("extractFcmMessageId and classifyDispatchStatus distinguish acceptance, fai
     "idle_no_pending_notifications"
   );
 });
+
+test("isCallNotificationFresh enforces CALL_MAX_AGE_MS and rejects missing timestamps", () => {
+  const now = 1_750_000_000_000;
+  assert.strictEqual(dispatcher.isCallNotificationFresh(now - 5_000, now), true);
+  assert.strictEqual(dispatcher.isCallNotificationFresh(now - dispatcher.CALL_MAX_AGE_MS, now), true);
+  assert.strictEqual(dispatcher.isCallNotificationFresh(now - dispatcher.CALL_MAX_AGE_MS - 1, now), false);
+  assert.strictEqual(dispatcher.isCallNotificationFresh(undefined, now), false);
+  assert.strictEqual(dispatcher.isCallNotificationFresh(0, now), false);
+  assert.strictEqual(dispatcher.isCallNotificationFresh(NaN, now), false);
+});
+
+test("shouldDispatchNotificationDoc enforces CALL_MAX_AGE_MS, ringing call status, callPushDispatched, and deduplication for calls", () => {
+  const now = 1_750_000_000_000;
+  const freshCallNotif = {
+    id: "call_c1",
+    data: { type: "voice_call", targetId: "c1", createdAt: now - 10_000, read: false },
+  };
+  const staleCallNotif = {
+    id: "call_c2",
+    data: { type: "video_call", targetId: "c2", createdAt: now - 70_000, read: false },
+  };
+  const ringingCallDoc = {
+    id: "c1",
+    data: { status: "ringing", callPushDispatched: false, createdAt: now - 10_000, callerUid: "uA", receiverUid: "uB" },
+  };
+
+  // Fresh call notification with active ringing call doc -> ALLOWED
+  assert.strictEqual(
+    dispatcher.shouldDispatchNotificationDoc("uB", freshCallNotif, now, {
+      callDoc: ringingCallDoc,
+      alreadyDispatchedCallIds: new Set(),
+    }),
+    true
+  );
+
+  // Stale call notification (> 65s) -> DENIED
+  assert.strictEqual(
+    dispatcher.shouldDispatchNotificationDoc("uB", staleCallNotif, now, {
+      callDoc: { id: "c2", data: { status: "ringing", createdAt: now - 10_000 } },
+      alreadyDispatchedCallIds: new Set(),
+    }),
+    false
+  );
+
+  // Matching call doc is no longer ringing (missed/ended/rejected/active) -> DENIED
+  assert.strictEqual(
+    dispatcher.shouldDispatchNotificationDoc("uB", freshCallNotif, now, {
+      callDoc: { ...ringingCallDoc, data: { ...ringingCallDoc.data, status: "ended" } },
+      alreadyDispatchedCallIds: new Set(),
+    }),
+    false
+  );
+
+  // Missing matching call doc -> DENIED
+  assert.strictEqual(
+    dispatcher.shouldDispatchNotificationDoc("uB", freshCallNotif, now, {
+      callDoc: null,
+      alreadyDispatchedCallIds: new Set(),
+    }),
+    false
+  );
+
+  // Matching call doc already has callPushDispatched === true -> DENIED
+  assert.strictEqual(
+    dispatcher.shouldDispatchNotificationDoc("uB", freshCallNotif, now, {
+      callDoc: { ...ringingCallDoc, data: { ...ringingCallDoc.data, callPushDispatched: true } },
+      alreadyDispatchedCallIds: new Set(),
+    }),
+    false
+  );
+
+  // Call already dispatched in current run via either path -> DENIED
+  assert.strictEqual(
+    dispatcher.shouldDispatchNotificationDoc("uB", freshCallNotif, now, {
+      callDoc: ringingCallDoc,
+      alreadyDispatchedCallIds: new Set(["c1"]),
+    }),
+    false
+  );
+
+  // Non-call notification missing createdAt is still allowed
+  assert.strictEqual(
+    dispatcher.shouldDispatchNotificationDoc("uB", { id: "m1", data: { type: "chat", read: false } }, now),
+    true
+  );
+});
+
+test("shouldDispatchCallDoc prevents stale, non-ringing, self, and duplicate ringing call dispatch", () => {
+  const now = 1_750_000_000_000;
+  const freshRinging = {
+    id: "c10",
+    data: { status: "ringing", callerUid: "u1", receiverUid: "u2", createdAt: now - 5_000, callPushDispatched: false },
+  };
+  assert.strictEqual(dispatcher.shouldDispatchCallDoc(freshRinging, now, new Set()), true);
+  assert.strictEqual(dispatcher.shouldDispatchCallDoc(freshRinging, now, new Set(["c10"])), false);
+  assert.strictEqual(
+    dispatcher.shouldDispatchCallDoc({ ...freshRinging, data: { ...freshRinging.data, callPushDispatched: true } }, now, new Set()),
+    false
+  );
+  assert.strictEqual(
+    dispatcher.shouldDispatchCallDoc({ ...freshRinging, data: { ...freshRinging.data, status: "missed" } }, now, new Set()),
+    false
+  );
+  assert.strictEqual(
+    dispatcher.shouldDispatchCallDoc({ ...freshRinging, data: { ...freshRinging.data, createdAt: now - 80_000 } }, now, new Set()),
+    false
+  );
+  assert.strictEqual(
+    dispatcher.shouldDispatchCallDoc({ ...freshRinging, data: { ...freshRinging.data, createdAt: undefined } }, now, new Set()),
+    false
+  );
+  assert.strictEqual(
+    dispatcher.shouldDispatchCallDoc({ ...freshRinging, data: { ...freshRinging.data, receiverUid: "u1" } }, now, new Set()),
+    false
+  );
+});
+

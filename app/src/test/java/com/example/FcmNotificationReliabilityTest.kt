@@ -1,0 +1,115 @@
+package com.example
+
+import com.example.data.model.NotificationParser
+import com.example.data.repository.BondlyRepository
+import com.example.util.ForegroundNotificationPolicy
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Unit tests for FCM token rotation, duplicate tray suppression after FCM dispatch,
+ * and notification parsing preserving unread inbox history.
+ */
+class FcmNotificationReliabilityTest {
+
+    @Test
+    fun computeRotatedTokens_removesOnlyPreviousDeviceTokenAndPreservesOtherDevices() {
+        val result = BondlyRepository.computeRotatedTokens(
+            existingTokens = listOf("other_phone", "old_this_device", "tablet_token"),
+            newToken = "new_this_device",
+            previousDeviceToken = "old_this_device"
+        )
+        assertEquals(listOf("other_phone", "tablet_token", "new_this_device"), result)
+    }
+
+    @Test
+    fun computeRotatedTokens_preservesTokenWhenPreviousEqualsNewAndDeduplicates() {
+        val result = BondlyRepository.computeRotatedTokens(
+            existingTokens = listOf("other_phone", " tok_same ", "tok_same"),
+            newToken = "tok_same",
+            previousDeviceToken = "tok_same"
+        )
+        assertEquals(listOf("other_phone", "tok_same"), result)
+    }
+
+    @Test
+    fun computeRotatedTokens_handlesNullPreviousAndEnforcesMax20Cap() {
+        val manyTokens = (1..22).map { "tok_$it" }
+        val result = BondlyRepository.computeRotatedTokens(
+            existingTokens = manyTokens,
+            newToken = "tok_new",
+            previousDeviceToken = null,
+            maxTokens = 20
+        )
+        assertEquals(20, result.size)
+        assertEquals("tok_new", result.last())
+        assertTrue(result.contains("tok_22"))
+        assertFalse(result.contains("tok_1"))
+    }
+
+    @Test
+    fun shouldSuppressTrayNotification_blocksDuplicateAfterFcmDispatchOrDelivery() {
+        assertTrue(
+            ForegroundNotificationPolicy.shouldSuppressTrayNotification(
+                alreadyDisplayedOrDelivered = false,
+                pushDispatched = true,
+                deliveryStatus = "saved"
+            )
+        )
+        assertTrue(
+            ForegroundNotificationPolicy.shouldSuppressTrayNotification(
+                alreadyDisplayedOrDelivered = false,
+                pushDispatched = false,
+                deliveryStatus = "queued"
+            )
+        )
+        assertTrue(
+            ForegroundNotificationPolicy.shouldSuppressTrayNotification(
+                alreadyDisplayedOrDelivered = false,
+                pushDispatched = false,
+                deliveryStatus = "QUEUED"
+            )
+        )
+        assertTrue(
+            ForegroundNotificationPolicy.shouldSuppressTrayNotification(
+                alreadyDisplayedOrDelivered = true,
+                pushDispatched = false,
+                deliveryStatus = "saved"
+            )
+        )
+        assertFalse(
+            ForegroundNotificationPolicy.shouldSuppressTrayNotification(
+                alreadyDisplayedOrDelivered = false,
+                pushDispatched = false,
+                deliveryStatus = "saved"
+            )
+        )
+    }
+
+    @Test
+    fun notificationParser_preservesUnreadInboxStateWhenFcmAlreadyDispatched() {
+        val parsed = NotificationParser.fromMap(
+            docId = "chat_msg_1",
+            raw = mapOf(
+                "userId" to "uid_target",
+                "title" to "Aarav",
+                "message" to "Hello!",
+                "type" to "chat",
+                "targetId" to "match_1",
+                "senderId" to "uid_sender",
+                "read" to false,
+                "delivered" to false,
+                "pushDispatched" to true,
+                "deliveryStatus" to "queued"
+            )
+        )
+        assertEquals("chat_msg_1", parsed.id)
+        assertEquals("match_1", parsed.targetId)
+        assertFalse(parsed.read)
+        assertFalse(parsed.delivered)
+        assertTrue(parsed.pushDispatched)
+        assertEquals("queued", parsed.deliveryStatus)
+    }
+}

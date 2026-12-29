@@ -41,6 +41,7 @@ object NotificationParser {
         val delivered = coerceBooleanNullable(raw["delivered"])
             ?: coerceBooleanNullable(raw["isDelivered"])
             ?: (deliveryStatus == "delivered" || deliveryStatus == "read" || read)
+        val pushDispatched = coerceBooleanNullable(raw["pushDispatched"]) ?: false
 
         val neverExpires = coerceBooleanNullable(raw["neverExpires"])
             ?: (type.equals("match", ignoreCase = true) || type.equals("match_accepted", ignoreCase = true))
@@ -63,6 +64,7 @@ object NotificationParser {
             actionStatus = actionStatus,
             read = read,
             delivered = delivered,
+            pushDispatched = pushDispatched,
             deliveryStatus = deliveryStatus,
             neverExpires = neverExpires,
             expiresAt = expiresAt,

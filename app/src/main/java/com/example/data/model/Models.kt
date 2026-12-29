@@ -307,6 +307,7 @@ data class NotificationItem(
     val actionStatus: String = "", // "", "pending", "accepted", "rejected"
     val read: Boolean = false,
     val delivered: Boolean = false,
+    val pushDispatched: Boolean = false,
     val deliveryStatus: String = "saved", // "saved", "queued", "delivered", "read"
     val neverExpires: Boolean = false,
     val expiresAt: Timestamp? = null,

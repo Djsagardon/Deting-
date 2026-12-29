@@ -125,7 +125,28 @@ function toFirestoreValue(val) {
   return { stringValue: String(val) };
 }
 
-function shouldDispatchNotificationDoc(recipientUid, notifDoc, nowMs = Date.now()) {
+function isCallNotificationFresh(createdAtMs, nowMs = Date.now(), maxAgeMs = CALL_MAX_AGE_MS) {
+  if (typeof createdAtMs !== "number" || !Number.isFinite(createdAtMs) || createdAtMs <= 0) {
+    return false;
+  }
+  const ageMs = nowMs - createdAtMs;
+  return ageMs <= maxAgeMs;
+}
+
+function shouldDispatchCallDoc(callDoc, nowMs = Date.now(), alreadyDispatchedCallIds = new Set()) {
+  if (!callDoc || !callDoc.data) return false;
+  if (alreadyDispatchedCallIds.has(callDoc.id)) return false;
+  const d = callDoc.data;
+  if (String(d.status || "").trim().toLowerCase() !== "ringing") return false;
+  if (d.callPushDispatched === true) return false;
+  if (!isCallNotificationFresh(d.createdAt, nowMs)) return false;
+  const receiverUid = String(d.receiverUid || "").trim();
+  const callerUid = String(d.callerUid || "").trim();
+  if (!receiverUid || receiverUid === callerUid) return false;
+  return true;
+}
+
+function shouldDispatchNotificationDoc(recipientUid, notifDoc, nowMs = Date.now(), callContext = null) {
   if (!notifDoc || !notifDoc.data) return false;
   const d = notifDoc.data;
   if (d.pushDispatched === true) return false;
@@ -138,6 +159,26 @@ function shouldDispatchNotificationDoc(recipientUid, notifDoc, nowMs = Date.now(
   if (d.senderId && String(d.senderId).trim() === recipientUid) return false;
   if (normType === "match_request" && String(d.targetId || "").trim() === recipientUid) {
     return false;
+  }
+  if (isCallNotificationType(normType)) {
+    const callId = String(d.callId || d.targetId || "").trim();
+    if (!callId) return false;
+    const notifCreatedAt = typeof d.createdAt === "number" ? d.createdAt : undefined;
+    if (notifCreatedAt !== undefined && !isCallNotificationFresh(notifCreatedAt, nowMs)) {
+      return false;
+    }
+    if (callContext) {
+      if (callContext.alreadyDispatchedCallIds && callContext.alreadyDispatchedCallIds.has(callId)) {
+        return false;
+      }
+      const callDoc = callContext.callDoc;
+      if (!callDoc || !callDoc.data) return false;
+      if (String(callDoc.data.status || "").trim().toLowerCase() !== "ringing") return false;
+      if (callDoc.data.callPushDispatched === true) return false;
+      if (!isCallNotificationFresh(callDoc.data.createdAt, nowMs)) return false;
+    } else if (!isCallNotificationFresh(notifCreatedAt, nowMs)) {
+      return false;
+    }
   }
   return true;
 }
@@ -493,6 +534,18 @@ async function queryUnreadNotifications(accessToken, projectId, uid) {
   }
 }
 
+async function fetchCallDocById(accessToken, projectId, callId) {
+  const cleanId = String(callId || "").trim();
+  if (!cleanId) return null;
+  const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/calls/${encodeURIComponent(cleanId)}`;
+  try {
+    const rawDoc = await firestoreRequest(accessToken, url, { method: "GET" });
+    return parseFirestoreDoc(rawDoc);
+  } catch (_) {
+    return null;
+  }
+}
+
 async function queryRingingCalls(accessToken, projectId) {
   const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents:runQuery`;
   const rows = await firestoreRequest(accessToken, url, {
@@ -592,12 +645,24 @@ async function runOnce() {
   const nowMs = Date.now();
   const users = await listActiveUsers(accessToken, DEFAULT_PROJECT_ID);
   const userTokensMap = new Map();
+  const callDocCache = new Map();
+  const dispatchedCallIds = new Set();
+
+  const getCachedCallDoc = async (callId) => {
+    const cleanId = String(callId || "").trim();
+    if (!cleanId) return null;
+    if (callDocCache.has(cleanId)) return callDocCache.get(cleanId);
+    const fetched = await fetchCallDocById(accessToken, DEFAULT_PROJECT_ID, cleanId);
+    callDocCache.set(cleanId, fetched);
+    return fetched;
+  };
 
   let notifAccepted = 0;
   let notifFailed = 0;
   let notifRetriedLater = 0;
   let callsAccepted = 0;
   let callsFailed = 0;
+  let staleCallsSkipped = 0;
   let tokensPruned = 0;
   const acceptedSampleMessageIds = [];
   const errorBreakdown = {};
@@ -613,12 +678,43 @@ async function runOnce() {
     userTokensMap.set(userDoc.id, tokens);
 
     const unread = await queryUnreadNotifications(accessToken, DEFAULT_PROJECT_ID, userDoc.id);
-    const pending = unread.filter((doc) => shouldDispatchNotificationDoc(userDoc.id, doc, nowMs));
-
     const staleSet = new Set();
-    for (const notifDoc of pending) {
+
+    for (const notifDoc of unread) {
+      const normType = String(notifDoc?.data?.type || "system").trim().toLowerCase();
+      const isCallNotif = isCallNotificationType(normType);
+      const callId = isCallNotif ? String(notifDoc.data.callId || notifDoc.data.targetId || "").trim() : "";
+      let matchedCallDoc = null;
+      if (isCallNotif && callId) {
+        if (notifDoc.data.pushDispatched === true || notifDoc.data.delivered === true || notifDoc.data.read === true) {
+          continue;
+        }
+        matchedCallDoc = await getCachedCallDoc(callId);
+      }
+
+      const callContext = isCallNotif
+        ? { callDoc: matchedCallDoc, alreadyDispatchedCallIds: dispatchedCallIds }
+        : null;
+      if (!shouldDispatchNotificationDoc(userDoc.id, notifDoc, nowMs, callContext)) {
+        if (isCallNotif && notifDoc.data.pushDispatched !== true && notifDoc.data.delivered !== true && notifDoc.data.read !== true) {
+          staleCallsSkipped++;
+          if (!DRY_RUN) {
+            await patchDocFields(accessToken, notifDoc.name, { pushDispatched: true }).catch(() => {});
+          }
+        }
+        continue;
+      }
+
+      if (isCallNotif && callId) {
+        dispatchedCallIds.add(callId);
+      }
+
       if (!DRY_RUN) {
         await patchDocFields(accessToken, notifDoc.name, { pushDispatched: true });
+        if (isCallNotif && matchedCallDoc) {
+          await patchDocFields(accessToken, matchedCallDoc.name, { callPushDispatched: true });
+          matchedCallDoc.data.callPushDispatched = true;
+        }
       }
       let docSuccess = 0;
       let hadTransientFailure = false;
@@ -629,18 +725,23 @@ async function runOnce() {
           {
             ...notifDoc.data,
             notificationId: notifDoc.id,
+            createdAtMs: (matchedCallDoc && typeof matchedCallDoc.data.createdAt === "number")
+              ? matchedCallDoc.data.createdAt
+              : (typeof notifDoc.data.createdAt === "number" ? notifDoc.data.createdAt : nowMs),
           },
           nowMs
         );
         const res = await sendFcmV1(accessToken, DEFAULT_PROJECT_ID, msg, DRY_RUN);
         if (res.ok) {
           docSuccess++;
-          notifAccepted++;
+          if (isCallNotif) callsAccepted++;
+          else notifAccepted++;
           if (res.messageId && acceptedSampleMessageIds.length < 5) {
             acceptedSampleMessageIds.push(res.messageId);
           }
         } else {
-          notifFailed++;
+          if (isCallNotif) callsFailed++;
+          else notifFailed++;
           recordErrorCode(res.errorCode);
           if (res.unregistered) staleSet.add(token);
           if (res.transient) hadTransientFailure = true;
@@ -653,6 +754,10 @@ async function runOnce() {
           deliveryStatus: docSuccess > 0 ? "queued" : "saved",
           pushDispatched: keepClaimed,
         }).catch(() => {});
+        if (isCallNotif && matchedCallDoc && !keepClaimed) {
+          await patchDocFields(accessToken, matchedCallDoc.name, { callPushDispatched: false }).catch(() => {});
+          matchedCallDoc.data.callPushDispatched = false;
+        }
       }
     }
 
@@ -662,15 +767,14 @@ async function runOnce() {
     }
   }
 
-  // Dispatch any fresh ringing calls not yet claimed
+  // Dispatch any fresh ringing calls not yet claimed through either path
   const ringingCalls = await queryRingingCalls(accessToken, DEFAULT_PROJECT_ID);
   for (const callDoc of ringingCalls) {
+    callDocCache.set(callDoc.id, callDoc);
+    if (!shouldDispatchCallDoc(callDoc, nowMs, dispatchedCallIds)) continue;
     const d = callDoc.data || {};
-    if (d.callPushDispatched === true) continue;
-    const createdAtMs = typeof d.createdAt === "number" ? d.createdAt : nowMs;
-    if (nowMs - createdAtMs > CALL_MAX_AGE_MS) continue;
+    const createdAtMs = d.createdAt;
     const receiverUid = String(d.receiverUid || "").trim();
-    if (!receiverUid || receiverUid === String(d.callerUid || "").trim()) continue;
     let tokens = userTokensMap.get(receiverUid) || [];
     if (tokens.length === 0) {
       tokens = await fetchUserTokensByUid(accessToken, DEFAULT_PROJECT_ID, receiverUid);
@@ -678,8 +782,11 @@ async function runOnce() {
     }
     if (tokens.length === 0) continue;
 
+    dispatchedCallIds.add(callDoc.id);
+    const callNotifName = `projects/${DEFAULT_PROJECT_ID}/databases/(default)/documents/users/${encodeURIComponent(receiverUid)}/notifications/${encodeURIComponent(`call_${callDoc.id}`)}`;
     if (!DRY_RUN) {
       await patchDocFields(accessToken, callDoc.name, { callPushDispatched: true });
+      await patchDocFields(accessToken, callNotifName, { pushDispatched: true }).catch(() => {});
     }
     const isVideo = d.callType === "video";
     const callerName = String(d.callerName || "Someone").trim() || "Someone";
@@ -723,8 +830,14 @@ async function runOnce() {
       await pruneStaleTokens(accessToken, DEFAULT_PROJECT_ID, receiverUid, staleCallTokens);
       tokensPruned += staleCallTokens.length;
     }
-    if (!DRY_RUN && !shouldKeepPushClaimedAfterAttempt(callSuccess, callHadTransient)) {
-      await patchDocFields(accessToken, callDoc.name, { callPushDispatched: false }).catch(() => {});
+    if (!DRY_RUN) {
+      const keepClaimed = shouldKeepPushClaimedAfterAttempt(callSuccess, callHadTransient);
+      if (!keepClaimed) {
+        await patchDocFields(accessToken, callDoc.name, { callPushDispatched: false }).catch(() => {});
+        await patchDocFields(accessToken, callNotifName, { pushDispatched: false }).catch(() => {});
+      } else if (callSuccess > 0) {
+        await patchDocFields(accessToken, callNotifName, { deliveryStatus: "queued", pushDispatched: true }).catch(() => {});
+      }
     }
   }
 
@@ -751,6 +864,7 @@ async function runOnce() {
     notificationsQueuedForRetry: notifRetriedLater,
     callsAcceptedByFcm: callsAccepted,
     callsFailed,
+    staleCallsSkipped,
     staleTokensPruned: tokensPruned,
     acceptedSampleMessageIds,
     errorBreakdown,
@@ -808,10 +922,13 @@ if (require.main === module) {
 }
 
 module.exports = {
+  CALL_MAX_AGE_MS,
   resolveChannelId,
   isCallNotificationType,
+  isCallNotificationFresh,
   isAccountActive,
   mergeUniqueFcmTokens,
+  shouldDispatchCallDoc,
   shouldDispatchNotificationDoc,
   shouldKeepPushClaimedAfterAttempt,
   buildFcmV1Message,

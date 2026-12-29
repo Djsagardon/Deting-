@@ -226,7 +226,9 @@ fun BondlyApp(
                                 ""
                             }
                             val token = fetched.ifBlank { pending.orEmpty() }
-                            if (token.isNotEmpty() && repository.registerFcmToken(token)) {
+                            val previousToken = com.example.service.BondlyFirebaseMessagingService.getLastSyncedToken(context, onboardingUserId)
+                            if (token.isNotEmpty() && repository.registerFcmToken(token, previousDeviceToken = previousToken)) {
+                                com.example.service.BondlyFirebaseMessagingService.saveLastSyncedToken(context, onboardingUserId, token)
                                 com.example.service.BondlyFirebaseMessagingService.clearPendingToken(context)
                                 break
                             }
@@ -343,7 +345,9 @@ private fun AuthenticatedAppContent(
                         ""
                     }
                     val token = fetched.ifBlank { pending.orEmpty() }
-                    if (token.isNotEmpty() && repository.registerFcmToken(token)) {
+                    val previousToken = com.example.service.BondlyFirebaseMessagingService.getLastSyncedToken(context, currentUserId)
+                    if (token.isNotEmpty() && repository.registerFcmToken(token, previousDeviceToken = previousToken)) {
+                        com.example.service.BondlyFirebaseMessagingService.saveLastSyncedToken(context, currentUserId, token)
                         com.example.service.BondlyFirebaseMessagingService.clearPendingToken(context)
                         break
                     }
@@ -392,7 +396,15 @@ private fun AuthenticatedAppContent(
     ) {
         val notifId = notif.id.trim()
         val dedupKey = notifId.ifBlank { "${notif.type}_${notif.targetId}" }
+        val alreadyDispatchedByFcm = ForegroundNotificationPolicy.shouldSuppressTrayNotification(
+            alreadyDisplayedOrDelivered = notif.isDelivered || notif.read,
+            pushDispatched = notif.pushDispatched,
+            deliveryStatus = notif.deliveryStatus
+        )
         val isNew = NotificationDeduplicator.markIfNew(context, currentUserId, dedupKey)
+        if (alreadyDispatchedByFcm) {
+            return
+        }
         val shouldPost = ForegroundNotificationPolicy.shouldPostSystemNotification(
             isAppInForeground = AppLifecycleStateTracker.isAppInForeground.value,
             type = notif.type,

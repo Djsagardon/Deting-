@@ -283,10 +283,25 @@ class AuthViewModel(
         currentFirebaseUser = null
         _authState.value = AppAuthState.Unauthenticated
 
+        val lastSyncedToken = if (context != null && signingOutUid.isNotEmpty()) {
+            com.example.service.BondlyFirebaseMessagingService.getLastSyncedToken(context, signingOutUid).orEmpty()
+        } else {
+            ""
+        }
+
         viewModelScope.launch {
             try {
+                withTimeoutOrNull(4_000L) {
+                    repository.unregisterCurrentFcmToken(fallbackToken = lastSyncedToken)
+                }
+                if (context != null && signingOutUid.isNotEmpty()) {
+                    com.example.service.BondlyFirebaseMessagingService.clearLastSyncedToken(context, signingOutUid)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Pre-signout FCM token cleanup failed cleanly: ${e.message}")
+            }
+            try {
                 withTimeoutOrNull(2_000L) {
-                    repository.unregisterCurrentFcmToken()
                     repository.updatePresenceState(
                         isOnline = false,
                         appState = "background",
@@ -294,7 +309,7 @@ class AuthViewModel(
                     )
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Pre-signout token/presence cleanup failed cleanly: ${e.message}")
+                Log.w(TAG, "Pre-signout presence cleanup failed cleanly: ${e.message}")
             } finally {
                 repository.signOut()
                 isSigningOut = false

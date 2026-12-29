@@ -46,6 +46,21 @@ object ForegroundNotificationPolicy {
         // while foregrounded, so suppress duplicate Android tray notifications.
         return !isAppInForeground
     }
+
+    /**
+     * Returns true when a local OS tray alert must be suppressed because the notification
+     * was already delivered/read or already dispatched by FCM (pushDispatched=true / queued).
+     * Does NOT alter inbox visibility or read/unread state.
+     */
+    fun shouldSuppressTrayNotification(
+        alreadyDisplayedOrDelivered: Boolean,
+        pushDispatched: Boolean,
+        deliveryStatus: String
+    ): Boolean {
+        if (alreadyDisplayedOrDelivered) return true
+        val normStatus = deliveryStatus.trim().lowercase()
+        return pushDispatched || normStatus == "queued"
+    }
 }
 
 /**
