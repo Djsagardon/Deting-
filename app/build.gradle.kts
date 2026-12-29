@@ -38,31 +38,52 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        val imgbbKey = (project.findProperty("imgbbApiKey") as? String)?.takeIf { it.isNotBlank() }
-            ?: (project.findProperty("IMGBB_API_KEY") as? String)?.takeIf { it.isNotBlank() }
-            ?: (project.findProperty("imgbb_api_key") as? String)?.takeIf { it.isNotBlank() }
-            ?: (project.findProperty("imgbbKey") as? String)?.takeIf { it.isNotBlank() }
-            ?: System.getenv("IMGBB_API_KEY")?.takeIf { it.isNotBlank() }
-            ?: System.getenv("imgbbApiKey")?.takeIf { it.isNotBlank() }
-            ?: System.getenv("imgbb_api_key")?.takeIf { it.isNotBlank() }
-            ?: System.getenv("IMGBB_KEY")?.takeIf { it.isNotBlank() }
-            ?: System.getProperty("IMGBB_API_KEY")?.takeIf { it.isNotBlank() }
-            ?: System.getProperty("imgbbApiKey")?.takeIf { it.isNotBlank() }
-            ?: run {
-                val envFiles = listOf(rootProject.file(".env"), rootProject.file(".env.local"), file(".env"))
-                envFiles.firstNotNullOfOrNull { f ->
-                    if (f.exists()) {
-                        f.readLines().firstNotNullOfOrNull { line ->
-                            val trimmed = line.trim()
-                            if (trimmed.startsWith("IMGBB_API_KEY=") || trimmed.startsWith("imgbb_api_key=") || trimmed.startsWith("IMGBB_KEY=")) {
-                                trimmed.substringAfter("=").trim().removeSurrounding("\"").removeSurrounding("'")
-                            } else null
-                        }
-                    } else null
+        fun sanitizeImgbbKey(raw: String?): String? {
+            if (raw == null) return null
+            var v = raw.trim().replace("\r", "").replace("\n", "")
+            while (v.length >= 2 && ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("'") && v.endsWith("'")))) {
+                v = v.substring(1, v.length - 1).trim()
+            }
+            return v.takeIf { it.isNotBlank() && it != "PLACEHOLDER" }
+        }
+
+        val (imgbbKey, imgbbSource) = run {
+            val propKeys = listOf("imgbbApiKey", "IMGBB_API_KEY", "imgbb_api_key", "imgbbKey")
+            for (k in propKeys) {
+                val p = sanitizeImgbbKey(project.findProperty(k) as? String)
+                if (p != null) return@run p to "gradle property"
+            }
+            val envKeys = listOf("IMGBB_API_KEY", "imgbbApiKey", "imgbb_api_key", "IMGBB_KEY")
+            for (k in envKeys) {
+                val e = sanitizeImgbbKey(System.getenv(k))
+                if (e != null) return@run e to "environment/secret"
+            }
+            val sysKeys = listOf("IMGBB_API_KEY", "imgbbApiKey")
+            for (k in sysKeys) {
+                val s = sanitizeImgbbKey(System.getProperty(k))
+                if (s != null) return@run s to "system property"
+            }
+            val envFiles = listOf(rootProject.file(".env"), rootProject.file(".env.local"), file(".env"))
+            for (f in envFiles) {
+                if (f.exists()) {
+                    val found = f.readLines().firstNotNullOfOrNull { line ->
+                        val trimmed = line.trim()
+                        if (trimmed.startsWith("IMGBB_API_KEY=") || trimmed.startsWith("imgbb_api_key=") || trimmed.startsWith("IMGBB_KEY=")) {
+                            sanitizeImgbbKey(trimmed.substringAfter("="))
+                        } else null
+                    }
+                    if (found != null) return@run found to ".env file"
                 }
             }
-            ?: ""
-        buildConfigField("String", "IMGBB_API_KEY", "\"$imgbbKey\"")
+            "" to "none"
+        }
+        val escapedImgbbKey = imgbbKey.replace("\\", "\\\\").replace("\"", "\\\"")
+        if (imgbbKey.isNotEmpty()) {
+            logger.lifecycle("ImgBB config [IMGBB_API_KEY]: configured from $imgbbSource (value hidden).")
+        } else {
+            logger.warn("ImgBB config [IMGBB_API_KEY]: not set in this build environment.")
+        }
+        buildConfigField("String", "IMGBB_API_KEY", "\"$escapedImgbbKey\"")
 
         fun readDotEnv(keys: List<String>): String? {
             val envFiles = listOf(rootProject.file(".env"), rootProject.file(".env.local"), file(".env"))

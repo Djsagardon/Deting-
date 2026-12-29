@@ -936,7 +936,7 @@ fun OnboardingProfileScreen(
                                                     },
                                                     shape = RoundedCornerShape(14.dp)
                                                 )
-                                                .clickable {
+                                                .clickable(enabled = slotState !is PhotoSlotState.Uploading) {
                                                     if (slotState is PhotoSlotState.Failed) {
                                                         uploadManager.retrySlot(context, idx, currentUserId)
                                                     } else {
@@ -963,20 +963,31 @@ fun OnboardingProfileScreen(
                                                 // State Overlays
                                                 when (slotState) {
                                                     is PhotoSlotState.Uploading -> {
+                                                        val progressFraction = (slotState.progressPercent / 100f).coerceIn(0.05f, 1f)
+                                                        val label = slotState.statusLabel.ifBlank {
+                                                            if (slotState.progressPercent > 0) "Uploading ${slotState.progressPercent}%" else "Uploading..."
+                                                        }
                                                         Box(
                                                             modifier = Modifier
                                                                 .fillMaxSize()
-                                                                .background(Color.Black.copy(alpha = 0.55f)),
+                                                                .background(Color.Black.copy(alpha = 0.58f)),
                                                             contentAlignment = Alignment.Center
                                                         ) {
                                                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                                                 CircularProgressIndicator(
-                                                                    modifier = Modifier.size(32.dp),
+                                                                    progress = { progressFraction },
+                                                                    modifier = Modifier.size(34.dp),
                                                                     color = BondlyPink,
+                                                                    trackColor = Color.White.copy(alpha = 0.25f),
                                                                     strokeWidth = 3.dp
                                                                 )
                                                                 Spacer(modifier = Modifier.height(4.dp))
-                                                                Text("Uploading...", fontSize = 9.sp, color = TextWhite, fontWeight = FontWeight.SemiBold)
+                                                                Text(
+                                                                    text = label,
+                                                                    fontSize = 9.sp,
+                                                                    color = TextWhite,
+                                                                    fontWeight = FontWeight.SemiBold
+                                                                )
                                                             }
                                                         }
                                                     }
@@ -1218,8 +1229,12 @@ fun OnboardingProfileScreen(
                                             }
                                         }
                                         if (inProgressCount > 0 || isSequentialUploading) {
+                                            val activeFraction = photoSlots
+                                                .filterIsInstance<PhotoSlotState.Uploading>()
+                                                .sumOf { it.progressPercent.coerceIn(0, 99) } / 100f
+                                            val totalFraction = ((uploadedCount + activeFraction) / 5f).coerceIn(0.05f, 1f)
                                             LinearProgressIndicator(
-                                                progress = { (uploadedCount / 5f).coerceIn(0.08f, 1f) },
+                                                progress = { totalFraction },
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .height(4.dp)

@@ -66,6 +66,14 @@ fun SearchByIdScreen(
     var isSendingRequest by remember { mutableStateOf(false) }
 
     val searchResult = searchResultState?.profile
+    val safeOpenProfile: (String) -> Unit = { targetUid ->
+        val cleanUid = targetUid.trim()
+        if (cleanUid.isNotEmpty()) {
+            onViewProfile(cleanUid)
+        } else {
+            Toast.makeText(context, "Unable to open this profile. Please search again.", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -357,8 +365,10 @@ fun SearchByIdScreen(
                                     ) {
                                         PrimaryButton(
                                             text = "View Profile",
-                                            onClick = { onViewProfile(result.userId) },
-                                            modifier = Modifier.weight(1f)
+                                            onClick = { safeOpenProfile(result.userId) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("search_view_profile_button")
                                         )
                                         IconButton(
                                             onClick = { onStartCall(result.userId, result.displayName, false) },
@@ -402,8 +412,10 @@ fun SearchByIdScreen(
                                         }
                                         SecondaryButton(
                                             text = "View Full Profile",
-                                            onClick = { onViewProfile(result.userId) },
-                                            modifier = Modifier.fillMaxWidth()
+                                            onClick = { safeOpenProfile(result.userId) },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("search_view_profile_button")
                                         )
                                     }
                                 }
@@ -432,8 +444,10 @@ fun SearchByIdScreen(
                                         )
                                         SecondaryButton(
                                             text = "View Full Profile",
-                                            onClick = { onViewProfile(result.userId) },
-                                            modifier = Modifier.fillMaxWidth()
+                                            onClick = { safeOpenProfile(result.userId) },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("search_view_profile_button")
                                         )
                                     }
                                 }
@@ -467,8 +481,10 @@ fun SearchByIdScreen(
                                         )
                                         SecondaryButton(
                                             text = "View Full Profile",
-                                            onClick = { onViewProfile(result.userId) },
-                                            modifier = Modifier.fillMaxWidth()
+                                            onClick = { safeOpenProfile(result.userId) },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("search_view_profile_button")
                                         )
                                     }
                                 }

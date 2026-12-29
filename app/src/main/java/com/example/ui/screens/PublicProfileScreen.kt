@@ -53,12 +53,30 @@ fun PublicProfileScreen(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
-    val targetProfileFlow = remember(targetUserId) { repository.observeProfile(targetUserId) }
+    var retryKey by remember(targetUserId) { mutableIntStateOf(0) }
+    val usePublicStream = remember(targetUserId, currentUserId) {
+        BondlyRepository.shouldUsePublicProfileStream(targetUserId, currentUserId)
+    }
+    val targetProfileFlow = remember(targetUserId, currentUserId, retryKey) {
+        if (usePublicStream) {
+            repository.observePublicProfile(targetUserId)
+        } else {
+            repository.observeProfile(targetUserId)
+        }
+    }
     val targetProfile by targetProfileFlow.collectAsState(initial = null)
+    val effectiveTargetUid = targetProfile?.userId?.ifBlank { targetUserId } ?: targetUserId
 
-    var profileLoadTimedOut by remember(targetUserId) { mutableStateOf(false) }
-    LaunchedEffect(targetUserId, targetProfile) {
+    var profileLoadTimedOut by remember(targetUserId, retryKey) {
+        mutableStateOf(targetUserId.isBlank())
+    }
+    LaunchedEffect(targetUserId, targetProfile, retryKey) {
+        if (targetUserId.isBlank()) {
+            profileLoadTimedOut = true
+            return@LaunchedEffect
+        }
         if (targetProfile == null) {
+            profileLoadTimedOut = false
             delay(5000L)
             if (targetProfile == null) {
                 profileLoadTimedOut = true
@@ -73,14 +91,14 @@ fun PublicProfileScreen(
         isCurrentAdmin = repository.checkIsAdmin(currentUserId)
     }
 
-    val incomingRequestFlow = remember(targetUserId, currentUserId) {
-        repository.observeMatchRequest(senderUid = targetUserId, receiverUid = currentUserId)
+    val incomingRequestFlow = remember(effectiveTargetUid, currentUserId) {
+        repository.observeMatchRequest(senderUid = effectiveTargetUid, receiverUid = currentUserId)
     }
-    val outgoingRequestFlow = remember(currentUserId, targetUserId) {
-        repository.observeMatchRequest(senderUid = currentUserId, receiverUid = targetUserId)
+    val outgoingRequestFlow = remember(currentUserId, effectiveTargetUid) {
+        repository.observeMatchRequest(senderUid = currentUserId, receiverUid = effectiveTargetUid)
     }
-    val existingMatchFlow = remember(currentUserId, targetUserId) {
-        repository.observeMatchBetween(currentUserId, targetUserId)
+    val existingMatchFlow = remember(currentUserId, effectiveTargetUid) {
+        repository.observeMatchBetween(currentUserId, effectiveTargetUid)
     }
     val incomingRequest by incomingRequestFlow.collectAsState(initial = null)
     val outgoingRequest by outgoingRequestFlow.collectAsState(initial = null)
@@ -154,11 +172,25 @@ fun PublicProfileScreen(
                                 )
                             },
                             actionButton = {
-                                SecondaryButton(
-                                    text = "Go Back",
-                                    onClick = onBack,
-                                    modifier = Modifier.widthIn(min = 160.dp)
-                                )
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    if (targetUserId.isNotBlank()) {
+                                        PrimaryButton(
+                                            text = "Retry",
+                                            onClick = { retryKey += 1 },
+                                            modifier = Modifier
+                                                .widthIn(min = 160.dp)
+                                                .testTag("public_profile_retry_button")
+                                        )
+                                    }
+                                    SecondaryButton(
+                                        text = "Go Back",
+                                        onClick = onBack,
+                                        modifier = Modifier.widthIn(min = 160.dp)
+                                    )
+                                }
                             }
                         )
                     } else {

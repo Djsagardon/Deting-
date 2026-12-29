@@ -170,9 +170,7 @@ fun PhotoManagementScreen(
                         }
                         TextButton(
                             onClick = {
-                                failedSlots.forEach { (idx, _) ->
-                                    uploadManager.retrySlot(context, idx, currentUserId)
-                                }
+                                uploadManager.retryAllFailed(context, currentUserId)
                             }
                         ) {
                             Text("Retry All", color = palette.brandPrimary, style = MaterialTheme.typography.labelMedium)
@@ -419,6 +417,11 @@ private fun PhotoSlotCard(
         }
 
         if (isUploadingThis || slotState is PhotoSlotState.Uploading) {
+            val uploading = slotState as? PhotoSlotState.Uploading
+            val progressPct = uploading?.progressPercent ?: 0
+            val progressFraction = (progressPct / 100f).coerceIn(0.05f, 1f)
+            val label = uploading?.statusLabel?.takeIf { it.isNotBlank() }
+                ?: if (progressPct > 0) "Uploading $progressPct%" else "Uploading..."
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -427,13 +430,15 @@ private fun PhotoSlotCard(
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(32.dp),
+                        progress = { progressFraction },
+                        modifier = Modifier.size(34.dp),
                         color = BondlyPink,
+                        trackColor = Color.White.copy(alpha = 0.25f),
                         strokeWidth = 3.dp
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text("Uploading...", color = TextWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    Text("via secure cloud", color = TextLightGrey, fontSize = 10.sp)
+                    Text(label, color = TextWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("Please wait...", color = TextLightGrey, fontSize = 10.sp)
                 }
             }
         }

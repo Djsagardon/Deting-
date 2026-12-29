@@ -32,6 +32,7 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.FirebaseFirestoreSettings
+import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.MemoryCacheSettings
 import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
@@ -42,6 +43,7 @@ import com.google.firebase.functions.FirebaseFunctionsException
 import com.google.firebase.messaging.FirebaseMessaging
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -131,6 +133,32 @@ class BondlyRepository(
                 trimmed
             }
         }
+
+        internal fun isLikelyMemberId(value: String?): Boolean {
+            val trimmed = value?.trim().orEmpty()
+            return trimmed.isNotEmpty() && Regex("^BD[0-9]{4,10}$", RegexOption.IGNORE_CASE).matches(trimmed)
+        }
+
+        /**
+         * Ensures a profile retrieved from a known Firestore document ID / resolved Firebase UID
+         * always carries that canonical UID instead of a blank or legacy mismatched `id`/`uid`/`userId`
+         * field (e.g., a Member ID like BD418671).
+         */
+        internal fun canonicalizeProfileUserId(profile: UserProfile, canonicalUid: String): UserProfile {
+            val trimmedUid = canonicalUid.trim()
+            if (trimmedUid.isEmpty() || profile.userId == trimmedUid) return profile
+            return profile.copy(userId = trimmedUid)
+        }
+
+        /**
+         * Determines whether PublicProfileScreen should observe `/public_profiles/{targetUid}`
+         * directly instead of `/users/{targetUid}`. Viewing any other member only requires public
+         * fields and must never depend on private `/users/{uid}` read permissions.
+         */
+        internal fun shouldUsePublicProfileStream(targetUid: String, currentUid: String): Boolean {
+            val trimmedTarget = targetUid.trim()
+            return trimmedTarget.isNotEmpty() && trimmedTarget != currentUid.trim()
+        }
     }
 
     private val memberIdMutex = Mutex()
@@ -184,24 +212,78 @@ class BondlyRepository(
         awaitClose { auth.removeAuthStateListener(listener) }
     }
 
+    private suspend fun resolveUidByMemberIdFromPublicCollections(rawId: String): String? {
+        val candidates = buildMemberIdCandidates(rawId)
+        for (cand in candidates) {
+            val mSnap = try {
+                firestore.collection("member_ids").document(cand).get(Source.SERVER).await()
+            } catch (_: Exception) { null }
+            if (mSnap != null && mSnap.exists()) {
+                val uid = mSnap.getString("userId")?.trim()
+                if (!uid.isNullOrBlank()) return uid
+            }
+
+            val idxSnap = try {
+                firestore.collection("public_user_index").document(cand).get(Source.SERVER).await()
+            } catch (_: Exception) { null }
+            if (idxSnap != null && idxSnap.exists()) {
+                val uid = idxSnap.getString("userId")?.trim()
+                if (!uid.isNullOrBlank()) return uid
+            }
+
+            val pubDoc = try {
+                firestore.collection("public_profiles")
+                    .whereEqualTo("memberId", cand)
+                    .limit(1)
+                    .get(Source.SERVER).await()
+                    .documents.firstOrNull()
+            } catch (e: Exception) {
+                Log.w("BondlyRepo", "public_profiles memberId lookup ($cand) note: ${e.message}")
+                null
+            } ?: try {
+                firestore.collection("public_profiles")
+                    .whereEqualTo("publicUserId", cand)
+                    .limit(1)
+                    .get(Source.SERVER).await()
+                    .documents.firstOrNull()
+            } catch (e: Exception) {
+                Log.w("BondlyRepo", "public_profiles publicUserId lookup ($cand) note: ${e.message}")
+                null
+            }
+            if (pubDoc != null) {
+                return pubDoc.id
+            }
+        }
+        return null
+    }
+
     /**
      * Fetches a sanitized public profile (zero private phone/DOB/FCM fields) for another user.
      * Reads /public_profiles/{targetUid} first and self-heals legacy users via getPublicProfile Cloud Function.
      */
     suspend fun getPublicProfile(targetUid: String): UserProfile? {
+        return getPublicProfileInternal(targetUid.trim(), allowMemberIdResolution = true)
+    }
+
+    private suspend fun getPublicProfileInternal(
+        targetUid: String,
+        allowMemberIdResolution: Boolean
+    ): UserProfile? {
         if (targetUid.isEmpty()) return null
         if (!NetworkConnectivityManager.isConnected()) return null
         try {
             val pubSnap = firestore.collection("public_profiles").document(targetUid).get(Source.SERVER).await()
             if (pubSnap.exists()) {
-                UserProfileParser.fromSnapshot(pubSnap)?.let { return it }
+                UserProfileParser.fromSnapshot(pubSnap)?.let {
+                    return canonicalizeProfileUserId(it, pubSnap.id)
+                }
             }
         } catch (e: Exception) {
             Log.w("BondlyRepo", "public_profiles read fallback for $targetUid: ${e.message}")
         }
 
         // Legacy self-healing fallback via Cloud Function
-        return try {
+        val callableProfile = try {
             val result = functions
                 .getHttpsCallable("getPublicProfile")
                 .call(mapOf("targetUid" to targetUid))
@@ -209,11 +291,24 @@ class BondlyRepository(
             val data = result.getData() as? Map<*, *>
             @Suppress("UNCHECKED_CAST")
             val profileMap = data?.get("profile") as? Map<String, Any?>
-            if (profileMap != null) parseCallableProfile(targetUid, profileMap) else null
+            if (profileMap != null) {
+                canonicalizeProfileUserId(parseCallableProfile(targetUid, profileMap), targetUid)
+            } else null
         } catch (e: Exception) {
             Log.w("BondlyRepo", "getPublicProfile callable fallback failed for $targetUid: ${e.message}")
             null
         }
+        if (callableProfile != null) return callableProfile
+
+        // Defense-in-depth: if a legacy route or notification passed a Member ID (e.g. BD418671)
+        // instead of a Firebase UID, resolve the canonical UID from public lookup collections once.
+        if (allowMemberIdResolution && isLikelyMemberId(targetUid)) {
+            val resolvedUid = resolveUidByMemberIdFromPublicCollections(targetUid)
+            if (!resolvedUid.isNullOrBlank() && resolvedUid != targetUid) {
+                return getPublicProfileInternal(resolvedUid, allowMemberIdResolution = false)
+            }
+        }
+        return null
     }
 
     /**
@@ -221,31 +316,75 @@ class BondlyRepository(
      * Matches screen, Chat header, and PublicProfileScreen without touching private user docs).
      */
     fun observePublicProfile(targetUid: String): Flow<UserProfile?> = callbackFlow {
-        if (targetUid.isEmpty()) {
+        val cleanTargetUid = targetUid.trim()
+        if (cleanTargetUid.isEmpty()) {
             trySend(null)
             close()
             return@callbackFlow
         }
-        var legacyFetchTriggered = false
-        val reg = firestore.collection("public_profiles").document(targetUid)
+        var fallbackTriggered = false
+        val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+        var activeReg: ListenerRegistration? = null
+
+        fun attachCanonicalListener(resolvedUid: String) {
+            if (closed.get() || resolvedUid.isBlank() || resolvedUid == cleanTargetUid) return
+            activeReg?.remove()
+            activeReg = firestore.collection("public_profiles").document(resolvedUid)
+                .addSnapshotListener(MetadataChanges.EXCLUDE) { resolvedSnap, resolvedErr ->
+                    if (closed.get()) return@addSnapshotListener
+                    if (resolvedErr != null) {
+                        Log.w("BondlyRepo", "observePublicProfile($resolvedUid) error: ${resolvedErr.message}")
+                        return@addSnapshotListener
+                    }
+                    if (resolvedSnap != null && resolvedSnap.exists()) {
+                        if (resolvedSnap.metadata.isFromCache && !NetworkConnectivityManager.isConnected()) {
+                            return@addSnapshotListener
+                        }
+                        UserProfileParser.fromSnapshot(resolvedSnap)?.let {
+                            trySend(canonicalizeProfileUserId(it, resolvedSnap.id))
+                        }
+                    } else if (resolvedSnap != null) {
+                        trySend(null)
+                    }
+                }
+        }
+
+        fun triggerOneShotFallback() {
+            if (closed.get() || fallbackTriggered) return
+            fallbackTriggered = true
+            launch {
+                val resolved = getPublicProfile(cleanTargetUid)
+                if (closed.get()) return@launch
+                trySend(resolved)
+                if (resolved != null && resolved.userId.isNotBlank() && resolved.userId != cleanTargetUid) {
+                    attachCanonicalListener(resolved.userId)
+                }
+            }
+        }
+
+        activeReg = firestore.collection("public_profiles").document(cleanTargetUid)
             .addSnapshotListener(MetadataChanges.EXCLUDE) { snapshot, error ->
+                if (closed.get()) return@addSnapshotListener
                 if (error != null) {
-                    trySend(null)
+                    Log.w("BondlyRepo", "observePublicProfile($cleanTargetUid) listener error: ${error.code} ${error.message}")
+                    triggerOneShotFallback()
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
                     if (snapshot.metadata.isFromCache && !NetworkConnectivityManager.isConnected()) {
                         return@addSnapshotListener
                     }
-                    trySend(UserProfileParser.fromSnapshot(snapshot))
-                } else if (!legacyFetchTriggered) {
-                    legacyFetchTriggered = true
-                    launch {
-                        trySend(getPublicProfile(targetUid))
-                    }
+                    val parsed = UserProfileParser.fromSnapshot(snapshot)
+                    trySend(parsed?.let { canonicalizeProfileUserId(it, snapshot.id) })
+                } else if (snapshot != null) {
+                    triggerOneShotFallback()
                 }
             }
-        awaitClose { reg.remove() }
+        awaitClose {
+            closed.set(true)
+            activeReg?.remove()
+            activeReg = null
+        }
     }
 
     suspend fun getProfile(uid: String = currentUid): UserProfile? {
@@ -368,10 +507,29 @@ class BondlyRepository(
                 close()
                 return@callbackFlow
             }
-            val reg = firestore.collection("users").document(uid)
+            var activeReg: ListenerRegistration? = null
+            var publicFallbackJob: Job? = null
+
+            fun startPublicFallback(reason: String) {
+                if (publicFallbackJob != null || uid == currentUid) return
+                Log.w("BondlyRepo", "observeProfile($uid) falling back to observePublicProfile ($reason)")
+                activeReg?.remove()
+                activeReg = null
+                publicFallbackJob = launch {
+                    observePublicProfile(uid).collect { fallbackProfile ->
+                        trySend(fallbackProfile)
+                    }
+                }
+            }
+
+            activeReg = firestore.collection("users").document(uid)
                 .addSnapshotListener(MetadataChanges.EXCLUDE) { snapshot, error ->
                     if (error != null) {
-                        trySend(null)
+                        if (uid != currentUid) {
+                            startPublicFallback("error=${error.code}")
+                        } else {
+                            trySend(null)
+                        }
                         return@addSnapshotListener
                     }
                     if (snapshot != null) {
@@ -379,10 +537,18 @@ class BondlyRepository(
                             // Do not present stale cached data when offline
                             return@addSnapshotListener
                         }
-                        trySend(UserProfileParser.fromSnapshot(snapshot))
+                        if (!snapshot.exists() && uid != currentUid) {
+                            startPublicFallback("missing_private_doc")
+                            return@addSnapshotListener
+                        }
+                        val parsed = UserProfileParser.fromSnapshot(snapshot)
+                        trySend(parsed?.let { canonicalizeProfileUserId(it, snapshot.id) })
                     }
                 }
-            awaitClose { reg.remove() }
+            awaitClose {
+                activeReg?.remove()
+                publicFallbackJob?.cancel()
+            }
         }
     }
 
@@ -1186,8 +1352,10 @@ class BondlyRepository(
                 @Suppress("UNCHECKED_CAST")
                 val profileMap = data["profile"] as? Map<String, Any?>
                 val parsedProfile = if (profileMap != null) {
-                    val uid = (profileMap["userId"] as? String).orEmpty()
-                    parseCallableProfile(uid, profileMap)
+                    val uid = (data["userId"] as? String)?.trim().orEmpty()
+                        .ifBlank { (profileMap["userId"] as? String)?.trim().orEmpty() }
+                    val parsed = parseCallableProfile(uid, profileMap)
+                    if (uid.isNotBlank()) canonicalizeProfileUserId(parsed, uid) else parsed
                 } else null
                 val rel = data["relationship"] as? Map<*, *>
                 return Result.success(
@@ -1211,50 +1379,7 @@ class BondlyRepository(
         return try {
             val myUid = currentUid
             val isAdminRequester = checkIsAdmin(myUid)
-            val candidates = buildMemberIdCandidates(trimmed)
-            var foundUid: String? = null
-
-            for (cand in candidates) {
-                val mSnap = try {
-                    firestore.collection("member_ids").document(cand).get(Source.SERVER).await()
-                } catch (_: Exception) { null }
-                if (mSnap != null && mSnap.exists()) {
-                    foundUid = mSnap.getString("userId")
-                    if (!foundUid.isNullOrBlank()) break
-                }
-
-                val idxSnap = try {
-                    firestore.collection("public_user_index").document(cand).get(Source.SERVER).await()
-                } catch (_: Exception) { null }
-                if (idxSnap != null && idxSnap.exists()) {
-                    foundUid = idxSnap.getString("userId")
-                    if (!foundUid.isNullOrBlank()) break
-                }
-
-                val pubDoc = try {
-                    firestore.collection("public_profiles")
-                        .whereEqualTo("memberId", cand)
-                        .limit(1)
-                        .get(Source.SERVER).await()
-                        .documents.firstOrNull()
-                } catch (e: Exception) {
-                    Log.w("BondlyRepo", "public_profiles memberId lookup ($cand) note: ${e.message}")
-                    null
-                } ?: try {
-                    firestore.collection("public_profiles")
-                        .whereEqualTo("publicUserId", cand)
-                        .limit(1)
-                        .get(Source.SERVER).await()
-                        .documents.firstOrNull()
-                } catch (e: Exception) {
-                    Log.w("BondlyRepo", "public_profiles publicUserId lookup ($cand) note: ${e.message}")
-                    null
-                }
-                if (pubDoc != null) {
-                    foundUid = pubDoc.id
-                    break
-                }
-            }
+            val foundUid = resolveUidByMemberIdFromPublicCollections(trimmed)
 
             if (foundUid.isNullOrBlank()) {
                 return Result.success(MemberSearchResult(found = false, message = "No Member Found"))
@@ -1305,7 +1430,8 @@ class BondlyRepository(
                 MemberSearchResult(
                     found = true,
                     isSelf = false,
-                    profile = profile.copy(maskedMobileNumber = "", dob = "", fcmTokens = emptyList()),
+                    profile = canonicalizeProfileUserId(profile, foundUid)
+                        .copy(maskedMobileNumber = "", dob = "", fcmTokens = emptyList()),
                     isMatched = isMatched,
                     matchId = if (isMatched) matchId else "",
                     sentRequestStatus = sentStatus,
@@ -1840,7 +1966,8 @@ class BondlyRepository(
             fun collectEligible(docs: List<com.google.firebase.firestore.DocumentSnapshot>) {
                 for (doc in docs) {
                     if (doc.id == myUid || doc.id in hardExcluded || doc.id in seenIds) continue
-                    val candidate = UserProfileParser.fromSnapshot(doc) ?: continue
+                    val parsedCandidate = UserProfileParser.fromSnapshot(doc) ?: continue
+                    val candidate = canonicalizeProfileUserId(parsedCandidate, doc.id)
                     val statusOk = candidate.accountStatus.isBlank() ||
                         candidate.accountStatus.equals("active", ignoreCase = true)
                     if (

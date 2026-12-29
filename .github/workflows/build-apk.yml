@@ -479,6 +479,20 @@ jobs:
           check("ADMOB_REWARDED_AD_UNIT_ID", r"^ca-app-pub-\d+/\d+$", "ca-app-pub-3940256099942544/5224354917", "ca-app-pub-.../...")
           '
 
+      - name: Check ImgBB Configuration Status
+        env:
+          IMGBB_API_KEY: ${{ secrets.IMGBB_API_KEY }}
+        run: |
+          python3 -c '
+          import os
+          raw = os.environ.get("IMGBB_API_KEY", "")
+          cleaned = raw.strip().strip("\"").strip("\x27").strip()
+          if not cleaned or cleaned == "PLACEHOLDER":
+              print("::warning::IMGBB_API_KEY secret is missing or empty in this run -> photo uploads will fail at runtime until configured under Repository secrets.")
+          else:
+              print(f"IMGBB_API_KEY: configured from GitHub Secret (length={len(cleaned)}, value hidden).")
+          '
+
       - name: Build Debug APK
         if: ${{ github.event.inputs.build_type == 'both' || github.event.inputs.build_type == 'debug' || github.event_name != 'workflow_dispatch' }}
         env:
