@@ -78,6 +78,12 @@ function mergeUniqueFcmTokens(...lists) {
   return out;
 }
 
+function computeTokenFingerprint(token) {
+  const clean = typeof token === "string" ? token.trim() : "";
+  if (!clean) return "";
+  return crypto.createHash("sha256").update(clean, "utf8").digest("hex").slice(0, 12);
+}
+
 function buildTokenSourceMap(primaryTokens, privateTokens) {
   const primarySet = new Set(mergeUniqueFcmTokens(primaryTokens));
   const privateSet = new Set(mergeUniqueFcmTokens(privateTokens));
@@ -763,6 +769,7 @@ async function runOnce() {
   const userSourceMaps = new Map();
   const tokenRefMap = new Map();
   const userDiagnostics = [];
+  const acceptedDiagnostics = [];
   const failureDiagnostics = [];
   const pruneDiagnostics = {
     batchesAttempted: 0,
@@ -793,6 +800,11 @@ async function runOnce() {
     if (pruneResult.privatePruned) pruneDiagnostics.privatePrunedBatches++;
     if (pruneResult.partiallyPruned) pruneDiagnostics.partialPruneBatches++;
     if (!pruneResult.prunedAny) pruneDiagnostics.failedPruneBatches++;
+  };
+  const recordAcceptedDiagnostic = (entry) => {
+    if (acceptedDiagnostics.length < 25) {
+      acceptedDiagnostics.push(entry);
+    }
   };
   const recordFailureDiagnostic = (entry) => {
     if (failureDiagnostics.length < 25) {
@@ -880,6 +892,15 @@ async function runOnce() {
           userAccepted++;
           if (isCallNotif) callsAccepted++;
           else notifAccepted++;
+          recordAcceptedDiagnostic({
+            userRef,
+            tokenRef: getTokenRef(userRef, token),
+            tokenFingerprint: computeTokenFingerprint(token),
+            tokenSource: tokenInfo.sourceMap.get(token) || "unknown",
+            path: "notification",
+            notifType: normType,
+            httpStatus: res.status,
+          });
           if (res.messageId && acceptedSampleMessageIds.length < 5) {
             acceptedSampleMessageIds.push(res.messageId);
           }
@@ -891,6 +912,7 @@ async function runOnce() {
           recordFailureDiagnostic({
             userRef,
             tokenRef: getTokenRef(userRef, token),
+            tokenFingerprint: computeTokenFingerprint(token),
             tokenSource: tokenInfo.sourceMap.get(token) || "unknown",
             path: "notification",
             notifType: normType,
@@ -1007,6 +1029,15 @@ async function runOnce() {
       if (res.ok) {
         callsAccepted++;
         callSuccess++;
+        recordAcceptedDiagnostic({
+          userRef: receiverRef,
+          tokenRef: getTokenRef(receiverRef, token),
+          tokenFingerprint: computeTokenFingerprint(token),
+          tokenSource: (sourceMap && sourceMap.get(token)) || "unknown",
+          path: "ringing_call",
+          notifType: callNotifType,
+          httpStatus: res.status,
+        });
         if (res.messageId && acceptedSampleMessageIds.length < 5) {
           acceptedSampleMessageIds.push(res.messageId);
         }
@@ -1016,6 +1047,7 @@ async function runOnce() {
         recordFailureDiagnostic({
           userRef: receiverRef,
           tokenRef: getTokenRef(receiverRef, token),
+          tokenFingerprint: computeTokenFingerprint(token),
           tokenSource: (sourceMap && sourceMap.get(token)) || "unknown",
           path: "ringing_call",
           notifType: callNotifType,
@@ -1079,11 +1111,13 @@ async function runOnce() {
     errorBreakdown,
     pruneDiagnostics,
     userDiagnostics,
+    acceptedDiagnostics,
     failureDiagnostics,
   };
   console.log(JSON.stringify(summary));
   console.log(`pruneDiagnostics: ${JSON.stringify(summary.pruneDiagnostics)}`);
   console.log(`userDiagnostics: ${JSON.stringify(summary.userDiagnostics)}`);
+  console.log(`acceptedDiagnostics: ${JSON.stringify(summary.acceptedDiagnostics)}`);
   console.log(`failureDiagnostics: ${JSON.stringify(summary.failureDiagnostics)}`);
 
   const stepSummaryPath = process.env.GITHUB_STEP_SUMMARY;
@@ -1110,6 +1144,7 @@ function formatStepSummaryMarkdown(summary) {
     failedPruneBatches: 0,
   };
   const userDiagnostics = Array.isArray(summary.userDiagnostics) ? summary.userDiagnostics : [];
+  const acceptedDiagnostics = Array.isArray(summary.acceptedDiagnostics) ? summary.acceptedDiagnostics : [];
   const failureDiagnostics = Array.isArray(summary.failureDiagnostics) ? summary.failureDiagnostics : [];
   const sampleIds = Array.isArray(summary.acceptedSampleMessageIds) ? summary.acceptedSampleMessageIds : [];
 
@@ -1143,13 +1178,26 @@ function formatStepSummaryMarkdown(summary) {
     mdLines.push("- No users with registered tokens were scanned.");
   }
 
+  mdLines.push("", "#### Accepted Token Diagnostics (`acceptedDiagnostics`, Anonymized — Zero Tokens/UIDs Exposed)");
+  if (acceptedDiagnostics.length > 0) {
+    mdLines.push("| User | Token Slot | SHA-256 Fingerprint | Token Source | Path | Type | HTTP |");
+    mdLines.push("| --- | --- | --- | --- | --- | --- | --- |");
+    for (const a of acceptedDiagnostics) {
+      mdLines.push(
+        `| \`${a.userRef}\` | \`${a.tokenRef}\` | \`${a.tokenFingerprint || "unavailable"}\` | \`${a.tokenSource}\` | \`${a.path}\` | \`${a.notifType}\` | ${a.httpStatus} |`
+      );
+    }
+  } else {
+    mdLines.push("- None.");
+  }
+
   mdLines.push("", "#### Failure Breakdown (`failureDiagnostics`, Anonymized — Zero Tokens/UIDs Exposed)");
   if (failureDiagnostics.length > 0) {
-    mdLines.push("| User | Token Slot | Token Source | Path | Type | HTTP | Error Code | Unregistered |");
-    mdLines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    mdLines.push("| User | Token Slot | SHA-256 Fingerprint | Token Source | Path | Type | HTTP | Error Code | Unregistered |");
+    mdLines.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     for (const f of failureDiagnostics) {
       mdLines.push(
-        `| \`${f.userRef}\` | \`${f.tokenRef}\` | \`${f.tokenSource}\` | \`${f.path}\` | \`${f.notifType}\` | ${f.httpStatus} | \`${f.errorCode}\` | ${f.unregistered} |`
+        `| \`${f.userRef}\` | \`${f.tokenRef}\` | \`${f.tokenFingerprint || "unavailable"}\` | \`${f.tokenSource}\` | \`${f.path}\` | \`${f.notifType}\` | ${f.httpStatus} | \`${f.errorCode}\` | ${f.unregistered} |`
       );
     }
   } else {
@@ -1194,6 +1242,7 @@ module.exports = {
   isCallNotificationFresh,
   isAccountActive,
   mergeUniqueFcmTokens,
+  computeTokenFingerprint,
   buildTokenSourceMap,
   countRepeatedNotificationKeys,
   filterActiveTokens,

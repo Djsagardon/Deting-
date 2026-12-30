@@ -37,6 +37,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
         private const val PREFS_NAME = "bondly_fcm_prefs"
         private const val KEY_PENDING_TOKEN = "pending_fcm_token"
         private const val KEY_LAST_SYNCED_TOKEN_PREFIX = "last_synced_fcm_token_"
+        private const val KEY_LAST_SYNCED_TS_PREFIX = "last_synced_fcm_token_ts_"
         private const val WORKER_TIMEOUT_MS = 8_000L
 
         const val CHANNEL_CALLS = BondlyNotificationManager.CHANNEL_CALLS
@@ -101,7 +102,12 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
             }
         }
 
-        fun saveLastSyncedToken(context: Context, uid: String, token: String) {
+        fun saveLastSyncedToken(
+            context: Context,
+            uid: String,
+            token: String,
+            syncedAtMs: Long = System.currentTimeMillis()
+        ) {
             val cleanUid = uid.trim()
             val cleanToken = token.trim()
             if (cleanUid.isEmpty() || cleanToken.isEmpty()) return
@@ -109,6 +115,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString("$KEY_LAST_SYNCED_TOKEN_PREFIX$cleanUid", cleanToken)
+                .putLong("$KEY_LAST_SYNCED_TS_PREFIX$cleanUid", syncedAtMs)
                 .apply()
         }
 
@@ -122,6 +129,14 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                 ?.takeIf { it.isNotEmpty() }
         }
 
+        fun getLastSyncedTokenTimestamp(context: Context, uid: String): Long {
+            val cleanUid = uid.trim()
+            if (cleanUid.isEmpty()) return 0L
+            return context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getLong("$KEY_LAST_SYNCED_TS_PREFIX$cleanUid", 0L)
+        }
+
         fun clearLastSyncedToken(context: Context, uid: String) {
             val cleanUid = uid.trim()
             if (cleanUid.isEmpty()) return
@@ -129,6 +144,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .remove("$KEY_LAST_SYNCED_TOKEN_PREFIX$cleanUid")
+                .remove("$KEY_LAST_SYNCED_TS_PREFIX$cleanUid")
                 .apply()
         }
     }

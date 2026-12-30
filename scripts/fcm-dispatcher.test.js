@@ -408,6 +408,7 @@ test("formatStepSummaryMarkdown always renders pruneDiagnostics, userDiagnostics
       {
         userRef: "user#1",
         tokenRef: "tok#1",
+        tokenFingerprint: "68674b3d90cc",
         tokenSource: "both",
         path: "notification",
         notifType: "chat",
@@ -421,7 +422,7 @@ test("formatStepSummaryMarkdown always renders pruneDiagnostics, userDiagnostics
   assert.ok(populated.includes("`userDiagnostics`"));
   assert.ok(populated.includes("`failureDiagnostics`"));
   assert.ok(populated.includes("partial: 1"));
-  assert.ok(populated.includes("| `user#1` | `tok#1` | `both` | `notification` | `chat` | 404 | `UNREGISTERED` | true |"));
+  assert.ok(populated.includes("| `user#1` | `tok#1` | `68674b3d90cc` | `both` | `notification` | `chat` | 404 | `UNREGISTERED` | true |"));
 
   const empty = dispatcher.formatStepSummaryMarkdown({
     dispatchStatus: "idle_no_pending_notifications",
@@ -446,4 +447,47 @@ test("formatStepSummaryMarkdown always renders pruneDiagnostics, userDiagnostics
   assert.ok(empty.includes("No users with registered tokens were scanned."));
   assert.ok(empty.includes("- None."));
 });
+
+test("computeTokenFingerprint returns deterministic 12-char SHA-256 prefix without exposing raw token", () => {
+  const fp = dispatcher.computeTokenFingerprint("  mini-match-test-token  ");
+  assert.strictEqual(fp, "68674b3d90cc");
+  assert.strictEqual(fp.length, 12);
+  assert.strictEqual(dispatcher.computeTokenFingerprint(""), "");
+  assert.strictEqual(dispatcher.computeTokenFingerprint(null), "");
+});
+
+test("formatStepSummaryMarkdown renders acceptedDiagnostics fingerprint table without raw token", () => {
+  const md = dispatcher.formatStepSummaryMarkdown({
+    dispatchStatus: "accepted_by_fcm",
+    dryRun: false,
+    projectId: "dating-buddy-b3581",
+    activeUsersScanned: 3,
+    usersWithTokens: 2,
+    notificationsAcceptedByFcm: 1,
+    notificationsFailed: 0,
+    notificationsQueuedForRetry: 0,
+    callsAcceptedByFcm: 0,
+    callsFailed: 0,
+    staleCallsSkipped: 0,
+    staleTokensPruned: 0,
+    acceptedSampleMessageIds: [],
+    errorBreakdown: {},
+    deliveryEvidenceNote: "note",
+    acceptedDiagnostics: [
+      {
+        userRef: "user#1",
+        tokenRef: "tok#1",
+        tokenFingerprint: "68674b3d90cc",
+        tokenSource: "both",
+        path: "notification",
+        notifType: "chat",
+        httpStatus: 200,
+      },
+    ],
+  });
+  assert.ok(md.includes("`acceptedDiagnostics`"));
+  assert.ok(md.includes("| `user#1` | `tok#1` | `68674b3d90cc` | `both` | `notification` | `chat` | 200 |"));
+  assert.ok(!md.includes("mini-match-test-token"));
+});
+
 
