@@ -78,6 +78,38 @@ function mergeUniqueFcmTokens(...lists) {
   return out;
 }
 
+function buildTokenSourceMap(primaryTokens, privateTokens) {
+  const primarySet = new Set(mergeUniqueFcmTokens(primaryTokens));
+  const privateSet = new Set(mergeUniqueFcmTokens(privateTokens));
+  const all = mergeUniqueFcmTokens(primaryTokens, privateTokens);
+  const sourceMap = new Map();
+  for (const token of all) {
+    const inPrimary = primarySet.has(token);
+    const inPrivate = privateSet.has(token);
+    sourceMap.set(token, inPrimary && inPrivate ? "both" : (inPrimary ? "primary" : "private"));
+  }
+  return sourceMap;
+}
+
+function countRepeatedNotificationKeys(notifDocs) {
+  if (!Array.isArray(notifDocs) || notifDocs.length === 0) {
+    return { uniqueKeys: 0, repeatedPairs: 0 };
+  }
+  const seen = new Set();
+  let repeatedPairs = 0;
+  for (const doc of notifDocs) {
+    const normType = String(doc?.data?.type || "system").trim().toLowerCase();
+    const targetId = String(doc?.data?.callId || doc?.data?.targetId || "").trim();
+    const key = `${normType}::${targetId}`;
+    if (seen.has(key)) {
+      repeatedPairs++;
+    } else {
+      seen.add(key);
+    }
+  }
+  return { uniqueKeys: seen.size, repeatedPairs };
+}
+
 function fromFirestoreValue(val) {
   if (!val || typeof val !== "object") return undefined;
   if ("nullValue" in val) return null;
@@ -324,6 +356,13 @@ function isUnregisteredFcmError(statusCode, errorBody = {}) {
   return details.some((d) => d && d.errorCode === "UNREGISTERED");
 }
 
+function resolveFcmErrorCode(statusCode, errorBody = {}) {
+  if (isUnregisteredFcmError(statusCode, errorBody)) return "UNREGISTERED";
+  const details = Array.isArray(errorBody?.error?.details) ? errorBody.error.details : [];
+  const detailCode = details.find((d) => d && d.errorCode)?.errorCode;
+  return String(detailCode || errorBody?.error?.status || `HTTP_${statusCode}`);
+}
+
 function filterActiveTokens(tokens, staleSet) {
   if (!Array.isArray(tokens) || tokens.length === 0) return [];
   if (!staleSet || staleSet.size === 0) return [...tokens];
@@ -457,7 +496,7 @@ async function listActiveUsers(accessToken, projectId) {
   return users;
 }
 
-async function fetchUserTokensByUid(accessToken, projectId, uid) {
+async function fetchUserTokensWithSourcesByUid(accessToken, projectId, uid) {
   const baseUserUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/users/${encodeURIComponent(uid)}`;
   let primaryTokens = [];
   let privateTokens = [];
@@ -475,12 +514,24 @@ async function fetchUserTokensByUid(accessToken, projectId, uid) {
       privateTokens = parsedPriv.data.fcmTokens || [];
     }
   } catch (_) {}
-  return mergeUniqueFcmTokens(primaryTokens, privateTokens);
+  const cleanPrimary = mergeUniqueFcmTokens(primaryTokens);
+  const cleanPrivate = mergeUniqueFcmTokens(privateTokens);
+  return {
+    tokens: mergeUniqueFcmTokens(cleanPrimary, cleanPrivate),
+    primaryCount: cleanPrimary.length,
+    privateCount: cleanPrivate.length,
+    sourceMap: buildTokenSourceMap(cleanPrimary, cleanPrivate),
+  };
+}
+
+async function fetchUserTokensByUid(accessToken, projectId, uid) {
+  const info = await fetchUserTokensWithSourcesByUid(accessToken, projectId, uid);
+  return info.tokens;
 }
 
 // Always merge BOTH primary users/{uid}.fcmTokens AND users/{uid}/private/account.fcmTokens
 // so a stale token in the primary doc can never hide a fresher valid token in private/account.
-async function getUserTokens(accessToken, projectId, userDoc) {
+async function getUserTokensWithSources(accessToken, projectId, userDoc) {
   const primaryTokens = userDoc.data.fcmTokens || [];
   let privateTokens = [];
   try {
@@ -493,7 +544,19 @@ async function getUserTokens(accessToken, projectId, userDoc) {
   } catch (_) {
     // Missing private doc is expected for older accounts
   }
-  return mergeUniqueFcmTokens(primaryTokens, privateTokens);
+  const cleanPrimary = mergeUniqueFcmTokens(primaryTokens);
+  const cleanPrivate = mergeUniqueFcmTokens(privateTokens);
+  return {
+    tokens: mergeUniqueFcmTokens(cleanPrimary, cleanPrivate),
+    primaryCount: cleanPrimary.length,
+    privateCount: cleanPrivate.length,
+    sourceMap: buildTokenSourceMap(cleanPrimary, cleanPrivate),
+  };
+}
+
+async function getUserTokens(accessToken, projectId, userDoc) {
+  const info = await getUserTokensWithSources(accessToken, projectId, userDoc);
+  return info.tokens;
 }
 
 async function queryUnreadNotifications(accessToken, projectId, uid) {
@@ -570,16 +633,38 @@ async function queryRingingCalls(accessToken, projectId) {
 
 async function pruneStaleTokens(accessToken, projectId, uid, staleTokens) {
   if (!staleTokens || staleTokens.length === 0) {
-    return { primaryPruned: false, privatePruned: false, prunedAny: false };
+    return {
+      primaryPruned: false,
+      privatePruned: false,
+      primaryStatus: "skipped",
+      privateStatus: "skipped",
+      prunedAny: false,
+      partiallyPruned: false,
+    };
   }
   const userName = `projects/${projectId}/databases/(default)/documents/users/${encodeURIComponent(uid)}`;
   const privName = `${userName}/private/account`;
-  const primaryPruned = await removeTokensAtomically(accessToken, projectId, userName, staleTokens).catch(() => false);
-  const privatePruned = await removeTokensAtomically(accessToken, projectId, privName, staleTokens).catch(() => false);
+  const attempt = async (docName) => {
+    try {
+      const ok = await removeTokensAtomically(accessToken, projectId, docName, staleTokens);
+      return { ok, status: ok ? "pruned" : "skipped" };
+    } catch (err) {
+      const msg = String(err?.message || "");
+      const isMissing = msg.includes("HTTP 404") || msg.includes("NOT_FOUND") || msg.includes("FAILED_PRECONDITION");
+      return { ok: false, status: isMissing ? "missing" : "error" };
+    }
+  };
+  const primary = await attempt(userName);
+  const priv = await attempt(privName);
+  const partiallyPruned =
+    (primary.ok && priv.status === "error") || (priv.ok && primary.status === "error");
   return {
-    primaryPruned,
-    privatePruned,
-    prunedAny: primaryPruned || privatePruned,
+    primaryPruned: primary.ok,
+    privatePruned: priv.ok,
+    primaryStatus: primary.status,
+    privateStatus: priv.status,
+    prunedAny: primary.ok || priv.ok,
+    partiallyPruned,
   };
 }
 
@@ -632,7 +717,7 @@ async function sendFcmV1(accessToken, projectId, body, validateOnly = false) {
       messageId: "",
       unregistered,
       transient,
-      errorCode: errJson?.error?.details?.find((d) => d?.errorCode)?.errorCode || errJson?.error?.status || `HTTP_${res.status}`,
+      errorCode: resolveFcmErrorCode(res.status, errJson),
     };
   } catch (_) {
     return { ok: false, status: 0, messageId: "", unregistered: false, transient: true, errorCode: "NETWORK_ERROR" };
@@ -674,6 +759,46 @@ async function runOnce() {
   let tokensPruned = 0;
   const acceptedSampleMessageIds = [];
   const errorBreakdown = {};
+  const userRefMap = new Map();
+  const userSourceMaps = new Map();
+  const tokenRefMap = new Map();
+  const userDiagnostics = [];
+  const failureDiagnostics = [];
+  const pruneDiagnostics = {
+    batchesAttempted: 0,
+    primaryPrunedBatches: 0,
+    privatePrunedBatches: 0,
+    partialPruneBatches: 0,
+    failedPruneBatches: 0,
+  };
+
+  const getUserRef = (uid) => {
+    if (!userRefMap.has(uid)) userRefMap.set(uid, `user#${userRefMap.size + 1}`);
+    return userRefMap.get(uid);
+  };
+  const getTokenRef = (userRef, token) => {
+    const key = `${userRef}::${token}`;
+    if (!tokenRefMap.has(key)) {
+      let idx = 1;
+      for (const existingKey of tokenRefMap.keys()) {
+        if (existingKey.startsWith(`${userRef}::`)) idx++;
+      }
+      tokenRefMap.set(key, `tok#${idx}`);
+    }
+    return tokenRefMap.get(key);
+  };
+  const recordPruneResult = (pruneResult) => {
+    pruneDiagnostics.batchesAttempted++;
+    if (pruneResult.primaryPruned) pruneDiagnostics.primaryPrunedBatches++;
+    if (pruneResult.privatePruned) pruneDiagnostics.privatePrunedBatches++;
+    if (pruneResult.partiallyPruned) pruneDiagnostics.partialPruneBatches++;
+    if (!pruneResult.prunedAny) pruneDiagnostics.failedPruneBatches++;
+  };
+  const recordFailureDiagnostic = (entry) => {
+    if (failureDiagnostics.length < 25) {
+      failureDiagnostics.push(entry);
+    }
+  };
 
   const recordErrorCode = (code) => {
     const key = String(code || "UNKNOWN");
@@ -681,12 +806,20 @@ async function runOnce() {
   };
 
   for (const userDoc of users) {
-    const tokens = await getUserTokens(accessToken, DEFAULT_PROJECT_ID, userDoc);
+    const tokenInfo = await getUserTokensWithSources(accessToken, DEFAULT_PROJECT_ID, userDoc);
+    const tokens = tokenInfo.tokens;
     if (tokens.length === 0) continue;
+    const userRef = getUserRef(userDoc.id);
     userTokensMap.set(userDoc.id, tokens);
+    userSourceMaps.set(userDoc.id, tokenInfo.sourceMap);
 
     const unread = await queryUnreadNotifications(accessToken, DEFAULT_PROJECT_ID, userDoc.id);
     const staleSet = new Set();
+    const eligibleNotifs = [];
+    let userAccepted = 0;
+    let userFailed = 0;
+    let userPrimaryStatus = "skipped";
+    let userPrivateStatus = "skipped";
 
     for (const notifDoc of unread) {
       const normType = String(notifDoc?.data?.type || "system").trim().toLowerCase();
@@ -713,6 +846,7 @@ async function runOnce() {
         continue;
       }
 
+      eligibleNotifs.push(notifDoc);
       if (isCallNotif && callId) {
         dispatchedCallIds.add(callId);
       }
@@ -743,15 +877,28 @@ async function runOnce() {
         const res = await sendFcmV1(accessToken, DEFAULT_PROJECT_ID, msg, DRY_RUN);
         if (res.ok) {
           docSuccess++;
+          userAccepted++;
           if (isCallNotif) callsAccepted++;
           else notifAccepted++;
           if (res.messageId && acceptedSampleMessageIds.length < 5) {
             acceptedSampleMessageIds.push(res.messageId);
           }
         } else {
+          userFailed++;
           if (isCallNotif) callsFailed++;
           else notifFailed++;
           recordErrorCode(res.errorCode);
+          recordFailureDiagnostic({
+            userRef,
+            tokenRef: getTokenRef(userRef, token),
+            tokenSource: tokenInfo.sourceMap.get(token) || "unknown",
+            path: "notification",
+            notifType: normType,
+            httpStatus: res.status,
+            errorCode: res.errorCode,
+            unregistered: res.unregistered,
+            transient: res.transient,
+          });
           if (res.unregistered) staleSet.add(token);
           if (res.transient) hadTransientFailure = true;
         }
@@ -774,11 +921,31 @@ async function runOnce() {
       userTokensMap.set(userDoc.id, filterActiveTokens(tokens, staleSet));
       if (!DRY_RUN) {
         const pruneResult = await pruneStaleTokens(accessToken, DEFAULT_PROJECT_ID, userDoc.id, [...staleSet]);
+        userPrimaryStatus = pruneResult.primaryStatus;
+        userPrivateStatus = pruneResult.privateStatus;
+        recordPruneResult(pruneResult);
         if (pruneResult.prunedAny) {
           tokensPruned += staleSet.size;
         }
       }
     }
+
+    const dupStats = countRepeatedNotificationKeys(eligibleNotifs);
+    userDiagnostics.push({
+      userRef,
+      primaryTokenCount: tokenInfo.primaryCount,
+      privateTokenCount: tokenInfo.privateCount,
+      mergedTokenCount: tokens.length,
+      unreadScanned: unread.length,
+      unreadEligible: eligibleNotifs.length,
+      uniqueTypeTargetKeys: dupStats.uniqueKeys,
+      repeatedTypeTargetPairs: dupStats.repeatedPairs,
+      accepted: userAccepted,
+      failed: userFailed,
+      staleTokensDetected: staleSet.size,
+      primaryPruneStatus: userPrimaryStatus,
+      privatePruneStatus: userPrivateStatus,
+    });
   }
 
   // Dispatch any fresh ringing calls not yet claimed through either path
@@ -789,13 +956,21 @@ async function runOnce() {
     const d = callDoc.data || {};
     const createdAtMs = d.createdAt;
     const receiverUid = String(d.receiverUid || "").trim();
-    let tokens = userTokensMap.has(receiverUid)
-      ? userTokensMap.get(receiverUid)
-      : await fetchUserTokensByUid(accessToken, DEFAULT_PROJECT_ID, receiverUid);
-    if (!userTokensMap.has(receiverUid) && tokens.length > 0) {
-      userTokensMap.set(receiverUid, tokens);
+    let tokens;
+    let sourceMap = userSourceMaps.get(receiverUid);
+    if (userTokensMap.has(receiverUid)) {
+      tokens = userTokensMap.get(receiverUid);
+    } else {
+      const tokenInfo = await fetchUserTokensWithSourcesByUid(accessToken, DEFAULT_PROJECT_ID, receiverUid);
+      tokens = tokenInfo.tokens;
+      sourceMap = tokenInfo.sourceMap;
+      if (tokens.length > 0) {
+        userTokensMap.set(receiverUid, tokens);
+        userSourceMaps.set(receiverUid, sourceMap);
+      }
     }
     if (!tokens || tokens.length === 0) continue;
+    const receiverRef = getUserRef(receiverUid);
 
     dispatchedCallIds.add(callDoc.id);
     const callNotifName = `projects/${DEFAULT_PROJECT_ID}/databases/(default)/documents/users/${encodeURIComponent(receiverUid)}/notifications/${encodeURIComponent(`call_${callDoc.id}`)}`;
@@ -804,6 +979,7 @@ async function runOnce() {
       await patchDocFields(accessToken, callNotifName, { pushDispatched: true }).catch(() => {});
     }
     const isVideo = d.callType === "video";
+    const callNotifType = isVideo ? "video_call" : "voice_call";
     const callerName = String(d.callerName || "Someone").trim() || "Someone";
     let callSuccess = 0;
     let callHadTransient = false;
@@ -813,7 +989,7 @@ async function runOnce() {
         token,
         receiverUid,
         {
-          type: isVideo ? "video_call" : "voice_call",
+          type: callNotifType,
           title: isVideo ? "Incoming Video Call" : "Incoming Voice Call",
           body: `${callerName} is calling you...`,
           targetId: callDoc.id,
@@ -837,6 +1013,17 @@ async function runOnce() {
       } else {
         callsFailed++;
         recordErrorCode(res.errorCode);
+        recordFailureDiagnostic({
+          userRef: receiverRef,
+          tokenRef: getTokenRef(receiverRef, token),
+          tokenSource: (sourceMap && sourceMap.get(token)) || "unknown",
+          path: "ringing_call",
+          notifType: callNotifType,
+          httpStatus: res.status,
+          errorCode: res.errorCode,
+          unregistered: res.unregistered,
+          transient: res.transient,
+        });
         if (res.unregistered) staleCallTokens.push(token);
         if (res.transient) callHadTransient = true;
       }
@@ -846,6 +1033,7 @@ async function runOnce() {
       userTokensMap.set(receiverUid, filterActiveTokens(tokens, staleCallSet));
       if (!DRY_RUN) {
         const pruneResult = await pruneStaleTokens(accessToken, DEFAULT_PROJECT_ID, receiverUid, [...staleCallSet]);
+        recordPruneResult(pruneResult);
         if (pruneResult.prunedAny) {
           tokensPruned += staleCallSet.size;
         }
@@ -889,25 +1077,52 @@ async function runOnce() {
     staleTokensPruned: tokensPruned,
     acceptedSampleMessageIds,
     errorBreakdown,
+    pruneDiagnostics,
+    userDiagnostics,
+    failureDiagnostics,
   };
   console.log(JSON.stringify(summary));
 
   const stepSummaryPath = process.env.GITHUB_STEP_SUMMARY;
   if (stepSummaryPath) {
     try {
-      const md = [
+      const errorEntries = Object.entries(summary.errorBreakdown)
+        .map(([code, count]) => `\`${code}\`: ${count}`)
+        .join(", ");
+      const mdLines = [
         "### Spark FCM Push Dispatcher Run",
         `- Status: **\`${summary.dispatchStatus}\`** (dryRun: \`${summary.dryRun}\`)`,
         `- Project: \`${summary.projectId}\``,
         `- Active users scanned: **${summary.activeUsersScanned}**`,
         `- Users with registered FCM tokens: **${summary.usersWithTokens}**`,
         `- Notifications accepted by FCM (NOT confirmed device display): **${summary.notificationsAcceptedByFcm}** (failed: ${summary.notificationsFailed}, retry queued: ${summary.notificationsQueuedForRetry})`,
-        `- Incoming call pushes accepted by FCM: **${summary.callsAcceptedByFcm}** (failed: ${summary.callsFailed})`,
-        `- Stale tokens pruned atomically: **${summary.staleTokensPruned}**`,
+        `- Incoming call pushes accepted by FCM: **${summary.callsAcceptedByFcm}** (failed: ${summary.callsFailed}, stale skipped: ${summary.staleCallsSkipped})`,
+        `- Error breakdown: ${errorEntries || "none"}`,
+        `- Stale tokens pruned atomically: **${summary.staleTokensPruned}** (primary batches: ${pruneDiagnostics.primaryPrunedBatches}, private batches: ${pruneDiagnostics.privatePrunedBatches}, partial: ${pruneDiagnostics.partialPruneBatches}, failed: ${pruneDiagnostics.failedPruneBatches})`,
         `- Sample FCM message IDs: ${summary.acceptedSampleMessageIds.length > 0 ? summary.acceptedSampleMessageIds.map((m) => `\`${m}\``).join(", ") : "none"}`,
         `- Note: ${summary.deliveryEvidenceNote}`,
-      ].join("\n") + "\n";
-      fs.appendFileSync(stepSummaryPath, md);
+      ];
+      if (userDiagnostics.length > 0) {
+        mdLines.push("", "#### Per-User Token & Notification Diagnostics (Anonymized)");
+        mdLines.push("| User | Primary/Private/Merged Tokens | Unread Scanned/Eligible | Repeated (type,target) | Accepted/Failed | Stale Detected | Primary/Private Prune |");
+        mdLines.push("| --- | --- | --- | --- | --- | --- | --- |");
+        for (const u of userDiagnostics) {
+          mdLines.push(
+            `| \`${u.userRef}\` | ${u.primaryTokenCount}/${u.privateTokenCount}/${u.mergedTokenCount} | ${u.unreadScanned}/${u.unreadEligible} | ${u.repeatedTypeTargetPairs} | ${u.accepted}/${u.failed} | ${u.staleTokensDetected} | ${u.primaryPruneStatus}/${u.privatePruneStatus} |`
+          );
+        }
+      }
+      if (failureDiagnostics.length > 0) {
+        mdLines.push("", "#### Failure Breakdown (Anonymized — Zero Tokens/UIDs Exposed)");
+        mdLines.push("| User | Token Slot | Token Source | Path | Type | HTTP | Error Code | Unregistered |");
+        mdLines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+        for (const f of failureDiagnostics) {
+          mdLines.push(
+            `| \`${f.userRef}\` | \`${f.tokenRef}\` | \`${f.tokenSource}\` | \`${f.path}\` | \`${f.notifType}\` | ${f.httpStatus} | \`${f.errorCode}\` | ${f.unregistered} |`
+          );
+        }
+      }
+      fs.appendFileSync(stepSummaryPath, mdLines.join("\n") + "\n");
     } catch (_) {}
   }
 
@@ -949,12 +1164,15 @@ module.exports = {
   isCallNotificationFresh,
   isAccountActive,
   mergeUniqueFcmTokens,
+  buildTokenSourceMap,
+  countRepeatedNotificationKeys,
   filterActiveTokens,
   shouldDispatchCallDoc,
   shouldDispatchNotificationDoc,
   shouldKeepPushClaimedAfterAttempt,
   buildFcmV1Message,
   isUnregisteredFcmError,
+  resolveFcmErrorCode,
   extractFcmMessageId,
   classifyDispatchStatus,
   fromFirestoreValue,

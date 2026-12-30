@@ -319,3 +319,47 @@ test("shouldDispatchCallDoc prevents stale, non-ringing, self, and duplicate rin
   );
 });
 
+test("buildTokenSourceMap identifies primary, private, and shared token sources accurately", () => {
+  const sourceMap = dispatcher.buildTokenSourceMap(
+    ["tok_primary", "tok_shared", ""],
+    ["tok_shared", "tok_private"]
+  );
+  assert.strictEqual(sourceMap.get("tok_primary"), "primary");
+  assert.strictEqual(sourceMap.get("tok_private"), "private");
+  assert.strictEqual(sourceMap.get("tok_shared"), "both");
+  assert.strictEqual(sourceMap.size, 3);
+});
+
+test("countRepeatedNotificationKeys counts duplicate (type, targetId) pairs without exposing IDs", () => {
+  const stats = dispatcher.countRepeatedNotificationKeys([
+    { id: "n1", data: { type: "match_request", targetId: "u1" } },
+    { id: "n2", data: { type: "match_request", targetId: "u1" } },
+    { id: "n3", data: { type: "chat", targetId: "m1" } },
+    { id: "n4", data: { type: "voice_call", callId: "c1" } },
+    { id: "n5", data: { type: "voice_call", targetId: "c1" } },
+  ]);
+  assert.strictEqual(stats.uniqueKeys, 3);
+  assert.strictEqual(stats.repeatedPairs, 2);
+});
+
+test("resolveFcmErrorCode prioritizes explicit UNREGISTERED even when multiple error details exist", () => {
+  assert.strictEqual(
+    dispatcher.resolveFcmErrorCode(404, {
+      error: {
+        status: "NOT_FOUND",
+        details: [{ errorCode: "OTHER_DETAIL" }, { errorCode: "UNREGISTERED" }],
+      },
+    }),
+    "UNREGISTERED"
+  );
+  assert.strictEqual(
+    dispatcher.resolveFcmErrorCode(403, {
+      error: {
+        status: "PERMISSION_DENIED",
+        details: [{ errorCode: "SENDER_ID_MISMATCH" }],
+      },
+    }),
+    "SENDER_ID_MISMATCH"
+  );
+  assert.strictEqual(dispatcher.resolveFcmErrorCode(503, {}), "HTTP_503");
+});
