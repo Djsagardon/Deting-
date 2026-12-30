@@ -490,4 +490,180 @@ test("formatStepSummaryMarkdown renders acceptedDiagnostics fingerprint table wi
   assert.ok(!md.includes("mini-match-test-token"));
 });
 
+test("buildRegisteredTokenDiagnostics emits 12-char fingerprints and safe field labels without raw tokens or UIDs", () => {
+  const rawToken = "  mini-match-test-token  ";
+  const privateToken = "private-only-device-token";
+  const sourceMap = dispatcher.buildTokenSourceMap([rawToken], [rawToken, privateToken]);
+  const rows = dispatcher.buildRegisteredTokenDiagnostics({
+    userRef: "user#1",
+    tokens: [rawToken.trim(), privateToken],
+    sourceMap,
+  });
+  assert.strictEqual(rows.length, 2);
+  assert.deepStrictEqual(rows[0], {
+    userRef: "user#1",
+    tokenRef: "tok#1",
+    tokenFingerprint: "68674b3d90cc",
+    tokenPresent: true,
+    tokenSource: "both",
+    tokenField: "users/{uid}.fcmTokens + private/account.fcmTokens",
+  });
+  assert.strictEqual(rows[1].userRef, "user#1");
+  assert.strictEqual(rows[1].tokenRef, "tok#2");
+  assert.strictEqual(rows[1].tokenFingerprint.length, 12);
+  assert.strictEqual(rows[1].tokenPresent, true);
+  assert.strictEqual(rows[1].tokenSource, "private");
+  assert.strictEqual(rows[1].tokenField, "users/{uid}/private/account.fcmTokens");
+  const serialized = JSON.stringify(rows);
+  assert.ok(!serialized.includes("mini-match-test-token"));
+  assert.ok(!serialized.includes(privateToken));
+});
 
+test("buildRegisteredTokenDiagnostics handles missing, empty, and invalid tokens safely", () => {
+  assert.deepStrictEqual(dispatcher.buildRegisteredTokenDiagnostics({ userRef: "user#1", tokens: [] }), []);
+  assert.deepStrictEqual(dispatcher.buildRegisteredTokenDiagnostics({ userRef: "user#1", tokens: null }), []);
+  assert.deepStrictEqual(
+    dispatcher.buildRegisteredTokenDiagnostics({ userRef: "user#1", tokens: ["", "   ", null, undefined] }),
+    []
+  );
+  assert.strictEqual(dispatcher.resolveTokenFieldLabel("primary"), "users/{uid}.fcmTokens");
+  assert.strictEqual(dispatcher.resolveTokenFieldLabel("unexpected"), "unknown");
+});
+
+test("formatStepSummaryMarkdown renders registeredTokenDiagnostics and eligibilityExclusionBreakdown even on idle runs", () => {
+  const secretToken = "mini-match-test-token";
+  const registeredRows = dispatcher.buildRegisteredTokenDiagnostics({
+    userRef: "user#1",
+    tokens: [secretToken],
+    sourceMap: dispatcher.buildTokenSourceMap([secretToken], [secretToken]),
+  });
+  const md = dispatcher.formatStepSummaryMarkdown({
+    dispatchStatus: "idle_no_pending_notifications",
+    dryRun: false,
+    projectId: "dating-buddy-b3581",
+    activeUsersScanned: 3,
+    usersWithTokens: 1,
+    notificationsAcceptedByFcm: 0,
+    notificationsFailed: 0,
+    notificationsQueuedForRetry: 0,
+    callsAcceptedByFcm: 0,
+    callsFailed: 0,
+    staleCallsSkipped: 0,
+    staleTokensPruned: 0,
+    acceptedSampleMessageIds: [],
+    errorBreakdown: {},
+    deliveryEvidenceNote: "note",
+    registeredTokenDiagnostics: registeredRows,
+    eligibilityExclusionBreakdown: {
+      already_push_dispatched: 4,
+      expired: 2,
+    },
+    acceptedDiagnostics: [],
+    failureDiagnostics: [],
+  });
+  assert.ok(md.includes("`idle_no_pending_notifications`"));
+  assert.ok(md.includes("`registeredTokenDiagnostics`"));
+  assert.ok(
+    md.includes("| `user#1` | `tok#1` | `68674b3d90cc` | true | `both` | `users/{uid}.fcmTokens + private/account.fcmTokens` |")
+  );
+  assert.ok(md.includes("`eligibilityExclusionBreakdown`"));
+  assert.ok(md.includes("| `already_push_dispatched` | 4 |"));
+  assert.ok(md.includes("| `expired` | 2 |"));
+  assert.ok(!md.includes(secretToken));
+
+  const noTokensMd = dispatcher.formatStepSummaryMarkdown({
+    dispatchStatus: "no_registered_tokens",
+    dryRun: true,
+    projectId: "dating-buddy-b3581",
+    activeUsersScanned: 2,
+    usersWithTokens: 0,
+    notificationsAcceptedByFcm: 0,
+    notificationsFailed: 0,
+    notificationsQueuedForRetry: 0,
+    callsAcceptedByFcm: 0,
+    callsFailed: 0,
+    staleCallsSkipped: 0,
+    staleTokensPruned: 0,
+    acceptedSampleMessageIds: [],
+    errorBreakdown: {},
+    deliveryEvidenceNote: "note",
+    registeredTokenDiagnostics: [],
+    eligibilityExclusionBreakdown: {},
+  });
+  assert.ok(noTokensMd.includes("No active users with registered FCM tokens."));
+  assert.ok(noTokensMd.includes("`eligibilityExclusionBreakdown`"));
+});
+
+test("evaluateNotificationEligibility reports every exact exclusion reason accurately", () => {
+  const now = 1_750_000_000_000;
+  assert.deepStrictEqual(dispatcher.evaluateNotificationEligibility("u1", null, now), {
+    eligible: false,
+    reason: "missing_doc_or_data",
+  });
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", { id: "n1", data: { type: "chat", pushDispatched: true } }, now),
+    { eligible: false, reason: "already_push_dispatched" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", { id: "n2", data: { type: "chat", delivered: true } }, now),
+    { eligible: false, reason: "already_delivered" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", { id: "n3", data: { type: "chat", read: true } }, now),
+    { eligible: false, reason: "already_read" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", { id: "n4", data: { type: "chat", expiresAt: now - 1 } }, now),
+    { eligible: false, reason: "expired" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", { id: "n5", data: { type: "chat", senderId: "u1" } }, now),
+    { eligible: false, reason: "self_sender" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", { id: "n6", data: { type: "match_request", targetId: "u1" } }, now),
+    { eligible: false, reason: "self_match_request" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", { id: "n7", data: { type: "voice_call" } }, now),
+    { eligible: false, reason: "call_missing_id" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", { id: "n8", data: { type: "voice_call", callId: "c1", createdAt: now - 90_000 } }, now),
+    { eligible: false, reason: "call_notif_expired_or_missing_ts" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", { id: "n9", data: { type: "video_call", callId: "c1" } }, now, null),
+    { eligible: false, reason: "call_notif_expired_or_missing_ts" }
+  );
+  const freshCallNotif = { id: "n10", data: { type: "voice_call", callId: "c1", createdAt: now - 5_000 } };
+  const ringingCallDoc = { id: "c1", data: { status: "ringing", callPushDispatched: false, createdAt: now - 5_000 } };
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", freshCallNotif, now, { callDoc: ringingCallDoc, alreadyDispatchedCallIds: new Set(["c1"]) }),
+    { eligible: false, reason: "call_already_dispatched_in_run" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", freshCallNotif, now, { callDoc: null, alreadyDispatchedCallIds: new Set() }),
+    { eligible: false, reason: "call_doc_missing" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", freshCallNotif, now, { callDoc: { id: "c1", data: { status: "ended", createdAt: now - 5_000 } }, alreadyDispatchedCallIds: new Set() }),
+    { eligible: false, reason: "call_not_ringing" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", freshCallNotif, now, { callDoc: { id: "c1", data: { status: "ringing", callPushDispatched: true, createdAt: now - 5_000 } }, alreadyDispatchedCallIds: new Set() }),
+    { eligible: false, reason: "call_already_push_dispatched" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", freshCallNotif, now, { callDoc: { id: "c1", data: { status: "ringing", callPushDispatched: false, createdAt: now - 90_000 } }, alreadyDispatchedCallIds: new Set() }),
+    { eligible: false, reason: "call_doc_expired_or_missing_ts" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", freshCallNotif, now, { callDoc: ringingCallDoc, alreadyDispatchedCallIds: new Set() }),
+    { eligible: true, reason: "eligible" }
+  );
+  assert.deepStrictEqual(
+    dispatcher.evaluateNotificationEligibility("u1", { id: "n11", data: { type: "chat", read: false } }, now),
+    { eligible: true, reason: "eligible" }
+  );
+});

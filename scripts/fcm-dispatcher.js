@@ -97,6 +97,52 @@ function buildTokenSourceMap(primaryTokens, privateTokens) {
   return sourceMap;
 }
 
+function resolveTokenFieldLabel(tokenSource) {
+  switch (tokenSource) {
+    case "primary":
+      return "users/{uid}.fcmTokens";
+    case "private":
+      return "users/{uid}/private/account.fcmTokens";
+    case "both":
+      return "users/{uid}.fcmTokens + private/account.fcmTokens";
+    default:
+      return "unknown";
+  }
+}
+
+/**
+ * Builds privacy-safe token fingerprint diagnostics directly from registered Firestore tokens,
+ * independent of notification eligibility, send attempts, or acceptedDiagnostics.
+ * Never returns raw tokens or raw UIDs.
+ */
+function buildRegisteredTokenDiagnostics({
+  userRef,
+  tokens = [],
+  sourceMap = new Map(),
+  getTokenRef = null,
+}) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return [];
+  const cleanUserRef = String(userRef || "user#?").trim() || "user#?";
+  const entries = [];
+  for (const rawToken of tokens) {
+    const tokenFingerprint = computeTokenFingerprint(rawToken);
+    if (!tokenFingerprint) continue;
+    const tokenSource = (sourceMap && typeof sourceMap.get === "function" ? sourceMap.get(rawToken) : null) || "unknown";
+    const tokenRef = typeof getTokenRef === "function"
+      ? getTokenRef(cleanUserRef, rawToken)
+      : `tok#${entries.length + 1}`;
+    entries.push({
+      userRef: cleanUserRef,
+      tokenRef,
+      tokenFingerprint,
+      tokenPresent: true,
+      tokenSource,
+      tokenField: resolveTokenFieldLabel(tokenSource),
+    });
+  }
+  return entries;
+}
+
 function countRepeatedNotificationKeys(notifDocs) {
   if (!Array.isArray(notifDocs) || notifDocs.length === 0) {
     return { uniqueKeys: 0, repeatedPairs: 0 };
@@ -184,41 +230,57 @@ function shouldDispatchCallDoc(callDoc, nowMs = Date.now(), alreadyDispatchedCal
   return true;
 }
 
-function shouldDispatchNotificationDoc(recipientUid, notifDoc, nowMs = Date.now(), callContext = null) {
-  if (!notifDoc || !notifDoc.data) return false;
+/**
+ * Evaluates all existing notification eligibility rules and returns both the boolean decision
+ * and a safe, PII-free reason code explaining why a notification was excluded.
+ */
+function evaluateNotificationEligibility(recipientUid, notifDoc, nowMs = Date.now(), callContext = null) {
+  if (!notifDoc || !notifDoc.data) return { eligible: false, reason: "missing_doc_or_data" };
   const d = notifDoc.data;
-  if (d.pushDispatched === true) return false;
-  if (d.delivered === true) return false;
-  if (d.read === true) return false;
+  if (d.pushDispatched === true) return { eligible: false, reason: "already_push_dispatched" };
+  if (d.delivered === true) return { eligible: false, reason: "already_delivered" };
+  if (d.read === true) return { eligible: false, reason: "already_read" };
   if (d.neverExpires !== true && typeof d.expiresAt === "number" && d.expiresAt <= nowMs) {
-    return false;
+    return { eligible: false, reason: "expired" };
   }
   const normType = String(d.type || "system").trim().toLowerCase();
-  if (d.senderId && String(d.senderId).trim() === recipientUid) return false;
+  if (d.senderId && String(d.senderId).trim() === recipientUid) {
+    return { eligible: false, reason: "self_sender" };
+  }
   if (normType === "match_request" && String(d.targetId || "").trim() === recipientUid) {
-    return false;
+    return { eligible: false, reason: "self_match_request" };
   }
   if (isCallNotificationType(normType)) {
     const callId = String(d.callId || d.targetId || "").trim();
-    if (!callId) return false;
+    if (!callId) return { eligible: false, reason: "call_missing_id" };
     const notifCreatedAt = typeof d.createdAt === "number" ? d.createdAt : undefined;
     if (notifCreatedAt !== undefined && !isCallNotificationFresh(notifCreatedAt, nowMs)) {
-      return false;
+      return { eligible: false, reason: "call_notif_expired_or_missing_ts" };
     }
     if (callContext) {
       if (callContext.alreadyDispatchedCallIds && callContext.alreadyDispatchedCallIds.has(callId)) {
-        return false;
+        return { eligible: false, reason: "call_already_dispatched_in_run" };
       }
       const callDoc = callContext.callDoc;
-      if (!callDoc || !callDoc.data) return false;
-      if (String(callDoc.data.status || "").trim().toLowerCase() !== "ringing") return false;
-      if (callDoc.data.callPushDispatched === true) return false;
-      if (!isCallNotificationFresh(callDoc.data.createdAt, nowMs)) return false;
+      if (!callDoc || !callDoc.data) return { eligible: false, reason: "call_doc_missing" };
+      if (String(callDoc.data.status || "").trim().toLowerCase() !== "ringing") {
+        return { eligible: false, reason: "call_not_ringing" };
+      }
+      if (callDoc.data.callPushDispatched === true) {
+        return { eligible: false, reason: "call_already_push_dispatched" };
+      }
+      if (!isCallNotificationFresh(callDoc.data.createdAt, nowMs)) {
+        return { eligible: false, reason: "call_doc_expired_or_missing_ts" };
+      }
     } else if (!isCallNotificationFresh(notifCreatedAt, nowMs)) {
-      return false;
+      return { eligible: false, reason: "call_notif_expired_or_missing_ts" };
     }
   }
-  return true;
+  return { eligible: true, reason: "eligible" };
+}
+
+function shouldDispatchNotificationDoc(recipientUid, notifDoc, nowMs = Date.now(), callContext = null) {
+  return evaluateNotificationEligibility(recipientUid, notifDoc, nowMs, callContext).eligible;
 }
 
 function buildFcmV1Message(token, recipientUid, payload = {}, nowMs = Date.now()) {
@@ -769,6 +831,8 @@ async function runOnce() {
   const userSourceMaps = new Map();
   const tokenRefMap = new Map();
   const userDiagnostics = [];
+  const registeredTokenDiagnostics = [];
+  const eligibilityExclusionBreakdown = {};
   const acceptedDiagnostics = [];
   const failureDiagnostics = [];
   const pruneDiagnostics = {
@@ -777,6 +841,13 @@ async function runOnce() {
     privatePrunedBatches: 0,
     partialPruneBatches: 0,
     failedPruneBatches: 0,
+  };
+  const recordExclusionReason = (userMap, reason) => {
+    const key = String(reason || "unknown");
+    eligibilityExclusionBreakdown[key] = (eligibilityExclusionBreakdown[key] || 0) + 1;
+    if (userMap) {
+      userMap[key] = (userMap[key] || 0) + 1;
+    }
   };
 
   const getUserRef = (uid) => {
@@ -825,9 +896,23 @@ async function runOnce() {
     userTokensMap.set(userDoc.id, tokens);
     userSourceMaps.set(userDoc.id, tokenInfo.sourceMap);
 
+    // Record registered token fingerprints independently of unread notifications or FCM sends.
+    const userRegisteredTokens = buildRegisteredTokenDiagnostics({
+      userRef,
+      tokens,
+      sourceMap: tokenInfo.sourceMap,
+      getTokenRef,
+    });
+    for (const entry of userRegisteredTokens) {
+      if (registeredTokenDiagnostics.length < 100) {
+        registeredTokenDiagnostics.push(entry);
+      }
+    }
+
     const unread = await queryUnreadNotifications(accessToken, DEFAULT_PROJECT_ID, userDoc.id);
     const staleSet = new Set();
     const eligibleNotifs = [];
+    const userExclusionReasons = {};
     let userAccepted = 0;
     let userFailed = 0;
     let userPrimaryStatus = "skipped";
@@ -840,6 +925,10 @@ async function runOnce() {
       let matchedCallDoc = null;
       if (isCallNotif && callId) {
         if (notifDoc.data.pushDispatched === true || notifDoc.data.delivered === true || notifDoc.data.read === true) {
+          const skipReason = notifDoc.data.pushDispatched === true
+            ? "already_push_dispatched"
+            : (notifDoc.data.delivered === true ? "already_delivered" : "already_read");
+          recordExclusionReason(userExclusionReasons, skipReason);
           continue;
         }
         matchedCallDoc = await getCachedCallDoc(callId);
@@ -848,7 +937,9 @@ async function runOnce() {
       const callContext = isCallNotif
         ? { callDoc: matchedCallDoc, alreadyDispatchedCallIds: dispatchedCallIds }
         : null;
-      if (!shouldDispatchNotificationDoc(userDoc.id, notifDoc, nowMs, callContext)) {
+      const eligibility = evaluateNotificationEligibility(userDoc.id, notifDoc, nowMs, callContext);
+      if (!eligibility.eligible) {
+        recordExclusionReason(userExclusionReasons, eligibility.reason);
         if (isCallNotif && notifDoc.data.pushDispatched !== true && notifDoc.data.delivered !== true && notifDoc.data.read !== true) {
           staleCallsSkipped++;
           if (!DRY_RUN) {
@@ -960,6 +1051,7 @@ async function runOnce() {
       mergedTokenCount: tokens.length,
       unreadScanned: unread.length,
       unreadEligible: eligibleNotifs.length,
+      exclusionReasons: userExclusionReasons,
       uniqueTypeTargetKeys: dupStats.uniqueKeys,
       repeatedTypeTargetPairs: dupStats.repeatedPairs,
       accepted: userAccepted,
@@ -1111,12 +1203,16 @@ async function runOnce() {
     errorBreakdown,
     pruneDiagnostics,
     userDiagnostics,
+    registeredTokenDiagnostics,
+    eligibilityExclusionBreakdown,
     acceptedDiagnostics,
     failureDiagnostics,
   };
   console.log(JSON.stringify(summary));
   console.log(`pruneDiagnostics: ${JSON.stringify(summary.pruneDiagnostics)}`);
   console.log(`userDiagnostics: ${JSON.stringify(summary.userDiagnostics)}`);
+  console.log(`registeredTokenDiagnostics: ${JSON.stringify(summary.registeredTokenDiagnostics)}`);
+  console.log(`eligibilityExclusionBreakdown: ${JSON.stringify(summary.eligibilityExclusionBreakdown)}`);
   console.log(`acceptedDiagnostics: ${JSON.stringify(summary.acceptedDiagnostics)}`);
   console.log(`failureDiagnostics: ${JSON.stringify(summary.failureDiagnostics)}`);
 
@@ -1144,6 +1240,8 @@ function formatStepSummaryMarkdown(summary) {
     failedPruneBatches: 0,
   };
   const userDiagnostics = Array.isArray(summary.userDiagnostics) ? summary.userDiagnostics : [];
+  const registeredTokenDiagnostics = Array.isArray(summary.registeredTokenDiagnostics) ? summary.registeredTokenDiagnostics : [];
+  const exclusionEntries = Object.entries(summary.eligibilityExclusionBreakdown || {});
   const acceptedDiagnostics = Array.isArray(summary.acceptedDiagnostics) ? summary.acceptedDiagnostics : [];
   const failureDiagnostics = Array.isArray(summary.failureDiagnostics) ? summary.failureDiagnostics : [];
   const sampleIds = Array.isArray(summary.acceptedSampleMessageIds) ? summary.acceptedSampleMessageIds : [];
@@ -1176,6 +1274,30 @@ function formatStepSummaryMarkdown(summary) {
     }
   } else {
     mdLines.push("- No users with registered tokens were scanned.");
+  }
+
+  mdLines.push("", "#### Registered Token Diagnostics (`registeredTokenDiagnostics`, Temporary — Zero Tokens/UIDs Exposed)");
+  if (registeredTokenDiagnostics.length > 0) {
+    mdLines.push("| User | Token Slot | SHA-256 Fingerprint | Token Present | Token Source | Firestore Field |");
+    mdLines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const r of registeredTokenDiagnostics) {
+      mdLines.push(
+        `| \`${r.userRef}\` | \`${r.tokenRef}\` | \`${r.tokenFingerprint || "unavailable"}\` | ${Boolean(r.tokenPresent)} | \`${r.tokenSource}\` | \`${r.tokenField || resolveTokenFieldLabel(r.tokenSource)}\` |`
+      );
+    }
+  } else {
+    mdLines.push("- No active users with registered FCM tokens.");
+  }
+
+  mdLines.push("", "#### Notification Eligibility Exclusions (`eligibilityExclusionBreakdown`, Zero Message Content)");
+  if (exclusionEntries.length > 0) {
+    mdLines.push("| Reason | Count |");
+    mdLines.push("| --- | --- |");
+    for (const [reason, count] of exclusionEntries) {
+      mdLines.push(`| \`${reason}\` | ${count} |`);
+    }
+  } else {
+    mdLines.push("- None.");
   }
 
   mdLines.push("", "#### Accepted Token Diagnostics (`acceptedDiagnostics`, Anonymized — Zero Tokens/UIDs Exposed)");
@@ -1244,9 +1366,12 @@ module.exports = {
   mergeUniqueFcmTokens,
   computeTokenFingerprint,
   buildTokenSourceMap,
+  resolveTokenFieldLabel,
+  buildRegisteredTokenDiagnostics,
   countRepeatedNotificationKeys,
   filterActiveTokens,
   shouldDispatchCallDoc,
+  evaluateNotificationEligibility,
   shouldDispatchNotificationDoc,
   shouldKeepPushClaimedAfterAttempt,
   buildFcmV1Message,
