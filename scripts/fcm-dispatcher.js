@@ -1082,51 +1082,81 @@ async function runOnce() {
     failureDiagnostics,
   };
   console.log(JSON.stringify(summary));
+  console.log(`pruneDiagnostics: ${JSON.stringify(summary.pruneDiagnostics)}`);
+  console.log(`userDiagnostics: ${JSON.stringify(summary.userDiagnostics)}`);
+  console.log(`failureDiagnostics: ${JSON.stringify(summary.failureDiagnostics)}`);
 
   const stepSummaryPath = process.env.GITHUB_STEP_SUMMARY;
   if (stepSummaryPath) {
     try {
-      const errorEntries = Object.entries(summary.errorBreakdown)
-        .map(([code, count]) => `\`${code}\`: ${count}`)
-        .join(", ");
-      const mdLines = [
-        "### Spark FCM Push Dispatcher Run",
-        `- Status: **\`${summary.dispatchStatus}\`** (dryRun: \`${summary.dryRun}\`)`,
-        `- Project: \`${summary.projectId}\``,
-        `- Active users scanned: **${summary.activeUsersScanned}**`,
-        `- Users with registered FCM tokens: **${summary.usersWithTokens}**`,
-        `- Notifications accepted by FCM (NOT confirmed device display): **${summary.notificationsAcceptedByFcm}** (failed: ${summary.notificationsFailed}, retry queued: ${summary.notificationsQueuedForRetry})`,
-        `- Incoming call pushes accepted by FCM: **${summary.callsAcceptedByFcm}** (failed: ${summary.callsFailed}, stale skipped: ${summary.staleCallsSkipped})`,
-        `- Error breakdown: ${errorEntries || "none"}`,
-        `- Stale tokens pruned atomically: **${summary.staleTokensPruned}** (primary batches: ${pruneDiagnostics.primaryPrunedBatches}, private batches: ${pruneDiagnostics.privatePrunedBatches}, partial: ${pruneDiagnostics.partialPruneBatches}, failed: ${pruneDiagnostics.failedPruneBatches})`,
-        `- Sample FCM message IDs: ${summary.acceptedSampleMessageIds.length > 0 ? summary.acceptedSampleMessageIds.map((m) => `\`${m}\``).join(", ") : "none"}`,
-        `- Note: ${summary.deliveryEvidenceNote}`,
-      ];
-      if (userDiagnostics.length > 0) {
-        mdLines.push("", "#### Per-User Token & Notification Diagnostics (Anonymized)");
-        mdLines.push("| User | Primary/Private/Merged Tokens | Unread Scanned/Eligible | Repeated (type,target) | Accepted/Failed | Stale Detected | Primary/Private Prune |");
-        mdLines.push("| --- | --- | --- | --- | --- | --- | --- |");
-        for (const u of userDiagnostics) {
-          mdLines.push(
-            `| \`${u.userRef}\` | ${u.primaryTokenCount}/${u.privateTokenCount}/${u.mergedTokenCount} | ${u.unreadScanned}/${u.unreadEligible} | ${u.repeatedTypeTargetPairs} | ${u.accepted}/${u.failed} | ${u.staleTokensDetected} | ${u.primaryPruneStatus}/${u.privatePruneStatus} |`
-          );
-        }
-      }
-      if (failureDiagnostics.length > 0) {
-        mdLines.push("", "#### Failure Breakdown (Anonymized — Zero Tokens/UIDs Exposed)");
-        mdLines.push("| User | Token Slot | Token Source | Path | Type | HTTP | Error Code | Unregistered |");
-        mdLines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
-        for (const f of failureDiagnostics) {
-          mdLines.push(
-            `| \`${f.userRef}\` | \`${f.tokenRef}\` | \`${f.tokenSource}\` | \`${f.path}\` | \`${f.notifType}\` | ${f.httpStatus} | \`${f.errorCode}\` | ${f.unregistered} |`
-          );
-        }
-      }
-      fs.appendFileSync(stepSummaryPath, mdLines.join("\n") + "\n");
-    } catch (_) {}
+      fs.appendFileSync(stepSummaryPath, formatStepSummaryMarkdown(summary));
+    } catch (summaryErr) {
+      console.warn(`Could not append GITHUB_STEP_SUMMARY: ${summaryErr.message}`);
+    }
   }
 
   return summary;
+}
+
+function formatStepSummaryMarkdown(summary) {
+  const errorEntries = Object.entries(summary.errorBreakdown || {})
+    .map(([code, count]) => `\`${code}\`: ${count}`)
+    .join(", ");
+  const pruneDiagnostics = summary.pruneDiagnostics || {
+    batchesAttempted: 0,
+    primaryPrunedBatches: 0,
+    privatePrunedBatches: 0,
+    partialPruneBatches: 0,
+    failedPruneBatches: 0,
+  };
+  const userDiagnostics = Array.isArray(summary.userDiagnostics) ? summary.userDiagnostics : [];
+  const failureDiagnostics = Array.isArray(summary.failureDiagnostics) ? summary.failureDiagnostics : [];
+  const sampleIds = Array.isArray(summary.acceptedSampleMessageIds) ? summary.acceptedSampleMessageIds : [];
+
+  const mdLines = [
+    "### Spark FCM Push Dispatcher Run",
+    `- Status: **\`${summary.dispatchStatus}\`** (dryRun: \`${summary.dryRun}\`)`,
+    `- Project: \`${summary.projectId}\``,
+    `- Active users scanned: **${summary.activeUsersScanned}**`,
+    `- Users with registered FCM tokens: **${summary.usersWithTokens}**`,
+    `- Notifications accepted by FCM (NOT confirmed device display): **${summary.notificationsAcceptedByFcm}** (failed: ${summary.notificationsFailed}, retry queued: ${summary.notificationsQueuedForRetry})`,
+    `- Incoming call pushes accepted by FCM: **${summary.callsAcceptedByFcm}** (failed: ${summary.callsFailed}, stale skipped: ${summary.staleCallsSkipped})`,
+    `- Error breakdown (\`errorBreakdown\`): ${errorEntries || "none"}`,
+    `- Sample FCM message IDs: ${sampleIds.length > 0 ? sampleIds.map((m) => `\`${m}\``).join(", ") : "none"}`,
+    `- Note: ${summary.deliveryEvidenceNote}`,
+    "",
+    "#### Prune Diagnostics (`pruneDiagnostics`)",
+    `- Stale tokens pruned atomically: **${summary.staleTokensPruned}** (batches attempted: ${pruneDiagnostics.batchesAttempted}, primary pruned: ${pruneDiagnostics.primaryPrunedBatches}, private pruned: ${pruneDiagnostics.privatePrunedBatches}, partial: ${pruneDiagnostics.partialPruneBatches}, failed: ${pruneDiagnostics.failedPruneBatches})`,
+    "",
+    "#### Per-User Token & Notification Diagnostics (`userDiagnostics`, Anonymized)",
+  ];
+
+  if (userDiagnostics.length > 0) {
+    mdLines.push("| User | Primary/Private/Merged Tokens | Unread Scanned/Eligible | Repeated (type,target) | Accepted/Failed | Stale Detected | Primary/Private Prune |");
+    mdLines.push("| --- | --- | --- | --- | --- | --- | --- |");
+    for (const u of userDiagnostics) {
+      mdLines.push(
+        `| \`${u.userRef}\` | ${u.primaryTokenCount}/${u.privateTokenCount}/${u.mergedTokenCount} | ${u.unreadScanned}/${u.unreadEligible} | ${u.repeatedTypeTargetPairs} | ${u.accepted}/${u.failed} | ${u.staleTokensDetected} | ${u.primaryPruneStatus}/${u.privatePruneStatus} |`
+      );
+    }
+  } else {
+    mdLines.push("- No users with registered tokens were scanned.");
+  }
+
+  mdLines.push("", "#### Failure Breakdown (`failureDiagnostics`, Anonymized — Zero Tokens/UIDs Exposed)");
+  if (failureDiagnostics.length > 0) {
+    mdLines.push("| User | Token Slot | Token Source | Path | Type | HTTP | Error Code | Unregistered |");
+    mdLines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    for (const f of failureDiagnostics) {
+      mdLines.push(
+        `| \`${f.userRef}\` | \`${f.tokenRef}\` | \`${f.tokenSource}\` | \`${f.path}\` | \`${f.notifType}\` | ${f.httpStatus} | \`${f.errorCode}\` | ${f.unregistered} |`
+      );
+    }
+  } else {
+    mdLines.push("- None.");
+  }
+
+  return mdLines.join("\n") + "\n";
 }
 
 async function run() {
@@ -1175,6 +1205,7 @@ module.exports = {
   resolveFcmErrorCode,
   extractFcmMessageId,
   classifyDispatchStatus,
+  formatStepSummaryMarkdown,
   fromFirestoreValue,
   parseFirestoreDoc,
 };

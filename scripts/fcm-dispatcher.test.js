@@ -363,3 +363,87 @@ test("resolveFcmErrorCode prioritizes explicit UNREGISTERED even when multiple e
   );
   assert.strictEqual(dispatcher.resolveFcmErrorCode(503, {}), "HTTP_503");
 });
+
+test("formatStepSummaryMarkdown always renders pruneDiagnostics, userDiagnostics, and failureDiagnostics sections", () => {
+  const populated = dispatcher.formatStepSummaryMarkdown({
+    dispatchStatus: "accepted_by_fcm",
+    dryRun: false,
+    projectId: "dating-buddy-b3581",
+    activeUsersScanned: 3,
+    usersWithTokens: 2,
+    notificationsAcceptedByFcm: 1,
+    notificationsFailed: 4,
+    notificationsQueuedForRetry: 0,
+    callsAcceptedByFcm: 0,
+    callsFailed: 0,
+    staleCallsSkipped: 0,
+    staleTokensPruned: 4,
+    acceptedSampleMessageIds: ["projects/dating-buddy-b3581/messages/1"],
+    errorBreakdown: { UNREGISTERED: 4 },
+    deliveryEvidenceNote: "FCM HTTP v1 acceptance does not confirm device tray display.",
+    pruneDiagnostics: {
+      batchesAttempted: 2,
+      primaryPrunedBatches: 2,
+      privatePrunedBatches: 1,
+      partialPruneBatches: 1,
+      failedPruneBatches: 0,
+    },
+    userDiagnostics: [
+      {
+        userRef: "user#1",
+        primaryTokenCount: 2,
+        privateTokenCount: 2,
+        mergedTokenCount: 2,
+        unreadScanned: 1,
+        unreadEligible: 1,
+        repeatedTypeTargetPairs: 0,
+        accepted: 1,
+        failed: 1,
+        staleTokensDetected: 1,
+        primaryPruneStatus: "pruned",
+        privatePruneStatus: "error",
+      },
+    ],
+    failureDiagnostics: [
+      {
+        userRef: "user#1",
+        tokenRef: "tok#1",
+        tokenSource: "both",
+        path: "notification",
+        notifType: "chat",
+        httpStatus: 404,
+        errorCode: "UNREGISTERED",
+        unregistered: true,
+      },
+    ],
+  });
+  assert.ok(populated.includes("`pruneDiagnostics`"));
+  assert.ok(populated.includes("`userDiagnostics`"));
+  assert.ok(populated.includes("`failureDiagnostics`"));
+  assert.ok(populated.includes("partial: 1"));
+  assert.ok(populated.includes("| `user#1` | `tok#1` | `both` | `notification` | `chat` | 404 | `UNREGISTERED` | true |"));
+
+  const empty = dispatcher.formatStepSummaryMarkdown({
+    dispatchStatus: "idle_no_pending_notifications",
+    dryRun: true,
+    projectId: "dating-buddy-b3581",
+    activeUsersScanned: 3,
+    usersWithTokens: 0,
+    notificationsAcceptedByFcm: 0,
+    notificationsFailed: 0,
+    notificationsQueuedForRetry: 0,
+    callsAcceptedByFcm: 0,
+    callsFailed: 0,
+    staleCallsSkipped: 0,
+    staleTokensPruned: 0,
+    acceptedSampleMessageIds: [],
+    errorBreakdown: {},
+    deliveryEvidenceNote: "note",
+  });
+  assert.ok(empty.includes("`pruneDiagnostics`"));
+  assert.ok(empty.includes("`userDiagnostics`"));
+  assert.ok(empty.includes("`failureDiagnostics`"));
+  assert.ok(empty.includes("No users with registered tokens were scanned."));
+  assert.ok(empty.includes("- None."));
+});
+
