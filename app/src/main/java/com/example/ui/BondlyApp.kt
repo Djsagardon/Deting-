@@ -214,28 +214,13 @@ fun BondlyApp(
             val onboardingInitialProfile = (state as? AppAuthState.AuthenticatedProfileIncomplete)?.profile
             LaunchedEffect(onboardingUserId, isOnline) {
                 if (onboardingUserId.isNotBlank() && isOnline) {
-                    val delaysMs = listOf(0L, 2_000L, 6_000L)
-                    for (attemptDelay in delaysMs) {
-                        if (attemptDelay > 0L) delay(attemptDelay)
-                        try {
-                            val pending = com.example.service.BondlyFirebaseMessagingService.getPendingToken(context)
-                            val fetched = try {
-                                FirebaseMessaging.getInstance().token.await()?.trim().orEmpty()
-                            } catch (fetchErr: Exception) {
-                                android.util.Log.w("BondlyApp", "Onboarding FCM fetch failed, using pending: ${fetchErr.message}")
-                                ""
-                            }
-                            val token = fetched.ifBlank { pending.orEmpty() }
-                            val previousToken = com.example.service.BondlyFirebaseMessagingService.getLastSyncedToken(context, onboardingUserId)
-                            if (token.isNotEmpty() && repository.registerFcmToken(token, previousDeviceToken = previousToken)) {
-                                com.example.service.BondlyFirebaseMessagingService.saveLastSyncedToken(context, onboardingUserId, token)
-                                com.example.service.BondlyFirebaseMessagingService.clearPendingToken(context)
-                                break
-                            }
-                        } catch (e: Exception) {
-                            android.util.Log.w("BondlyApp", "Onboarding FCM token sync deferred: ${e.message}")
-                        }
-                    }
+                    syncDeviceFcmToken(
+                        context = context,
+                        userId = onboardingUserId,
+                        repository = repository,
+                        onlyIfChanged = false,
+                        logTag = "Onboarding FCM"
+                    )
                 }
             }
             key(onboardingUserId) {
@@ -330,35 +315,37 @@ private fun AuthenticatedAppContent(
         }
     }
 
-    // Sync FCM Token on session start and reconnect with bounded retry (also flushes any pending token from onNewToken)
+    val isAppInForeground by AppLifecycleStateTracker.isAppInForeground.collectAsState()
+
+    // Sync FCM Token on session start and reconnect with bounded retry (also flushes any unsynced pending token)
     LaunchedEffect(currentUserId, isOnline) {
         if (currentUserId.isNotEmpty() && isOnline) {
-            val delaysMs = listOf(0L, 2_000L, 6_000L)
-            for (attemptDelay in delaysMs) {
-                if (attemptDelay > 0L) delay(attemptDelay)
-                try {
-                    val pending = com.example.service.BondlyFirebaseMessagingService.getPendingToken(context)
-                    val fetched = try {
-                        FirebaseMessaging.getInstance().token.await()?.trim().orEmpty()
-                    } catch (fetchErr: Exception) {
-                        android.util.Log.w("BondlyApp", "FCM token fetch failed, falling back to pending: ${fetchErr.message}")
-                        ""
-                    }
-                    val token = fetched.ifBlank { pending.orEmpty() }
-                    val previousToken = com.example.service.BondlyFirebaseMessagingService.getLastSyncedToken(context, currentUserId)
-                    if (token.isNotEmpty() && repository.registerFcmToken(token, previousDeviceToken = previousToken)) {
-                        com.example.service.BondlyFirebaseMessagingService.saveLastSyncedToken(context, currentUserId, token)
-                        com.example.service.BondlyFirebaseMessagingService.clearPendingToken(context)
-                        break
-                    }
-                } catch (e: Exception) {
-                    android.util.Log.w("BondlyApp", "FCM token sync deferred: ${e.message}")
-                }
-            }
+            syncDeviceFcmToken(
+                context = context,
+                userId = currentUserId,
+                repository = repository,
+                onlyIfChanged = false,
+                logTag = "FCM"
+            )
         }
     }
 
-    val isAppInForeground by AppLifecycleStateTracker.isAppInForeground.collectAsState()
+    // Re-sync on background -> foreground return if the installation token rotated or a new pending token arrived
+    var wasInBackground by remember(currentUserId) { mutableStateOf(false) }
+    LaunchedEffect(currentUserId, isOnline, isAppInForeground) {
+        if (!isAppInForeground) {
+            wasInBackground = true
+        } else if (wasInBackground && currentUserId.isNotEmpty() && isOnline) {
+            wasInBackground = false
+            syncDeviceFcmToken(
+                context = context,
+                userId = currentUserId,
+                repository = repository,
+                onlyIfChanged = true,
+                logTag = "FCM foreground"
+            )
+        }
+    }
     val currentScreen by sessionUiViewModel.currentScreen.collectAsState()
     val selectedTab by sessionUiViewModel.selectedTab.collectAsState()
     val pendingChatPartnerUid by sessionUiViewModel.pendingChatPartnerUid.collectAsState()
@@ -1373,6 +1360,47 @@ private fun AuthenticatedAppContent(
                     )
                 }
             }
+        }
+    }
+}
+
+private suspend fun syncDeviceFcmToken(
+    context: android.content.Context,
+    userId: String,
+    repository: BondlyRepository,
+    onlyIfChanged: Boolean,
+    logTag: String
+) {
+    val delaysMs = if (onlyIfChanged) listOf(0L) else listOf(0L, 2_000L, 6_000L)
+    for (attemptDelay in delaysMs) {
+        if (attemptDelay > 0L) delay(attemptDelay)
+        try {
+            val previousToken = com.example.service.BondlyFirebaseMessagingService.getLastSyncedToken(context, userId)
+            val pending = com.example.service.BondlyFirebaseMessagingService.getPendingToken(context)
+            val fetched = try {
+                FirebaseMessaging.getInstance().token.await()?.trim().orEmpty()
+            } catch (fetchErr: Exception) {
+                android.util.Log.w("BondlyApp", "$logTag token fetch failed: ${fetchErr.message}")
+                ""
+            }
+            val token = when {
+                fetched.isNotEmpty() -> fetched
+                com.example.service.BondlyFirebaseMessagingService.shouldUsePendingTokenFallback(pending, previousToken) -> pending.orEmpty()
+                else -> ""
+            }
+            if (token.isEmpty()) continue
+            if (onlyIfChanged && token == previousToken &&
+                !com.example.service.BondlyFirebaseMessagingService.shouldUsePendingTokenFallback(pending, previousToken)
+            ) {
+                break
+            }
+            if (repository.registerFcmToken(token, previousDeviceToken = previousToken)) {
+                com.example.service.BondlyFirebaseMessagingService.saveLastSyncedToken(context, userId, token)
+                com.example.service.BondlyFirebaseMessagingService.clearPendingTokenIfMatches(context, token)
+                break
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("BondlyApp", "$logTag token sync deferred: ${e.message}")
         }
     }
 }

@@ -318,16 +318,16 @@ function buildFcmV1Message(token, recipientUid, payload = {}, nowMs = Date.now()
 }
 
 function isUnregisteredFcmError(statusCode, errorBody = {}) {
-  const errCode = errorBody?.error?.status || "";
   const details = Array.isArray(errorBody?.error?.details) ? errorBody.error.details : [];
-  const fcmCode = details.find((d) => d && d.errorCode)?.errorCode || "";
-  if (fcmCode === "UNREGISTERED") return true;
-  if (statusCode === 404 && errCode === "NOT_FOUND") return true;
-  if (fcmCode === "INVALID_ARGUMENT") {
-    const msg = String(errorBody?.error?.message || "").toLowerCase();
-    if (msg.includes("registration token")) return true;
-  }
-  return false;
+  // Remove only tokens explicitly rejected by FCM as UNREGISTERED; never prune valid tokens
+  // on generic 404s, payload INVALID_ARGUMENT errors, sender mismatch, quota, or transient errors.
+  return details.some((d) => d && d.errorCode === "UNREGISTERED");
+}
+
+function filterActiveTokens(tokens, staleSet) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return [];
+  if (!staleSet || staleSet.size === 0) return [...tokens];
+  return tokens.filter((t) => !staleSet.has(t));
 }
 
 function shouldKeepPushClaimedAfterAttempt(docSuccess, hadTransientFailure) {
@@ -413,7 +413,7 @@ async function patchDocFields(accessToken, docName, fieldsMap) {
 }
 
 async function removeTokensAtomically(accessToken, projectId, docName, staleTokens) {
-  if (!staleTokens || staleTokens.length === 0) return;
+  if (!staleTokens || staleTokens.length === 0) return false;
   const commitUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents:commit`;
   await firestoreRequest(accessToken, commitUrl, {
     method: "POST",
@@ -436,6 +436,7 @@ async function removeTokensAtomically(accessToken, projectId, docName, staleToke
       ],
     }),
   });
+  return true;
 }
 
 async function listActiveUsers(accessToken, projectId) {
@@ -568,11 +569,18 @@ async function queryRingingCalls(accessToken, projectId) {
 }
 
 async function pruneStaleTokens(accessToken, projectId, uid, staleTokens) {
-  if (!staleTokens || staleTokens.length === 0) return;
+  if (!staleTokens || staleTokens.length === 0) {
+    return { primaryPruned: false, privatePruned: false, prunedAny: false };
+  }
   const userName = `projects/${projectId}/databases/(default)/documents/users/${encodeURIComponent(uid)}`;
   const privName = `${userName}/private/account`;
-  await removeTokensAtomically(accessToken, projectId, userName, staleTokens).catch(() => {});
-  await removeTokensAtomically(accessToken, projectId, privName, staleTokens).catch(() => {});
+  const primaryPruned = await removeTokensAtomically(accessToken, projectId, userName, staleTokens).catch(() => false);
+  const privatePruned = await removeTokensAtomically(accessToken, projectId, privName, staleTokens).catch(() => false);
+  return {
+    primaryPruned,
+    privatePruned,
+    prunedAny: primaryPruned || privatePruned,
+  };
 }
 
 function extractFcmMessageId(responseJson) {
@@ -718,7 +726,8 @@ async function runOnce() {
       }
       let docSuccess = 0;
       let hadTransientFailure = false;
-      for (const token of tokens) {
+      const activeTokens = filterActiveTokens(tokens, staleSet);
+      for (const token of activeTokens) {
         const msg = buildFcmV1Message(
           token,
           userDoc.id,
@@ -761,9 +770,14 @@ async function runOnce() {
       }
     }
 
-    if (!DRY_RUN && staleSet.size > 0) {
-      await pruneStaleTokens(accessToken, DEFAULT_PROJECT_ID, userDoc.id, [...staleSet]);
-      tokensPruned += staleSet.size;
+    if (staleSet.size > 0) {
+      userTokensMap.set(userDoc.id, filterActiveTokens(tokens, staleSet));
+      if (!DRY_RUN) {
+        const pruneResult = await pruneStaleTokens(accessToken, DEFAULT_PROJECT_ID, userDoc.id, [...staleSet]);
+        if (pruneResult.prunedAny) {
+          tokensPruned += staleSet.size;
+        }
+      }
     }
   }
 
@@ -775,12 +789,13 @@ async function runOnce() {
     const d = callDoc.data || {};
     const createdAtMs = d.createdAt;
     const receiverUid = String(d.receiverUid || "").trim();
-    let tokens = userTokensMap.get(receiverUid) || [];
-    if (tokens.length === 0) {
-      tokens = await fetchUserTokensByUid(accessToken, DEFAULT_PROJECT_ID, receiverUid);
-      if (tokens.length > 0) userTokensMap.set(receiverUid, tokens);
+    let tokens = userTokensMap.has(receiverUid)
+      ? userTokensMap.get(receiverUid)
+      : await fetchUserTokensByUid(accessToken, DEFAULT_PROJECT_ID, receiverUid);
+    if (!userTokensMap.has(receiverUid) && tokens.length > 0) {
+      userTokensMap.set(receiverUid, tokens);
     }
-    if (tokens.length === 0) continue;
+    if (!tokens || tokens.length === 0) continue;
 
     dispatchedCallIds.add(callDoc.id);
     const callNotifName = `projects/${DEFAULT_PROJECT_ID}/databases/(default)/documents/users/${encodeURIComponent(receiverUid)}/notifications/${encodeURIComponent(`call_${callDoc.id}`)}`;
@@ -826,9 +841,15 @@ async function runOnce() {
         if (res.transient) callHadTransient = true;
       }
     }
-    if (!DRY_RUN && staleCallTokens.length > 0) {
-      await pruneStaleTokens(accessToken, DEFAULT_PROJECT_ID, receiverUid, staleCallTokens);
-      tokensPruned += staleCallTokens.length;
+    if (staleCallTokens.length > 0) {
+      const staleCallSet = new Set(staleCallTokens);
+      userTokensMap.set(receiverUid, filterActiveTokens(tokens, staleCallSet));
+      if (!DRY_RUN) {
+        const pruneResult = await pruneStaleTokens(accessToken, DEFAULT_PROJECT_ID, receiverUid, [...staleCallSet]);
+        if (pruneResult.prunedAny) {
+          tokensPruned += staleCallSet.size;
+        }
+      }
     }
     if (!DRY_RUN) {
       const keepClaimed = shouldKeepPushClaimedAfterAttempt(callSuccess, callHadTransient);
@@ -928,6 +949,7 @@ module.exports = {
   isCallNotificationFresh,
   isAccountActive,
   mergeUniqueFcmTokens,
+  filterActiveTokens,
   shouldDispatchCallDoc,
   shouldDispatchNotificationDoc,
   shouldKeepPushClaimedAfterAttempt,

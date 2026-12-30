@@ -71,6 +71,36 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
                 .apply()
         }
 
+        /**
+         * Returns true only when the stored pending token still matches the token that finished syncing,
+         * so a slow in-flight sync never clears a newer token delivered by onNewToken().
+         */
+        internal fun shouldClearPendingToken(pendingToken: String?, syncedToken: String): Boolean {
+            val cleanPending = pendingToken?.trim().orEmpty()
+            val cleanSynced = syncedToken.trim()
+            return cleanPending.isNotEmpty() && cleanSynced.isNotEmpty() && cleanPending == cleanSynced
+        }
+
+        /**
+         * Returns true only when a locally cached pending token is genuinely unsynced (non-empty and
+         * different from the last token confirmed synced for this user).
+         */
+        internal fun shouldUsePendingTokenFallback(pendingToken: String?, lastSyncedToken: String?): Boolean {
+            val cleanPending = pendingToken?.trim().orEmpty()
+            val cleanLast = lastSyncedToken?.trim().orEmpty()
+            return cleanPending.isNotEmpty() && cleanPending != cleanLast
+        }
+
+        fun clearPendingTokenIfMatches(context: Context, syncedToken: String): Boolean {
+            val currentPending = getPendingToken(context)
+            return if (shouldClearPendingToken(currentPending, syncedToken)) {
+                clearPendingToken(context)
+                true
+            } else {
+                false
+            }
+        }
+
         fun saveLastSyncedToken(context: Context, uid: String, token: String) {
             val cleanUid = uid.trim()
             val cleanToken = token.trim()
@@ -138,7 +168,7 @@ class BondlyFirebaseMessagingService : FirebaseMessagingService() {
             }
             if (synced) {
                 saveLastSyncedToken(applicationContext, signedInUid, cleanToken)
-                clearPendingToken(applicationContext)
+                clearPendingTokenIfMatches(applicationContext, cleanToken)
                 Log.i(TAG, "onNewToken synced to Firestore successfully.")
             } else {
                 Log.w(TAG, "onNewToken cached locally; will retry on next launch/reconnect.")

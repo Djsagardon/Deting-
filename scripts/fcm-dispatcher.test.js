@@ -116,13 +116,32 @@ test("buildFcmV1Message produces HIGH-priority OEM-safe notification+data for ch
   assert.strictEqual(cancelPayload.message.data.type, "call_cancel");
 });
 
-test("isUnregisteredFcmError detects UNREGISTERED and stale token INVALID_ARGUMENT responses", () => {
+test("isUnregisteredFcmError removes ONLY explicit UNREGISTERED responses and spares valid tokens on other errors", () => {
   assert.strictEqual(
     dispatcher.isUnregisteredFcmError(404, {
-      error: { status: "NOT_FOUND", details: [{ errorCode: "UNREGISTERED" }] },
+      error: {
+        status: "NOT_FOUND",
+        details: [{ "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", errorCode: "UNREGISTERED" }],
+      },
     }),
     true
   );
+  // Multiple detail entries where one explicitly specifies UNREGISTERED -> prune
+  assert.strictEqual(
+    dispatcher.isUnregisteredFcmError(404, {
+      error: {
+        status: "NOT_FOUND",
+        details: [{ "@type": "type.googleapis.com/google.rpc.BadRequest" }, { errorCode: "UNREGISTERED" }],
+      },
+    }),
+    true
+  );
+  // Generic 404 without explicit UNREGISTERED -> do NOT prune
+  assert.strictEqual(
+    dispatcher.isUnregisteredFcmError(404, { error: { status: "NOT_FOUND", details: [] } }),
+    false
+  );
+  // INVALID_ARGUMENT without UNREGISTERED -> do NOT prune
   assert.strictEqual(
     dispatcher.isUnregisteredFcmError(400, {
       error: {
@@ -131,11 +150,32 @@ test("isUnregisteredFcmError detects UNREGISTERED and stale token INVALID_ARGUME
         details: [{ errorCode: "INVALID_ARGUMENT" }],
       },
     }),
-    true
+    false
+  );
+  // Sender mismatch, quota, rate limit, and server errors -> do NOT prune
+  assert.strictEqual(
+    dispatcher.isUnregisteredFcmError(403, { error: { status: "PERMISSION_DENIED", details: [{ errorCode: "SENDER_ID_MISMATCH" }] } }),
+    false
+  );
+  assert.strictEqual(
+    dispatcher.isUnregisteredFcmError(429, { error: { status: "RESOURCE_EXHAUSTED", details: [{ errorCode: "QUOTA_EXCEEDED" }] } }),
+    false
   );
   assert.strictEqual(
     dispatcher.isUnregisteredFcmError(500, { error: { status: "INTERNAL" } }),
     false
+  );
+});
+
+test("filterActiveTokens skips already-rejected UNREGISTERED tokens and preserves other devices", () => {
+  const allTokens = ["device_a_dead", "device_b_valid", "device_c_valid"];
+  const staleSet = new Set(["device_a_dead"]);
+  assert.deepStrictEqual(dispatcher.filterActiveTokens(allTokens, staleSet), ["device_b_valid", "device_c_valid"]);
+  assert.deepStrictEqual(dispatcher.filterActiveTokens(allTokens, new Set()), allTokens);
+  assert.deepStrictEqual(dispatcher.filterActiveTokens([], staleSet), []);
+  assert.deepStrictEqual(
+    dispatcher.filterActiveTokens(allTokens, new Set(["device_a_dead", "device_b_valid", "device_c_valid"])),
+    []
   );
 });
 

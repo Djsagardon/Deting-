@@ -112,4 +112,59 @@ class FcmNotificationReliabilityTest {
         assertTrue(parsed.pushDispatched)
         assertEquals("queued", parsed.deliveryStatus)
     }
+
+    @Test
+    fun buildProfileSavePayloadWithoutTokens_omitsFcmTokensFieldCompletely() {
+        val profile = com.example.data.model.UserProfile(
+            userId = "uid_123",
+            memberId = "BD123456",
+            displayName = "Priya",
+            fcmTokens = listOf("stale_unregistered_token", "other_device_token")
+        )
+        val payload = BondlyRepository.buildProfileSavePayloadWithoutTokens(profile)
+        assertFalse(payload.containsKey("fcmTokens"))
+        assertEquals("uid_123", payload["userId"])
+        assertEquals("BD123456", payload["memberId"])
+        assertEquals("Priya", payload["displayName"])
+    }
+
+    @Test
+    fun shouldClearPendingToken_clearsOnlyWhenPendingMatchesSyncedToken() {
+        val svc = com.example.service.BondlyFirebaseMessagingService.Companion
+        assertTrue(svc.shouldClearPendingToken("tok_a", "tok_a"))
+        assertTrue(svc.shouldClearPendingToken(" tok_a ", "tok_a"))
+        // Newer token arrived via onNewToken() while tok_a was in flight -> MUST NOT clear!
+        assertFalse(svc.shouldClearPendingToken("tok_b_newer", "tok_a"))
+        assertFalse(svc.shouldClearPendingToken(null, "tok_a"))
+        assertFalse(svc.shouldClearPendingToken("", "tok_a"))
+    }
+
+    @Test
+    fun shouldUsePendingTokenFallback_rejectsAlreadySyncedOrEmptyPendingTokens() {
+        val svc = com.example.service.BondlyFirebaseMessagingService.Companion
+        assertTrue(svc.shouldUsePendingTokenFallback("tok_new", "tok_old"))
+        assertTrue(svc.shouldUsePendingTokenFallback("tok_new", null))
+        assertFalse(svc.shouldUsePendingTokenFallback("tok_old", "tok_old"))
+        assertFalse(svc.shouldUsePendingTokenFallback(" tok_old ", "tok_old"))
+        assertFalse(svc.shouldUsePendingTokenFallback("", "tok_old"))
+        assertFalse(svc.shouldUsePendingTokenFallback(null, null))
+    }
+
+    @Test
+    fun computeRotatedTokens_multiDeviceSequentialRotationsKeepValidDevicesOnly() {
+        val initial = listOf("phone_1_v1", "tablet_1_v1")
+        val afterPhoneRotation = BondlyRepository.computeRotatedTokens(
+            existingTokens = initial,
+            newToken = "phone_1_v2",
+            previousDeviceToken = "phone_1_v1"
+        )
+        assertEquals(listOf("tablet_1_v1", "phone_1_v2"), afterPhoneRotation)
+
+        val afterTabletRotation = BondlyRepository.computeRotatedTokens(
+            existingTokens = afterPhoneRotation,
+            newToken = "tablet_1_v2",
+            previousDeviceToken = "tablet_1_v1"
+        )
+        assertEquals(listOf("phone_1_v2", "tablet_1_v2"), afterTabletRotation)
+    }
 }

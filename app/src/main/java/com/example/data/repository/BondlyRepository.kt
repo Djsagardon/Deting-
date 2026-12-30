@@ -142,6 +142,61 @@ class BondlyRepository(
             }
         }
 
+        private val fcmTokenSyncMutex = Mutex()
+
+        /**
+         * Builds the Firestore merge payload for profile updates without `fcmTokens`, ensuring
+         * ordinary profile edits never resurrect pruned UNREGISTERED tokens or overwrite tokens
+         * rotated on another device.
+         */
+        internal fun buildProfileSavePayloadWithoutTokens(profile: UserProfile): Map<String, Any?> {
+            return mapOf(
+                "userId" to profile.userId,
+                "memberId" to profile.memberId,
+                "publicUserId" to profile.publicUserId,
+                "displayName" to profile.displayName,
+                "dob" to profile.dob,
+                "age" to profile.age,
+                "bio" to profile.bio,
+                "gender" to profile.gender,
+                "interests" to profile.interests,
+                "city" to profile.city,
+                "state" to profile.state,
+                "maskedMobileNumber" to profile.maskedMobileNumber,
+                "isMobileVerified" to profile.isMobileVerified,
+                "mobileConfirmationStatus" to profile.mobileConfirmationStatus,
+                "profilePhotoUrls" to profile.profilePhotoUrls,
+                "primaryPhotoUrl" to profile.primaryPhotoUrl,
+                "primaryPhotoIndex" to profile.primaryPhotoIndex,
+                "totalPhotoCount" to profile.totalPhotoCount,
+                "datingPreference" to profile.datingPreference,
+                "rulesAccepted" to profile.rulesAccepted,
+                "profileCompleted" to profile.profileCompleted,
+                "verificationStatus" to profile.verificationStatus,
+                "faceVerificationStatus" to profile.faceVerificationStatus,
+                "faceVerificationMethod" to profile.faceVerificationMethod,
+                "faceVerificationReason" to profile.faceVerificationReason,
+                "faceVerificationAttempts" to profile.faceVerificationAttempts,
+                "faceVerificationConsentAt" to profile.faceVerificationConsentAt,
+                "faceVerificationUpdatedAt" to profile.faceVerificationUpdatedAt,
+                "accountStatus" to profile.accountStatus,
+                "chatRestrictedUntil" to profile.chatRestrictedUntil,
+                "chatRestrictionReason" to profile.chatRestrictionReason,
+                "allowCallsFrom" to profile.allowCallsFrom,
+                "showOnlineStatus" to profile.showOnlineStatus,
+                "isOnline" to profile.isOnline,
+                "isPremium" to profile.isPremium,
+                "userLevel" to profile.userLevel,
+                "activeDaysCount" to profile.activeDaysCount,
+                "lastActiveDate" to profile.lastActiveDate,
+                "role" to profile.role,
+                "welcomeNotificationSent" to profile.welcomeNotificationSent,
+                "createdAt" to (profile.createdAt ?: Timestamp.now()),
+                "updatedAt" to (profile.updatedAt ?: Timestamp.now()),
+                "lastActiveAt" to (profile.lastActiveAt ?: FieldValue.serverTimestamp())
+            )
+        }
+
         private val secureRandom = SecureRandom()
 
         /**
@@ -787,7 +842,7 @@ class BondlyRepository(
                 chatRestrictedUntil = existing?.chatRestrictedUntil,
                 chatRestrictionReason = existing?.chatRestrictionReason.orEmpty(),
                 activeDaysCount = maxOf(existing?.activeDaysCount ?: 1, profile.activeDaysCount),
-                fcmTokens = (existing?.fcmTokens.orEmpty() + profile.fcmTokens).distinct().takeLast(20),
+                fcmTokens = existing?.fcmTokens.orEmpty().distinct().takeLast(20),
                 createdAt = existing?.createdAt ?: profile.createdAt ?: Timestamp.now(),
                 updatedAt = Timestamp.now()
             )
@@ -796,15 +851,19 @@ class BondlyRepository(
                 existing?.welcomeNotificationSent != true &&
                 updated.profileCompleted
 
-            // 3. Persist authoritative user profile at /users/{uid}
+            // 3. Persist authoritative user profile at /users/{uid} WITHOUT touching fcmTokens so
+            // profile saves never resurrect pruned UNREGISTERED tokens or clobber other devices.
             try {
-                firestore.collection("users").document(uid).set(updated, SetOptions.merge()).await()
+                firestore.collection("users").document(uid)
+                    .set(buildProfileSavePayloadWithoutTokens(updated), SetOptions.merge())
+                    .await()
             } catch (e: FirebaseFirestoreException) {
                 Log.e("BondlyRepo", "Profile save failed on /users/$uid (${e.code}): ${e.message}")
                 throw mapFirestoreWriteException("saving your user profile", e)
             }
 
             // 4. Persist private fields in isolated owner/admin subcollection (/users/{uid}/private/account)
+            // without overwriting fcmTokens (owned exclusively by registerFcmToken / unregisterCurrentFcmToken).
             try {
                 firestore.collection("users").document(uid)
                     .collection("private").document("account")
@@ -815,7 +874,6 @@ class BondlyRepository(
                             "isMobileVerified" to updated.isMobileVerified,
                             "mobileConfirmationStatus" to updated.mobileConfirmationStatus,
                             "dob" to updated.dob,
-                            "fcmTokens" to updated.fcmTokens,
                             "updatedAt" to Timestamp.now()
                         ),
                         SetOptions.merge()
@@ -5036,106 +5094,117 @@ class BondlyRepository(
         val uid = currentUid
         if (uid.isEmpty() || cleanToken.isEmpty()) return false
         if (!NetworkConnectivityManager.isConnected()) return false
-        return try {
-            val nowTs = Timestamp.now()
-            val userRef = firestore.collection("users").document(uid)
-            val privateRef = userRef.collection("private").document("account")
-
-            // Keep fcmTokens bounded to 20 entries so Firestore rules (max 20) never reject writes.
-            // Remove only the previous token belonging to THIS device so other devices stay active.
-            var userSaved = false
-            var privateSaved = false
-
+        return fcmTokenSyncMutex.withLock {
             try {
-                val boundedUserTokens = readBoundedTokens(userRef, cleanToken, cleanPrev)
-                if (boundedUserTokens != null) {
-                    userRef.set(
-                        mapOf(
-                            "userId" to uid,
-                            "fcmTokens" to boundedUserTokens,
-                            "fcmTokenUpdatedAt" to nowTs,
-                            "lastActiveAt" to nowTs
-                        ),
-                        SetOptions.merge()
-                    ).await()
-                } else {
-                    userRef.set(
-                        mapOf(
-                            "userId" to uid,
-                            "fcmTokens" to FieldValue.arrayUnion(cleanToken),
-                            "fcmTokenUpdatedAt" to nowTs,
-                            "lastActiveAt" to nowTs
-                        ),
-                        SetOptions.merge()
-                    ).await()
-                    if (cleanPrev.isNotEmpty() && cleanPrev != cleanToken) {
-                        runCatching {
-                            userRef.update("fcmTokens", FieldValue.arrayRemove(cleanPrev)).await()
-                        }
-                    }
-                }
-                userSaved = true
-            } catch (userErr: Exception) {
-                Log.w("BondlyRepo", "registerFcmToken primary doc failed: ${userErr.message}")
-            }
+                val nowTs = Timestamp.now()
+                val userRef = firestore.collection("users").document(uid)
+                val privateRef = userRef.collection("private").document("account")
 
-            try {
-                val boundedPrivateTokens = readBoundedTokens(privateRef, cleanToken, cleanPrev)
-                privateRef.set(
-                    mapOf(
-                        "userId" to uid,
-                        "fcmTokens" to (boundedPrivateTokens ?: FieldValue.arrayUnion(cleanToken)),
-                        "updatedAt" to nowTs
-                    ),
-                    SetOptions.merge()
-                ).await()
-                if (boundedPrivateTokens == null && cleanPrev.isNotEmpty() && cleanPrev != cleanToken) {
-                    runCatching {
-                        privateRef.update("fcmTokens", FieldValue.arrayRemove(cleanPrev)).await()
-                    }
+                // Keep fcmTokens bounded to 20 entries so Firestore rules (max 20) never reject writes.
+                // Read live server state inside a transaction (never Source.DEFAULT cache) and fall back
+                // strictly to atomic arrayUnion/arrayRemove so stale cached tokens are never resurrected.
+                val userSaved = try {
+                    syncTokenDocAtomically(
+                        docRef = userRef,
+                        uid = uid,
+                        cleanToken = cleanToken,
+                        cleanPrev = cleanPrev,
+                        isPrimaryUserDoc = true,
+                        nowTs = nowTs
+                    )
+                } catch (userErr: Exception) {
+                    Log.w("BondlyRepo", "registerFcmToken primary doc failed: ${userErr.message}")
+                    false
                 }
-                privateSaved = true
-            } catch (privErr: Exception) {
-                Log.w("BondlyRepo", "registerFcmToken private doc failed: ${privErr.message}")
-            }
 
-            if (userSaved || privateSaved) {
-                Log.i(
-                    "BondlyRepo",
-                    "registerFcmToken synced (primary=$userSaved, private=$privateSaved, rotated=${cleanPrev.isNotEmpty() && cleanPrev != cleanToken}, length=${cleanToken.length})"
-                )
+                val privateSaved = try {
+                    syncTokenDocAtomically(
+                        docRef = privateRef,
+                        uid = uid,
+                        cleanToken = cleanToken,
+                        cleanPrev = cleanPrev,
+                        isPrimaryUserDoc = false,
+                        nowTs = nowTs
+                    )
+                } catch (privErr: Exception) {
+                    Log.w("BondlyRepo", "registerFcmToken private doc failed: ${privErr.message}")
+                    false
+                }
+
+                if (userSaved || privateSaved) {
+                    Log.i(
+                        "BondlyRepo",
+                        "registerFcmToken synced (primary=$userSaved, private=$privateSaved, rotated=${cleanPrev.isNotEmpty() && cleanPrev != cleanToken}, length=${cleanToken.length})"
+                    )
+                }
+                // Return true only when BOTH succeeded so callers retry cleanly on partial writes.
+                userSaved && privateSaved
+            } catch (e: Exception) {
+                Log.w("BondlyRepo", "registerFcmToken failed: ${e.message}")
+                false
             }
-            // Return true only when BOTH succeeded so callers retry cleanly on partial writes.
-            userSaved && privateSaved
-        } catch (e: Exception) {
-            Log.w("BondlyRepo", "registerFcmToken failed: ${e.message}")
-            false
         }
     }
 
-    private suspend fun readBoundedTokens(
+    private suspend fun syncTokenDocAtomically(
         docRef: com.google.firebase.firestore.DocumentReference,
+        uid: String,
         cleanToken: String,
-        previousDeviceToken: String? = null
-    ): List<String>? {
-        val sources = listOf(Source.SERVER, Source.DEFAULT)
-        for (source in sources) {
-            try {
-                val snap = docRef.get(source).await()
+        cleanPrev: String,
+        isPrimaryUserDoc: Boolean,
+        nowTs: Timestamp
+    ): Boolean {
+        val metaFields = if (isPrimaryUserDoc) {
+            mapOf(
+                "userId" to uid,
+                "fcmTokenUpdatedAt" to nowTs,
+                "lastActiveAt" to nowTs
+            )
+        } else {
+            mapOf(
+                "userId" to uid,
+                "updatedAt" to nowTs
+            )
+        }
+
+        return try {
+            val committed = firestore.runTransaction { tx ->
+                val snap = tx.get(docRef)
+                if (isPrimaryUserDoc && !snap.exists()) {
+                    return@runTransaction false
+                }
                 val existing = (snap.get("fcmTokens") as? List<*>)
                     ?.mapNotNull { it as? String }
                     .orEmpty()
-                return computeRotatedTokens(
+                val rotated = computeRotatedTokens(
                     existingTokens = existing,
                     newToken = cleanToken,
-                    previousDeviceToken = previousDeviceToken,
+                    previousDeviceToken = cleanPrev,
                     maxTokens = 20
                 )
-            } catch (_: Exception) {
-                // Try fallback source before using arrayUnion
+                tx.set(docRef, metaFields + ("fcmTokens" to rotated), SetOptions.merge())
+                true
+            }.await()
+            committed
+        } catch (txErr: Exception) {
+            // Never fall back to a full-array overwrite from local cache; use atomic array ops only.
+            Log.w("BondlyRepo", "FCM token transaction fallback to arrayUnion/arrayRemove: ${txErr.message}")
+            if (isPrimaryUserDoc) {
+                val existsOnServer = try {
+                    docRef.get(Source.SERVER).await().exists()
+                } catch (_: Exception) {
+                    false
+                }
+                if (!existsOnServer) return false
             }
+            docRef.set(metaFields + ("fcmTokens" to FieldValue.arrayUnion(cleanToken)), SetOptions.merge()).await()
+            if (cleanPrev.isNotEmpty() && cleanPrev != cleanToken) {
+                runCatching {
+                    docRef.update("fcmTokens", FieldValue.arrayRemove(cleanPrev)).await()
+                }
+            }
+            true
         }
-        return null
     }
 
     suspend fun unregisterCurrentFcmToken(tokenOverride: String = "", fallbackToken: String = "") {
