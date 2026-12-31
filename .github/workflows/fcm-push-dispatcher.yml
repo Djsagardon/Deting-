@@ -3,21 +3,22 @@ name: Spark FCM Push Dispatcher
 # Free-tier FCM HTTP v1 sender for Mini Match on the Firebase Spark (Free) plan.
 # Uses the existing FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581 repository secret
 # so NO credentials are ever committed to the repository or Android app.
+# Uses GitHub Actions only (no Cloudflare Workers, relays, PATs, or Cloud Functions).
 #
-# Note on latency: GitHub Actions scheduled workflows run roughly every 5+ minutes.
-# That works with $0 Firebase billing for closed-app messages, matches, and official
-# announcements. Instant (<2s) closed-app call ringing requires either a persistent
-# always-on free server running scripts/fcm-dispatcher.js or Firebase Blaze Cloud Functions.
+# Note on latency & quota: Runs every 5 minutes offset by 2 minutes (2-59/5 * * * *)
+# to avoid start-of-hour GitHub Actions traffic peaks. Scheduled runs can still be
+# delayed under high load. On private repositories, billed minutes are rounded up to
+# the nearest minute per job (~8,640 min/month at 5-minute cadence).
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '2-59/5 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:
         description: 'Validate payloads with FCM validate_only without writing to Firestore'
         required: true
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -50,7 +51,7 @@ jobs:
       - name: Authenticate & Run FCM HTTP v1 Dispatcher
         env:
           FIREBASE_SA_SECRET: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581 }}
-          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || (inputs.dry_run == true && 'true' || 'false') }}
         run: |
           set -euo pipefail
           if [ -z "${FIREBASE_SA_SECRET:-}" ] || [ -z "${FIREBASE_SA_SECRET//[[:space:]]/}" ]; then
