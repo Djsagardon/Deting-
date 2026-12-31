@@ -4,7 +4,7 @@ name: Spark FCM Push Dispatcher
 # Uses the existing FIREBASE_SERVICE_ACCOUNT_DATING_BUDDY_B3581 repository secret
 # so NO credentials are ever committed to the repository or Android app.
 # Uses GitHub Actions only (no Cloudflare Workers, relays, PATs, or Cloud Functions).
-#
+# Schedule reactivation check - 31 Dec 2026
 # Note on latency & quota: Runs every 5 minutes offset by 2 minutes (2-59/5 * * * *)
 # to avoid start-of-hour GitHub Actions traffic peaks. Scheduled runs can still be
 # delayed under high load. On private repositories, billed minutes are rounded up to
