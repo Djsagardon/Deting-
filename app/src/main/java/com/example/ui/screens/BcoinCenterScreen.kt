@@ -203,7 +203,21 @@ fun BcoinCenterScreen(
                     }
                 }
 
-                // 3. Spending Rules Card
+                // 3. Earning Section — Rewarded Video Ads (placed prominently above Usage Rules)
+                item {
+                    BcoinRewardedAdCard(
+                        walletState = walletState,
+                        rewardedState = rewardedState,
+                        isAdShowing = isAdShowing,
+                        rewardFeedback = rewardFeedback,
+                        onWatchAd = {
+                            BondlyAdManager.clearRewardFeedback()
+                            BondlyAdManager.showRewardedAd(context.findActivity())
+                        }
+                    )
+                }
+
+                // 4. Spending Rules Card
                 item {
                     Card(
                         shape = RoundedCornerShape(22.dp),
@@ -483,19 +497,7 @@ fun BcoinCenterScreen(
                     }
                 }
 
-                // 6. Earning Section — Rewarded Video Ads
-                item {
-                    BcoinRewardedAdCard(
-                        walletState = walletState,
-                        rewardedState = rewardedState,
-                        isAdShowing = isAdShowing,
-                        rewardFeedback = rewardFeedback,
-                        onWatchAd = {
-                            BondlyAdManager.clearRewardFeedback()
-                            BondlyAdManager.showRewardedAd(context.findActivity())
-                        }
-                    )
-                }
+                // 7. Future Rewards Placeholder Card
 
                 item {
                     Card(

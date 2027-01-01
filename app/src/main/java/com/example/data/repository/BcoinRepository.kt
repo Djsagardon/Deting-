@@ -653,6 +653,137 @@ class BcoinRepository(
         )
     }
 
+    /**
+     * Checks whether the caller has enough Bcoins for the first 5-minute block of a call.
+     * Returns null when eligible, or an InsufficientBcoinException when blocked.
+     */
+    suspend fun checkSufficientBalanceForCall(
+        userId: String,
+        isVideo: Boolean
+    ): InsufficientBcoinException? {
+        val config = BcoinPolicy.activeConfig
+        if (!config.callDeductionsEnabled) return null
+        val cost = if (isVideo) config.videoCallCostPerBlock else config.audioCallCostPerBlock
+        val actionLabel = if (isVideo) "start a video call" else "start an audio call"
+        val wallet = getWalletOnce(userId)
+        val available = wallet?.balance ?: 0L
+        return if (!BcoinPolicy.canAfford(available, cost)) {
+            InsufficientBcoinException(
+                required = cost,
+                available = available,
+                actionLabel = actionLabel
+            )
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Prepared debit state read during the read phase of a Firestore transaction.
+     * Call [readDebitPlanInTransaction] BEFORE any transaction writes, then call
+     * [applyDebitPlanInTransaction] during the write phase.
+     */
+    data class PendingDebitPlan(
+        val userId: String,
+        val txId: String,
+        val type: BcoinTransactionType,
+        val cost: Long,
+        val reason: String,
+        val referenceId: String,
+        val alreadyCharged: Boolean,
+        val newBalance: Long,
+        val newSpent: Long
+    )
+
+    fun readDebitPlanInTransaction(
+        tx: com.google.firebase.firestore.Transaction,
+        userId: String,
+        txId: String,
+        type: BcoinTransactionType,
+        cost: Long,
+        reason: String,
+        referenceId: String
+    ): PendingDebitPlan {
+        val cleanUid = userId.trim()
+        val wRef = walletDoc(cleanUid)
+        val tRef = txDoc(cleanUid, txId)
+        val existingTx = tx.get(tRef)
+        if (existingTx.exists()) {
+            return PendingDebitPlan(
+                userId = cleanUid,
+                txId = txId,
+                type = type,
+                cost = cost,
+                reason = reason,
+                referenceId = referenceId,
+                alreadyCharged = true,
+                newBalance = existingTx.getLong("balanceAfter") ?: 0L,
+                newSpent = 0L
+            )
+        }
+        val walletSnap = tx.get(wRef)
+        if (!walletSnap.exists()) {
+            throw InsufficientBcoinException(
+                required = cost,
+                available = 0L,
+                actionLabel = type.label
+            )
+        }
+        val currentBalance = walletSnap.getLong("balance") ?: 0L
+        val currentSpent = walletSnap.getLong("totalSpent") ?: 0L
+        if (!BcoinPolicy.canAfford(currentBalance, cost)) {
+            throw InsufficientBcoinException(
+                required = cost,
+                available = currentBalance,
+                actionLabel = type.label
+            )
+        }
+        return PendingDebitPlan(
+            userId = cleanUid,
+            txId = txId,
+            type = type,
+            cost = cost,
+            reason = reason,
+            referenceId = referenceId,
+            alreadyCharged = false,
+            newBalance = currentBalance - cost,
+            newSpent = currentSpent + cost
+        )
+    }
+
+    fun applyDebitPlanInTransaction(
+        tx: com.google.firebase.firestore.Transaction,
+        plan: PendingDebitPlan
+    ) {
+        if (plan.alreadyCharged || plan.cost <= 0L) return
+        val wRef = walletDoc(plan.userId)
+        val tRef = txDoc(plan.userId, plan.txId)
+        val nowTs = Timestamp.now()
+        tx.update(
+            wRef,
+            mapOf(
+                "balance" to plan.newBalance,
+                "totalSpent" to plan.newSpent,
+                "lastTxId" to plan.txId,
+                "updatedAt" to nowTs
+            )
+        )
+        tx.set(
+            tRef,
+            mapOf(
+                "id" to plan.txId,
+                "userId" to plan.userId,
+                "type" to plan.type.key,
+                "amount" to plan.cost,
+                "direction" to "debit",
+                "reason" to plan.reason.take(180),
+                "balanceAfter" to plan.newBalance,
+                "referenceId" to plan.referenceId.take(128),
+                "createdAt" to nowTs
+            )
+        )
+    }
+
     private suspend fun deductAtomic(
         userId: String,
         txId: String,

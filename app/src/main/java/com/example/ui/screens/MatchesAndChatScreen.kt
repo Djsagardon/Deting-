@@ -49,6 +49,7 @@ import com.example.ui.components.BondlyNetworkImage
 import com.example.ui.components.EmptyState
 import com.example.ui.components.ErrorState
 import com.example.ui.components.FullScreenImageViewer
+import com.example.ui.components.InsufficientBcoinPrompt
 import com.example.ui.components.LoadingState
 import com.example.ui.theme.*
 import com.example.ads.BondlyAdManager
@@ -63,6 +64,7 @@ import com.example.util.ChatSafetyModerationEngine
 import com.example.util.ContactProtectionBlockedException
 import com.example.util.ContactProtectionDetector
 import com.example.util.ContactSharingFilter
+import com.example.util.InsufficientBcoinException
 import com.example.util.NetworkConnectivityManager
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -82,7 +84,9 @@ fun MatchesAndChatScreen(
     initialPartnerUid: String? = null,
     onClearInitialPartner: () -> Unit = {},
     onChatActiveChanged: (Boolean) -> Unit = {},
-    onActiveMatchChanged: (String?) -> Unit = {}
+    onActiveMatchChanged: (String?) -> Unit = {},
+    onInsufficientBcoin: (InsufficientBcoinPrompt) -> Unit = {},
+    onAccountRequired: () -> Unit = {}
 ) {
     val palette = BondlyTheme.colors
     val context = LocalContext.current
@@ -208,7 +212,14 @@ fun MatchesAndChatScreen(
             repository = repository,
             onBack = { selectedMatch = null },
             onStartCall = { isVideo -> onStartCall(partnerUid, partnerName, isVideo) },
-            onViewProfile = { onNavigateToPublicProfile(partnerUid) }
+            onViewProfile = { onNavigateToPublicProfile(partnerUid) },
+            onInsufficientBcoin = onInsufficientBcoin,
+            onAccountRequired = {
+                if (currentUserId.isBlank() || !currentUserProfile.profileCompleted) {
+                    onAccountRequired()
+                }
+            },
+            isAccountComplete = currentUserId.isNotBlank() && currentUserProfile.profileCompleted
         )
         return
     }
@@ -970,7 +981,10 @@ fun ActiveChatView(
     repository: BondlyRepository,
     onBack: () -> Unit,
     onStartCall: (Boolean) -> Unit,
-    onViewProfile: () -> Unit
+    onViewProfile: () -> Unit,
+    onInsufficientBcoin: (InsufficientBcoinPrompt) -> Unit = {},
+    onAccountRequired: () -> Unit = {},
+    isAccountComplete: Boolean = true
 ) {
     val palette = BondlyTheme.colors
     val context = LocalContext.current
@@ -1442,53 +1456,44 @@ fun ActiveChatView(
                 color = if (quotaExhausted) palette.warningSoft else palette.cardElevated,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = when {
-                            isAdmin || dailyUsage.isUnlimited -> "Unlimited messages (Admin)"
-                            quotaExhausted -> "Daily limit reached (20/20). Resets at 12:00 AM IST."
-                            else -> "Remaining messages today: ${dailyUsage.remainingMessages} / ${dailyUsage.dailyMessageLimit}"
-                        },
-                        color = when {
-                            isAdmin || dailyUsage.isUnlimited -> OnlineGreen
-                            quotaExhausted -> WarningOrange
-                            dailyUsage.remainingMessages <= 5 -> WarningOrange
-                            else -> palette.textMuted
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.testTag("chat_daily_quota_label")
-                    )
-                }
-                if (!isAdmin) {
-                    HorizontalDivider(color = palette.border.copy(alpha = 0.4f), thickness = 0.5.dp)
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Shield,
-                            contentDescription = null,
-                            tint = palette.textMuted,
-                            modifier = Modifier.size(12.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = ChatSafetyModerationEngine.PRIVACY_DISCLOSURE_CHAT,
-                            color = palette.textMuted,
+                            text = when {
+                                isAdmin || dailyUsage.isUnlimited -> "Unlimited messages (Admin)"
+                                quotaExhausted -> "Daily limit reached (20/20). Resets at 12:00 AM IST."
+                                else -> "Remaining messages today: ${dailyUsage.remainingMessages} / ${dailyUsage.dailyMessageLimit}"
+                            },
+                            color = when {
+                                isAdmin || dailyUsage.isUnlimited -> OnlineGreen
+                                quotaExhausted -> WarningOrange
+                                dailyUsage.remainingMessages <= 5 -> WarningOrange
+                                else -> palette.textMuted
+                            },
                             style = MaterialTheme.typography.labelSmall,
-                            fontSize = 10.sp,
-                            maxLines = 2,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("chat_privacy_disclosure")
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .testTag("chat_daily_quota_label")
                         )
+                        if (!isAdmin && com.example.util.BcoinPolicy.activeConfig.messageDeductionsEnabled) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "${com.example.util.BcoinPolicy.activeConfig.messageCost} Bcoin / msg",
+                                color = BondlyGold,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                modifier = Modifier.testTag("chat_bcoin_cost_label")
+                            )
+                        }
                     }
                 }
             }
@@ -1544,6 +1549,10 @@ fun ActiveChatView(
                         onClick = {
                             val toSend = inputText.trim()
                             if (toSend.isNotEmpty() && !isSending && !quotaExhausted) {
+                                if (!isAccountComplete || currentUserId.isBlank()) {
+                                    onAccountRequired()
+                                    return@IconButton
+                                }
                                 if (!NetworkConnectivityManager.isConnected()) {
                                     Toast.makeText(
                                         context,
@@ -1586,6 +1595,15 @@ fun ActiveChatView(
                                         pendingClientMessageId = null
                                     }.onFailure { err ->
                                         when (err) {
+                                            is InsufficientBcoinException -> {
+                                                onInsufficientBcoin(
+                                                    InsufficientBcoinPrompt(
+                                                        actionLabel = "send a message",
+                                                        required = err.required,
+                                                        available = err.available
+                                                    )
+                                                )
+                                            }
                                             is ChatModerationBlockedException -> {
                                                 activeSafetyWarning = err.decision to err.violationCount
                                             }

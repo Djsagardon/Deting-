@@ -32,9 +32,11 @@ import androidx.compose.ui.unit.dp
 import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.ui.components.*
+import com.example.ui.components.InsufficientBcoinPrompt
 import com.example.ui.theme.*
 import com.example.util.BondlyImageCache
 import com.example.util.BondlyImageTier
+import com.example.util.InsufficientBcoinException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -48,7 +50,9 @@ fun PublicProfileScreen(
     onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit,
     onReportUser: (targetUid: String, targetName: String) -> Unit,
     onNavigateToChat: ((String) -> Unit)? = null,
-    adminStatusRefreshKey: String = ""
+    adminStatusRefreshKey: String = "",
+    onInsufficientBcoin: (InsufficientBcoinPrompt) -> Unit = {},
+    onAccountRequired: () -> Unit = {}
 ) {
     val palette = BondlyTheme.colors
     val context = LocalContext.current
@@ -58,21 +62,39 @@ fun PublicProfileScreen(
     val usePublicStream = remember(targetUserId, currentUserId) {
         BondlyRepository.shouldUsePublicProfileStream(targetUserId, currentUserId)
     }
-    val targetProfileFlow = remember(targetUserId, currentUserId, retryKey) {
+    val publicProfileStateFlow = remember(targetUserId, currentUserId, retryKey) {
         if (usePublicStream) {
-            repository.observePublicProfile(targetUserId)
+            repository.observePublicProfileState(targetUserId)
         } else {
-            repository.observeProfile(targetUserId)
+            null
         }
     }
-    val targetProfile by targetProfileFlow.collectAsState(initial = null)
+    val privateProfileFlow = remember(targetUserId, currentUserId, retryKey) {
+        if (!usePublicStream) {
+            repository.observeProfile(targetUserId)
+        } else {
+            null
+        }
+    }
+    val publicProfileState = publicProfileStateFlow?.collectAsState(initial = BondlyRepository.PublicProfileState.Loading)?.value
+    val privateProfile = privateProfileFlow?.collectAsState(initial = null)?.value
+    val targetProfile = if (usePublicStream) {
+        (publicProfileState as? BondlyRepository.PublicProfileState.Found)?.profile
+    } else {
+        privateProfile
+    }
     val effectiveTargetUid = targetProfile?.userId?.ifBlank { targetUserId } ?: targetUserId
 
     var profileLoadTimedOut by remember(targetUserId, retryKey) {
         mutableStateOf(targetUserId.isBlank())
     }
-    LaunchedEffect(targetUserId, targetProfile, retryKey) {
+    LaunchedEffect(targetUserId, publicProfileState, targetProfile, retryKey) {
         if (targetUserId.isBlank()) {
+            profileLoadTimedOut = true
+            return@LaunchedEffect
+        }
+        if (usePublicStream && publicProfileState is BondlyRepository.PublicProfileState.NotFound) {
+            // Immediately show unavailable when Firestore confirms document missing or deleted
             profileLoadTimedOut = true
             return@LaunchedEffect
         }
@@ -705,16 +727,35 @@ fun PublicProfileScreen(
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                             IconButton(
                                                 onClick = {
+                                                    if (currentUserId.isBlank()) {
+                                                        onAccountRequired()
+                                                        return@IconButton
+                                                    }
                                                     if (!isProcessingAction && !isOutgoingPending) {
                                                         isProcessingAction = true
                                                         coroutineScope.launch {
+                                                            if (!repository.verifyPublicProfileActive(profile.userId)) {
+                                                                profileLoadTimedOut = true
+                                                                isProcessingAction = false
+                                                                return@launch
+                                                            }
                                                             val matchRes = repository.sendLike(profile.userId)
                                                             isProcessingAction = false
                                                             matchRes.onSuccess { mutual ->
                                                                 likeSent = true
                                                                 actionFeedback = if (mutual) "It's a Mutual Match! Chat is now unlocked." else "Match request sent!"
                                                             }.onFailure { err ->
-                                                                actionFeedback = err.localizedMessage ?: "Failed to send request"
+                                                                if (err is InsufficientBcoinException) {
+                                                                    onInsufficientBcoin(
+                                                                        InsufficientBcoinPrompt(
+                                                                            actionLabel = "send a match request",
+                                                                            required = err.required,
+                                                                            available = err.available
+                                                                        )
+                                                                    )
+                                                                } else {
+                                                                    actionFeedback = err.localizedMessage ?: "Failed to send request"
+                                                                }
                                                             }
                                                         }
                                                     }

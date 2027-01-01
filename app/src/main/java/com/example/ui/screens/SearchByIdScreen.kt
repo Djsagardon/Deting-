@@ -32,6 +32,8 @@ import com.example.util.BondlyErrorClassifier
 import com.example.util.BondlyImageTier
 import com.example.util.NetworkConnectivityManager
 import com.example.util.NoInternetException
+import com.example.ui.components.InsufficientBcoinPrompt
+import com.example.util.InsufficientBcoinException
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -54,7 +56,9 @@ fun SearchByIdScreen(
     onViewProfile: (String) -> Unit,
     onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit,
     isCurrentAdmin: Boolean = false,
-    onNavigateToChat: ((String) -> Unit)? = null
+    onNavigateToChat: ((String) -> Unit)? = null,
+    onInsufficientBcoin: (InsufficientBcoinPrompt) -> Unit = {},
+    onAccountRequired: () -> Unit = {}
 ) {
     val palette = BondlyTheme.colors
     val context = LocalContext.current
@@ -72,7 +76,17 @@ fun SearchByIdScreen(
     val safeOpenProfile: (String) -> Unit = { targetUid ->
         val cleanUid = targetUid.trim()
         if (cleanUid.isNotEmpty()) {
-            onViewProfile(cleanUid)
+            coroutineScope.launch {
+                val active = repository.verifyPublicProfileActive(cleanUid)
+                if (!active) {
+                    searchResultState = null
+                    searchError = "This profile is no longer available."
+                    errorCategory = SearchErrorCategory.NOT_FOUND
+                    Toast.makeText(context, "This profile is no longer available.", Toast.LENGTH_SHORT).show()
+                } else {
+                    onViewProfile(cleanUid)
+                }
+            }
         } else {
             Toast.makeText(context, "Unable to open this profile. Please search again.", Toast.LENGTH_SHORT).show()
         }
@@ -461,8 +475,20 @@ fun SearchByIdScreen(
                                             enabled = !isSendingRequest,
                                             isLoading = isSendingRequest,
                                             onClick = {
+                                                if (currentUserId.isBlank()) {
+                                                    onAccountRequired()
+                                                    return@PrimaryButton
+                                                }
                                                 isSendingRequest = true
                                                 coroutineScope.launch {
+                                                    if (!repository.verifyPublicProfileActive(result.userId)) {
+                                                        searchResultState = null
+                                                        searchError = "This profile is no longer available."
+                                                        errorCategory = SearchErrorCategory.NOT_FOUND
+                                                        Toast.makeText(context, "This profile is no longer available.", Toast.LENGTH_SHORT).show()
+                                                        isSendingRequest = false
+                                                        return@launch
+                                                    }
                                                     val res = repository.sendLike(result.userId)
                                                     res.onSuccess { isMutual ->
                                                         searchResultState = if (isMutual) {
@@ -473,7 +499,17 @@ fun SearchByIdScreen(
                                                         val msg = if (isMutual) "It's a Match with ${result.displayName}!" else "Match request sent to ${result.displayName}!"
                                                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                                     }.onFailure { err ->
-                                                        Toast.makeText(context, err.localizedMessage ?: "Could not send match request", Toast.LENGTH_SHORT).show()
+                                                        if (err is InsufficientBcoinException) {
+                                                            onInsufficientBcoin(
+                                                                InsufficientBcoinPrompt(
+                                                                    actionLabel = "send a match request",
+                                                                    required = err.required,
+                                                                    available = err.available
+                                                                )
+                                                            )
+                                                        } else {
+                                                            Toast.makeText(context, err.localizedMessage ?: "Could not send match request", Toast.LENGTH_SHORT).show()
+                                                        }
                                                     }
                                                     isSendingRequest = false
                                                 }

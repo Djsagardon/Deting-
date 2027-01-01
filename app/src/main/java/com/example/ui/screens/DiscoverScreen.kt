@@ -30,9 +30,12 @@ import com.example.data.model.UserProfile
 import com.example.data.repository.BondlyRepository
 import com.example.ui.components.*
 import com.example.ui.theme.*
+import android.content.Context
+import com.example.util.AsiaKolkataTime
 import com.example.util.BondlyErrorClassifier
 import com.example.util.BondlyImageCache
 import com.example.util.BondlyImageTier
+import com.example.util.InsufficientBcoinException
 import kotlinx.coroutines.launch
 
 @Composable
@@ -45,14 +48,28 @@ fun DiscoverScreen(
     onNavigateToChat: (String) -> Unit,
     onStartCall: (targetUid: String, targetName: String, isVideo: Boolean) -> Unit,
     isCurrentAdmin: Boolean = false,
-    onAdminDirectMessage: ((String) -> Unit)? = null
+    onAdminDirectMessage: ((String) -> Unit)? = null,
+    onInsufficientBcoin: (InsufficientBcoinPrompt) -> Unit = {},
+    onAccountRequired: () -> Unit = {}
 ) {
     val palette = BondlyTheme.colors
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
 
+    val todayKey = remember { AsiaKolkataTime.todayDateKey() }
+    val historyPrefs = remember(context) {
+        context.getSharedPreferences("discover_acted_history", Context.MODE_PRIVATE)
+    }
+    val historyPrefKey = remember(currentUserId, todayKey) { "${currentUserId}_$todayKey" }
+
     var batchProfiles by remember { mutableStateOf<List<UserProfile>>(emptyList()) }
-    var actedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var actedIds by remember(historyPrefKey) {
+        val saved = if (currentUserId.isNotBlank()) {
+            historyPrefs.getStringSet(historyPrefKey, emptySet())?.toSet().orEmpty()
+        } else emptySet()
+        mutableStateOf(saved)
+    }
+    var deletedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var sessionSeenIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var isLoading by remember { mutableStateOf(true) }
     var isRefreshing by remember { mutableStateOf(false) }
@@ -64,20 +81,49 @@ fun DiscoverScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var matchedUser by remember { mutableStateOf<UserProfile?>(null) }
     var isSwiping by remember { mutableStateOf(false) }
+    var inFlightProfileId by remember { mutableStateOf<String?>(null) }
+
+    fun markProfileActed(targetUid: String) {
+        if (targetUid.isBlank()) return
+        val updated = actedIds + targetUid
+        actedIds = updated
+        if (currentUserId.isNotBlank()) {
+            historyPrefs.edit().putStringSet(historyPrefKey, updated).apply()
+        }
+    }
+
+    fun dropDeletedProfile(targetUid: String) {
+        if (targetUid.isBlank()) return
+        deletedIds = deletedIds + targetUid
+        batchProfiles = batchProfiles.filterNot { it.userId == targetUid }
+        Toast.makeText(
+            context,
+            "This profile is no longer available.",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    fun ensureAccountReady(): Boolean {
+        if (currentUserId.isBlank() || currentUserProfile == null || !currentUserProfile.profileCompleted) {
+            onAccountRequired()
+            return false
+        }
+        return true
+    }
 
     fun loadRecommendations(isRefresh: Boolean) {
         if (currentUserId.isBlank()) return
         coroutineScope.launch {
             if (isRefresh) isRefreshing = true else isLoading = true
             errorMessage = null
-            val excludeList = (actedIds + if (isRefresh) batchProfiles.map { it.userId } else emptyList()).distinct()
+            val excludeList = (actedIds + deletedIds + if (isRefresh) batchProfiles.map { it.userId } else emptyList()).distinct()
             val result = repository.fetchDiscoverRecommendations(
                 excludeIds = excludeList,
                 batchSize = 10
             )
             result.onSuccess { batch ->
                 val fresh = batch.profiles
-                    .filter { it.userId != currentUserId && it.userId !in actedIds }
+                    .filter { it.userId != currentUserId && it.userId !in actedIds && it.userId !in deletedIds }
                     .distinctBy { it.userId }
                 batchProfiles = fresh
                 sessionSeenIds = sessionSeenIds + fresh.map { it.userId }
@@ -114,10 +160,11 @@ fun DiscoverScreen(
         }
     }
 
-    val candidates = remember(batchProfiles, actedIds, currentUserId) {
+    val candidates = remember(batchProfiles, actedIds, deletedIds, currentUserId) {
         batchProfiles.filter {
             it.userId != currentUserId &&
                 it.userId !in actedIds &&
+                it.userId !in deletedIds &&
                 it.profileCompleted &&
                 it.profilePhotoUrls.isNotEmpty()
         }
@@ -304,6 +351,18 @@ fun DiscoverScreen(
             } else {
                 val currentCandidate = candidates.first()
 
+                // Observe the currently shown profile in real time so if it is deleted in Firestore,
+                // it disappears immediately and loads the next profile WITHOUT deducting a credit.
+                val liveCandidateState by remember(currentCandidate.userId) {
+                    repository.observePublicProfileState(currentCandidate.userId)
+                }.collectAsState(initial = BondlyRepository.PublicProfileState.Loading)
+
+                LaunchedEffect(liveCandidateState, currentCandidate.userId) {
+                    if (liveCandidateState is BondlyRepository.PublicProfileState.NotFound) {
+                        dropDeletedProfile(currentCandidate.userId)
+                    }
+                }
+
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -312,6 +371,38 @@ fun DiscoverScreen(
                         .align(Alignment.CenterHorizontally),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    // Bengali Discover credit & gesture instruction banner (matches Swipe Up to Pass)
+                    if (!isUnlimited) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = palette.cardElevated,
+                            border = BorderStroke(1.dp, palette.border),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("discover_credit_instruction_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Info,
+                                    contentDescription = null,
+                                    tint = palette.brandPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "প্রথম প্রোফাইল দেখা ফ্রি। এরপর প্রতিটি অ্যাকশনে (উপরে সোয়াইপ / Pass / Match Request / Super Like) ১টি Discover ক্রেডিট খরচ হবে।",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+                    }
+
                     ProfileCard(
                         profile = currentCandidate,
                         isProcessing = isSwiping,
@@ -319,12 +410,34 @@ fun DiscoverScreen(
                             .weight(1f)
                             .fillMaxWidth(),
                         onLike = {
-                            if (!isSwiping) {
-                                isSwiping = true
-                                coroutineScope.launch {
-                                    val result = repository.sendLike(currentCandidate.userId)
+                            if (!ensureAccountReady()) return@ProfileCard
+                            val targetId = currentCandidate.userId
+                            if (isSwiping || inFlightProfileId == targetId) return@ProfileCard
+                            if (!isUnlimited && limitReached) {
+                                Toast.makeText(
+                                    context,
+                                    "Daily Discover limit reached ($dailyLimit/$dailyLimit). Resets at 12:00 AM IST.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                return@ProfileCard
+                            }
+                            isSwiping = true
+                            inFlightProfileId = targetId
+                            coroutineScope.launch {
+                                try {
+                                    if (!repository.verifyPublicProfileActive(targetId)) {
+                                        dropDeletedProfile(targetId)
+                                        return@launch
+                                    }
+                                    val result = repository.sendLike(targetId)
                                     result.onSuccess { isMutual ->
-                                        actedIds = actedIds + currentCandidate.userId
+                                        repository.consumeDiscoverCreditForAction(targetId).onSuccess { credit ->
+                                            usedToday = credit.usedToday
+                                            dailyLimit = credit.dailyLimit
+                                            limitReached = credit.limitReached
+                                            isUnlimited = credit.isUnlimited
+                                        }
+                                        markProfileActed(targetId)
                                         if (isMutual) {
                                             matchedUser = currentCandidate
                                         } else {
@@ -335,41 +448,109 @@ fun DiscoverScreen(
                                             ).show()
                                         }
                                     }.onFailure { err ->
-                                        Toast.makeText(
-                                            context,
-                                            err.localizedMessage ?: "Could not send match request",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
+                                        if (err is InsufficientBcoinException) {
+                                            onInsufficientBcoin(
+                                                InsufficientBcoinPrompt(
+                                                    actionLabel = "send a match request",
+                                                    required = err.required,
+                                                    available = err.available
+                                                )
+                                            )
+                                        } else {
+                                            Toast.makeText(
+                                                context,
+                                                err.localizedMessage ?: "Could not send match request",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
                                     }
+                                } finally {
+                                    inFlightProfileId = null
                                     isSwiping = false
                                 }
                             }
                         },
                         onPass = {
-                            if (!isSwiping) {
-                                isSwiping = true
-                                val rejectedId = currentCandidate.userId
-                                actedIds = actedIds + rejectedId
-                                coroutineScope.launch {
+                            if (!ensureAccountReady()) return@ProfileCard
+                            val rejectedId = currentCandidate.userId
+                            if (isSwiping || inFlightProfileId == rejectedId) return@ProfileCard
+                            if (!isUnlimited && limitReached) {
+                                Toast.makeText(
+                                    context,
+                                    "Daily Discover limit reached ($dailyLimit/$dailyLimit). Resets at 12:00 AM IST.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                return@ProfileCard
+                            }
+                            isSwiping = true
+                            inFlightProfileId = rejectedId
+                            coroutineScope.launch {
+                                try {
+                                    if (!repository.verifyPublicProfileActive(rejectedId)) {
+                                        dropDeletedProfile(rejectedId)
+                                        return@launch
+                                    }
+                                    val creditResult = repository.consumeDiscoverCreditForAction(rejectedId)
+                                    val credit = creditResult.getOrNull()
+                                    if (credit == null) {
+                                        Toast.makeText(
+                                            context,
+                                            creditResult.exceptionOrNull()?.localizedMessage
+                                                ?: "Could not update Discover limit.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        return@launch
+                                    }
+                                    usedToday = credit.usedToday
+                                    dailyLimit = credit.dailyLimit
+                                    limitReached = credit.limitReached
+                                    isUnlimited = credit.isUnlimited
+
                                     val rejResult = repository.rejectUser(rejectedId)
-                                    rejResult.onFailure { err ->
+                                    rejResult.onSuccess {
+                                        markProfileActed(rejectedId)
+                                    }.onFailure { err ->
                                         Toast.makeText(
                                             context,
                                             err.localizedMessage ?: "Could not save pass",
                                             Toast.LENGTH_SHORT
                                         ).show()
                                     }
+                                } finally {
+                                    inFlightProfileId = null
                                     isSwiping = false
                                 }
                             }
                         },
                         onSuperLike = {
-                            if (!isSwiping) {
-                                isSwiping = true
-                                coroutineScope.launch {
-                                    val result = repository.sendLike(currentCandidate.userId, type = "superlike")
+                            if (!ensureAccountReady()) return@ProfileCard
+                            val targetId = currentCandidate.userId
+                            if (isSwiping || inFlightProfileId == targetId) return@ProfileCard
+                            if (!isUnlimited && limitReached) {
+                                Toast.makeText(
+                                    context,
+                                    "Daily Discover limit reached ($dailyLimit/$dailyLimit). Resets at 12:00 AM IST.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                return@ProfileCard
+                            }
+                            isSwiping = true
+                            inFlightProfileId = targetId
+                            coroutineScope.launch {
+                                try {
+                                    if (!repository.verifyPublicProfileActive(targetId)) {
+                                        dropDeletedProfile(targetId)
+                                        return@launch
+                                    }
+                                    val result = repository.sendLike(targetId, type = "superlike")
                                     result.onSuccess { isMutual ->
-                                        actedIds = actedIds + currentCandidate.userId
+                                        repository.consumeDiscoverCreditForAction(targetId).onSuccess { credit ->
+                                            usedToday = credit.usedToday
+                                            dailyLimit = credit.dailyLimit
+                                            limitReached = credit.limitReached
+                                            isUnlimited = credit.isUnlimited
+                                        }
+                                        markProfileActed(targetId)
                                         if (isMutual) {
                                             matchedUser = currentCandidate
                                         } else {
@@ -380,18 +561,38 @@ fun DiscoverScreen(
                                             ).show()
                                         }
                                     }.onFailure { err ->
-                                        Toast.makeText(
-                                            context,
-                                            err.localizedMessage ?: "Could not send super like",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
+                                        if (err is InsufficientBcoinException) {
+                                            onInsufficientBcoin(
+                                                InsufficientBcoinPrompt(
+                                                    actionLabel = "send a super like",
+                                                    required = err.required,
+                                                    available = err.available
+                                                )
+                                            )
+                                        } else {
+                                            Toast.makeText(
+                                                context,
+                                                err.localizedMessage ?: "Could not send super like",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
                                     }
+                                } finally {
+                                    inFlightProfileId = null
                                     isSwiping = false
                                 }
                             }
                         },
                         onViewDetails = {
-                            onNavigateToProfileDetails(currentCandidate.userId)
+                            if (!ensureAccountReady()) return@ProfileCard
+                            val targetId = currentCandidate.userId
+                            coroutineScope.launch {
+                                if (!repository.verifyPublicProfileActive(targetId)) {
+                                    dropDeletedProfile(targetId)
+                                } else {
+                                    onNavigateToProfileDetails(targetId)
+                                }
+                            }
                         }
                     )
 

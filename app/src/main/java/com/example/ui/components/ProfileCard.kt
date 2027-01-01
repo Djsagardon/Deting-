@@ -70,6 +70,7 @@ fun ProfileCard(
         profile.verificationStatus.equals("verified", ignoreCase = true) || profile.isAdmin
     }
 
+    var swipeTriggered by remember(profile.userId) { mutableStateOf(false) }
     var dragOffsetY by remember(profile.userId) { mutableFloatStateOf(0f) }
     val animatedOffsetY by animateFloatAsState(
         targetValue = dragOffsetY,
@@ -81,14 +82,18 @@ fun ProfileCard(
         modifier = modifier
             .fillMaxWidth()
             .offset { IntOffset(0, animatedOffsetY.roundToInt()) }
-            .pointerInput(profile.userId) {
+            .pointerInput(profile.userId, isProcessing) {
                 detectVerticalDragGestures(
                     onDragEnd = {
-                        if (dragOffsetY < -200f) {
+                        if (!isProcessing && !swipeTriggered && dragOffsetY < -200f) {
+                            swipeTriggered = true
                             coroutineScope.launch {
                                 dragOffsetY = -1200f
                                 delay(120)
                                 onPass()
+                                // Reset offset in case action failed and card stays visible
+                                dragOffsetY = 0f
+                                swipeTriggered = false
                             }
                         } else {
                             dragOffsetY = 0f
@@ -98,6 +103,7 @@ fun ProfileCard(
                         dragOffsetY = 0f
                     },
                     onVerticalDrag = { change, dragAmount ->
+                        if (isProcessing || swipeTriggered) return@detectVerticalDragGestures
                         change.consume()
                         if (dragAmount < 0 || dragOffsetY < 0) {
                             dragOffsetY = (dragOffsetY + dragAmount).coerceAtMost(0f)
@@ -327,7 +333,8 @@ fun ProfileCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(
-                            onClick = onPass,
+                            onClick = { if (!isProcessing) onPass() },
+                            enabled = !isProcessing,
                             modifier = Modifier
                                 .size(54.dp)
                                 .clip(CircleShape)
@@ -339,7 +346,8 @@ fun ProfileCard(
                         }
 
                         IconButton(
-                            onClick = onSuperLike,
+                            onClick = { if (!isProcessing) onSuperLike() },
+                            enabled = !isProcessing,
                             modifier = Modifier
                                 .size(48.dp)
                                 .clip(CircleShape)
@@ -351,7 +359,8 @@ fun ProfileCard(
                         }
 
                         IconButton(
-                            onClick = onViewDetails,
+                            onClick = { if (!isProcessing) onViewDetails() },
+                            enabled = !isProcessing,
                             modifier = Modifier
                                 .size(48.dp)
                                 .clip(CircleShape)

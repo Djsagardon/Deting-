@@ -14,14 +14,11 @@ class InsufficientBcoinException(
 /**
  * Policy options controlling how Bcoin credits and deductions behave.
  *
- * IMPORTANT REVIEW NOTE:
  * - Existing pre-Bcoin accounts MUST NOT receive the Welcome Bonus retroactively.
- * - Deduction enforcement flags default to `false` until the app owner reviews and confirms:
- *   1. How existing accounts (starting at 0 Bcoin) should be transitioned before deductions turn on.
- *   2. Whether partial 5-minute call blocks should be rounded up or only completed blocks billed.
- *   3. Whether only the caller or both call participants should be billed.
- * - When enabled, all deductions run through atomic, idempotent Firestore transactions with
+ * - All deductions run through atomic, idempotent Firestore transactions with
  *   negative-balance guards and immutable transaction ledger entries.
+ * - Existing prices are preserved: Welcome Bonus 10, Rewarded Ad 1, Match Request 1,
+ *   Message Sent 1, Audio Call 3 per 5-minute block, Video Call 5 per 5-minute block.
  */
 data class BcoinConfig(
     val welcomeBonusAmount: Long = BcoinPolicy.WELCOME_BONUS_AMOUNT,
@@ -32,9 +29,9 @@ data class BcoinConfig(
     val audioCallCostPerBlock: Long = BcoinPolicy.AUDIO_CALL_COST_PER_BLOCK,
     val callBlockDurationSeconds: Int = BcoinPolicy.CALL_BLOCK_SECONDS,
     val welcomeBonusEnabled: Boolean = true,
-    val matchRequestDeductionsEnabled: Boolean = false,
-    val messageDeductionsEnabled: Boolean = false,
-    val callDeductionsEnabled: Boolean = false,
+    val matchRequestDeductionsEnabled: Boolean = true,
+    val messageDeductionsEnabled: Boolean = true,
+    val callDeductionsEnabled: Boolean = true,
     val chargePartialCallBlocks: Boolean = false,
     val chargeCallReceiver: Boolean = false
 )

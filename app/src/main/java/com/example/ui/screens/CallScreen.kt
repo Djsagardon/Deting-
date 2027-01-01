@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.Manifest
 import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
@@ -32,6 +33,8 @@ import androidx.core.content.ContextCompat
 import com.example.data.model.CallSession
 import com.example.data.repository.BondlyRepository
 import com.example.data.webrtc.CallConnectionState
+import com.example.data.webrtc.CallSignalingPolicy
+import com.example.data.webrtc.IceCandidateDeduplicator
 import com.example.data.webrtc.WebRtcCallManager
 import com.example.service.BondlyNotificationManager
 import com.example.service.IncomingCallRingtoneController
@@ -70,6 +73,7 @@ fun CallScreen(
     }
     var permissionDeniedError by remember(callId) { mutableStateOf(false) }
     val receivedCandidateIds = remember(callId) { mutableSetOf<String>() }
+    val receivedCandidateDeduplicator = remember(callId) { IceCandidateDeduplicator() }
 
     val callManager = remember(callId) {
         WebRtcCallManager(
@@ -176,6 +180,19 @@ fun CallScreen(
                     )
                     if (res.isSuccess) {
                         lastChargedBlock = blockIdx
+                    } else if (res.exceptionOrNull() is com.example.util.InsufficientBcoinException) {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Call ended: insufficient Bcoins to continue.",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                        if (!hasEndedRemotelyOrFinished) {
+                            hasEndedRemotelyOrFinished = true
+                            repository.updateCallStatus(callId, "ended", callDuration, bypassConnectivityCheck = true)
+                            callManager.endCall()
+                            onCallFinished()
+                        }
+                        break
                     }
                 }
             }
@@ -187,6 +204,22 @@ fun CallScreen(
             IncomingCallRingtoneController.stop(callId)
             callManager.release()
             com.example.ads.BondlyAdManager.recordCallEnded()
+        }
+    }
+
+    BackHandler {
+        if (!hasEndedRemotelyOrFinished) {
+            hasEndedRemotelyOrFinished = true
+            coroutineScope.launch {
+                val duration = callDuration
+                callManager.endCall("Call ended by user")
+                kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                    repository.updateCallStatus(callId, "ended", duration, bypassConnectivityCheck = true)
+                }
+                onCallFinished()
+            }
+        } else {
+            finishCallUiOnce()
         }
     }
 
@@ -301,7 +334,9 @@ fun CallScreen(
                         for (cand in candidates) {
                             if (cand.id.isNotEmpty() && cand.id !in receivedCandidateIds) {
                                 receivedCandidateIds.add(cand.id)
-                                callManager.addRemoteIceCandidate(cand.sdpMid, cand.sdpMLineIndex, cand.sdp)
+                                if (receivedCandidateDeduplicator.markIfNew(cand.sdpMid, cand.sdpMLineIndex, cand.sdp)) {
+                                    callManager.addRemoteIceCandidate(cand.sdpMid, cand.sdpMLineIndex, cand.sdp)
+                                }
                             }
                         }
                     }
@@ -334,7 +369,7 @@ fun CallScreen(
                             }
 
                             if (!hasEndedRemotelyOrFinished &&
-                                session.status in setOf("ended", "rejected", "missed", "timeout", "busy", "failed")
+                                CallSignalingPolicy.isTerminalStatus(session.status)
                             ) {
                                 hasEndedRemotelyOrFinished = true
                                 Toast.makeText(context, "Call ended", Toast.LENGTH_SHORT).show()
@@ -351,7 +386,9 @@ fun CallScreen(
                         for (cand in candidates) {
                             if (cand.id.isNotEmpty() && cand.id !in receivedCandidateIds) {
                                 receivedCandidateIds.add(cand.id)
-                                callManager.addRemoteIceCandidate(cand.sdpMid, cand.sdpMLineIndex, cand.sdp)
+                                if (receivedCandidateDeduplicator.markIfNew(cand.sdpMid, cand.sdpMLineIndex, cand.sdp)) {
+                                    callManager.addRemoteIceCandidate(cand.sdpMid, cand.sdpMLineIndex, cand.sdp)
+                                }
                             }
                         }
                     }

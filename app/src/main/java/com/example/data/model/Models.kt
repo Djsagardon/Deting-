@@ -1,5 +1,6 @@
 package com.example.data.model
 
+import com.example.util.PresencePolicy
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.Exclude
 import com.google.firebase.firestore.IgnoreExtraProperties
@@ -59,7 +60,8 @@ data class UserProfile(
         publicUserId.isNotBlank() -> publicUserId
         else -> ""
     }
-    @get:Exclude val isCurrentlyOnline: Boolean get() = isOnline && (lastActiveAt == null || (System.currentTimeMillis() - lastActiveAt.toDate().time) < 90_000L)
+    @get:Exclude val isCurrentlyOnline: Boolean
+        get() = PresencePolicy.isActuallyOnline(isOnline, lastActiveAt?.toDate()?.time)
     fun isVisibleOnlineTo(viewerIsAdmin: Boolean = false): Boolean {
         if (!viewerIsAdmin && !showOnlineStatus) return false
         return isCurrentlyOnline
@@ -352,7 +354,8 @@ data class PublicUserIndex(
         publicUserId.isNotBlank() -> publicUserId
         else -> ""
     }
-    @get:Exclude val isCurrentlyOnline: Boolean get() = isOnline && (lastActiveAt == null || (System.currentTimeMillis() - lastActiveAt.toDate().time) < 120_000L)
+    @get:Exclude val isCurrentlyOnline: Boolean
+        get() = PresencePolicy.isActuallyOnline(isOnline, lastActiveAt?.toDate()?.time)
 }
 
 @IgnoreExtraProperties

@@ -12,12 +12,16 @@ import com.example.util.ChatSafetyModerationEngine
 import com.example.util.ContactProtectionBlockedException
 import com.example.util.ContactProtectionDetector
 import com.example.util.DatabasePermissionException
+import com.example.util.DiscoverCreditPolicy
 import com.example.util.GenderDiscoveryPolicy
 import com.example.util.InsufficientBcoinException
 import com.example.util.MemberIdAllocationException
 import com.example.util.NoInternetException
 import com.example.util.NetworkConnectivityManager
+import com.example.data.webrtc.CallSignalingPolicy
 import com.example.util.NotificationExpirationPolicy
+import com.example.util.PresencePolicy
+import com.example.util.RecipientOfflineException
 import com.example.util.ServerTimeoutException
 import com.example.util.ServerUnavailableException
 import com.example.util.UserLevelManager
@@ -391,6 +395,36 @@ class BondlyRepository(
         return getPublicProfileInternal(targetUid.trim(), allowMemberIdResolution = true)
     }
 
+    /**
+     * Explicit loading state for public profile observation so deleted or unavailable profiles
+     * can display an immediate "Profile unavailable" state instead of waiting on a timeout.
+     */
+    sealed class PublicProfileState {
+        data object Loading : PublicProfileState()
+        data class Found(val profile: UserProfile) : PublicProfileState()
+        data object NotFound : PublicProfileState()
+    }
+
+    /**
+     * Verifies directly against the Firestore server that a target public profile still exists
+     * and belongs to an active, completed account.
+     */
+    suspend fun verifyPublicProfileActive(targetUid: String): Boolean {
+        val cleanUid = targetUid.trim()
+        if (cleanUid.isEmpty()) return false
+        if (!NetworkConnectivityManager.isConnected()) return false
+        return try {
+            val snap = firestore.collection("public_profiles").document(cleanUid)
+                .get(Source.SERVER).await()
+            if (!snap.exists()) return false
+            val parsed = UserProfileParser.fromSnapshot(snap) ?: return false
+            DiscoverCreditPolicy.isProfileEligibleStatus(parsed.accountStatus, parsed.profileCompleted)
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "verifyPublicProfileActive($cleanUid) error: ${e.message}")
+            false
+        }
+    }
+
     private suspend fun getPublicProfileInternal(
         targetUid: String,
         allowMemberIdResolution: Boolean
@@ -399,10 +433,19 @@ class BondlyRepository(
         if (!NetworkConnectivityManager.isConnected()) return null
         try {
             val pubSnap = firestore.collection("public_profiles").document(targetUid).get(Source.SERVER).await()
-            if (pubSnap.exists()) {
-                UserProfileParser.fromSnapshot(pubSnap)?.let {
-                    return canonicalizeProfileUserId(it, pubSnap.id)
+            if (!pubSnap.exists()) {
+                // Explicitly missing on server: check member ID fallback only if requested
+                if (allowMemberIdResolution && isLikelyMemberId(targetUid)) {
+                    val resolvedUid = resolveUidByMemberIdFromPublicCollections(targetUid)
+                    if (!resolvedUid.isNullOrBlank() && resolvedUid != targetUid) {
+                        return getPublicProfileInternal(resolvedUid, allowMemberIdResolution = false)
+                    }
                 }
+                return null
+            }
+            UserProfileParser.fromSnapshot(pubSnap)?.let { parsed ->
+                if (!isAccountActive(parsed.accountStatus)) return null
+                return canonicalizeProfileUserId(parsed, pubSnap.id)
             }
         } catch (e: Exception) {
             Log.w("BondlyRepo", "public_profiles read fallback for $targetUid: ${e.message}")
@@ -449,6 +492,7 @@ class BondlyRepository(
             return@callbackFlow
         }
         var fallbackTriggered = false
+        var hadSeenDocument = false
         val closed = java.util.concurrent.atomic.AtomicBoolean(false)
         var activeReg: ListenerRegistration? = null
 
@@ -466,8 +510,12 @@ class BondlyRepository(
                         if (resolvedSnap.metadata.isFromCache && !NetworkConnectivityManager.isConnected()) {
                             return@addSnapshotListener
                         }
-                        UserProfileParser.fromSnapshot(resolvedSnap)?.let {
-                            trySend(canonicalizeProfileUserId(it, resolvedSnap.id))
+                        val parsed = UserProfileParser.fromSnapshot(resolvedSnap)
+                        if (parsed == null || !isAccountActive(parsed.accountStatus)) {
+                            trySend(null)
+                        } else {
+                            hadSeenDocument = true
+                            trySend(canonicalizeProfileUserId(parsed, resolvedSnap.id))
                         }
                     } else if (resolvedSnap != null) {
                         trySend(null)
@@ -501,9 +549,19 @@ class BondlyRepository(
                         return@addSnapshotListener
                     }
                     val parsed = UserProfileParser.fromSnapshot(snapshot)
-                    trySend(parsed?.let { canonicalizeProfileUserId(it, snapshot.id) })
+                    if (parsed == null || !isAccountActive(parsed.accountStatus)) {
+                        trySend(null)
+                    } else {
+                        hadSeenDocument = true
+                        trySend(canonicalizeProfileUserId(parsed, snapshot.id))
+                    }
                 } else if (snapshot != null) {
-                    triggerOneShotFallback()
+                    if (hadSeenDocument || fallbackTriggered) {
+                        // Document was deleted or confirmed missing: emit null immediately so stale UI clears.
+                        trySend(null)
+                    } else {
+                        triggerOneShotFallback()
+                    }
                 }
             }
         awaitClose {
@@ -511,6 +569,30 @@ class BondlyRepository(
             activeReg?.remove()
             activeReg = null
         }
+    }
+
+    /**
+     * Observes a public profile with explicit Loading / Found / NotFound states so screens
+     * react immediately when a Firestore profile document does not exist or is deleted.
+     */
+    fun observePublicProfileState(targetUid: String): Flow<PublicProfileState> = callbackFlow {
+        val cleanTargetUid = targetUid.trim()
+        if (cleanTargetUid.isEmpty()) {
+            trySend(PublicProfileState.NotFound)
+            close()
+            return@callbackFlow
+        }
+        trySend(PublicProfileState.Loading)
+        val collectorJob = launch {
+            observePublicProfile(cleanTargetUid).collect { profile ->
+                if (profile != null) {
+                    trySend(PublicProfileState.Found(profile))
+                } else {
+                    trySend(PublicProfileState.NotFound)
+                }
+            }
+        }
+        awaitClose { collectorJob.cancel() }
     }
 
     suspend fun getProfile(uid: String = currentUid): UserProfile? {
@@ -725,13 +807,13 @@ class BondlyRepository(
         return try {
             val normalizedState = if (appState == "foreground") "foreground" else "background"
             val cleanChatId = if (normalizedState == "foreground") activeChatMatchId.trim().take(128) else ""
-            val nowTs = Timestamp.now()
+            val serverNow = FieldValue.serverTimestamp()
             val updates = mapOf(
                 "userId" to uid,
                 "isOnline" to isOnline,
                 "appState" to normalizedState,
                 "activeChatMatchId" to cleanChatId,
-                "lastActiveAt" to nowTs
+                "lastActiveAt" to serverNow
             )
             firestore.collection("users").document(uid).set(updates, SetOptions.merge()).await()
             try {
@@ -739,7 +821,7 @@ class BondlyRepository(
                 firestore.collection("public_profiles").document(uid).update(
                     mapOf(
                         "isOnline" to isOnline,
-                        "lastActiveAt" to nowTs
+                        "lastActiveAt" to serverNow
                     )
                 ).await()
             } catch (_: Exception) {}
@@ -1527,8 +1609,7 @@ class BondlyRepository(
                 ?: return Result.success(MemberSearchResult(found = false, message = "No Member Found"))
 
             if (!isAdminRequester) {
-                val statusLower = profile.accountStatus.trim().lowercase(Locale.ROOT)
-                if (statusLower in setOf("banned", "suspended", "deleted") || !profile.profileCompleted) {
+                if (!isAccountActive(profile.accountStatus) || !profile.profileCompleted) {
                     return Result.success(MemberSearchResult(found = false, message = "No Member Found"))
                 }
                 val b1 = try {
@@ -2184,55 +2265,16 @@ class BondlyRepository(
                 .sortedByDescending { it.createdAt?.seconds ?: 0L }
                 .take(maxToTake)
 
-            var finalUsedToday = usedToday + chosen.size
-            if (!isAdmin && chosen.isNotEmpty()) {
-                val usageRef = firestore.collection("users").document(myUid)
-                    .collection("daily_usage").document(dateKey)
-                try {
-                    finalUsedToday = firestore.runTransaction { tx ->
-                        val snap = tx.get(usageRef)
-                        val nowTs = Timestamp.now()
-                        if (!snap.exists()) {
-                            val nextCount = chosen.size.coerceIn(1, DAILY_DISCOVER_LIMIT)
-                            tx.set(
-                                usageRef,
-                                mapOf(
-                                    "dateKey" to dateKey,
-                                    "messagesSent" to 0,
-                                    "connectedCallsCount" to 0,
-                                    "discoverImpressionsCount" to nextCount,
-                                    "updatedAt" to nowTs
-                                )
-                            )
-                            nextCount
-                        } else {
-                            val existingCount = (snap.getLong("discoverImpressionsCount") ?: 0L).toInt()
-                            val nextCount = (existingCount + chosen.size).coerceAtMost(DAILY_DISCOVER_LIMIT)
-                            if (nextCount > existingCount) {
-                                tx.update(
-                                    usageRef,
-                                    mapOf(
-                                        "dateKey" to dateKey,
-                                        "discoverImpressionsCount" to nextCount,
-                                        "updatedAt" to nowTs
-                                    )
-                                )
-                            }
-                            nextCount
-                        }
-                    }.await()
-                } catch (quotaErr: Exception) {
-                    Log.w("BondlyRepo", "Discover quota persistence note: ${quotaErr.message}")
-                }
-            }
-
-            val finalRemaining = if (isAdmin) DAILY_DISCOVER_LIMIT else (DAILY_DISCOVER_LIMIT - finalUsedToday).coerceAtLeast(0)
+            // Never deduct Discover credits when opening, loading, refreshing, or retrying Discover.
+            // Credits are deducted atomically strictly on intentional profile actions via
+            // consumeDiscoverCreditForAction().
+            val finalRemaining = if (isAdmin) DAILY_DISCOVER_LIMIT else (DAILY_DISCOVER_LIMIT - usedToday).coerceAtLeast(0)
             Result.success(
                 DiscoverBatchResult(
                     profiles = chosen,
                     remainingDailyImpressions = finalRemaining,
                     dailyLimit = DAILY_DISCOVER_LIMIT,
-                    usedToday = finalUsedToday,
+                    usedToday = usedToday,
                     limitReached = !isAdmin && finalRemaining <= 0,
                     dateKey = dateKey,
                     isUnlimited = isAdmin,
@@ -2246,6 +2288,171 @@ class BondlyRepository(
         }
     }
 
+    private val discoverCreditMutex = Mutex()
+    private val chargedDiscoverProfilesByDate = mutableMapOf<String, MutableSet<String>>()
+
+    data class DiscoverCreditUpdate(
+        val usedToday: Int,
+        val remainingToday: Int,
+        val dailyLimit: Int,
+        val limitReached: Boolean,
+        val wasCharged: Boolean,
+        val isUnlimited: Boolean
+    )
+
+    /**
+     * Atomically deducts exactly 1 Discover credit for an intentional profile action
+     * (pass, swipe up to pass, match request, super like).
+     *
+     * Idempotent per (uid, dateKey, targetUid) so duplicate taps, retries, or recompositions
+     * can never double-charge. Verified admins are exempt. Deleted targets never deduct.
+     */
+    suspend fun consumeDiscoverCreditForAction(
+        targetUid: String,
+        isTargetDeleted: Boolean = false
+    ): Result<DiscoverCreditUpdate> {
+        val cleanTarget = targetUid.trim()
+        val myUid = currentUid
+        if (myUid.isEmpty()) {
+            return Result.failure(Exception("Not logged in"))
+        }
+        val isAdmin = checkIsAdmin(myUid)
+        if (isAdmin) {
+            return Result.success(
+                DiscoverCreditUpdate(
+                    usedToday = 0,
+                    remainingToday = DAILY_DISCOVER_LIMIT,
+                    dailyLimit = DAILY_DISCOVER_LIMIT,
+                    limitReached = false,
+                    wasCharged = false,
+                    isUnlimited = true
+                )
+            )
+        }
+        if (isTargetDeleted || cleanTarget.isEmpty()) {
+            val dateKey = AsiaKolkataTime.todayDateKey()
+            val usageSnap = try {
+                firestore.collection("users").document(myUid)
+                    .collection("daily_usage").document(dateKey)
+                    .get(Source.SERVER).await()
+            } catch (_: Exception) { null }
+            val currentUsed = (usageSnap?.getLong("discoverImpressionsCount") ?: 0L).toInt()
+            val rem = (DAILY_DISCOVER_LIMIT - currentUsed).coerceAtLeast(0)
+            return Result.success(
+                DiscoverCreditUpdate(
+                    usedToday = currentUsed,
+                    remainingToday = rem,
+                    dailyLimit = DAILY_DISCOVER_LIMIT,
+                    limitReached = rem <= 0,
+                    wasCharged = false,
+                    isUnlimited = false
+                )
+            )
+        }
+        if (!NetworkConnectivityManager.isConnected()) {
+            return Result.failure(NoInternetException("No internet connection. Please connect and try again."))
+        }
+
+        return discoverCreditMutex.withLock {
+            try {
+                val dateKey = AsiaKolkataTime.todayDateKey()
+                val cacheKey = "${myUid}_$dateKey"
+                val chargedSet = chargedDiscoverProfilesByDate.getOrPut(cacheKey) { mutableSetOf() }
+                val usageRef = firestore.collection("users").document(myUid)
+                    .collection("daily_usage").document(dateKey)
+
+                if (cleanTarget in chargedSet) {
+                    val snap = usageRef.get(Source.SERVER).await()
+                    val currentUsed = (snap.getLong("discoverImpressionsCount") ?: 0L).toInt()
+                    val rem = (DAILY_DISCOVER_LIMIT - currentUsed).coerceAtLeast(0)
+                    return@withLock Result.success(
+                        DiscoverCreditUpdate(
+                            usedToday = currentUsed,
+                            remainingToday = rem,
+                            dailyLimit = DAILY_DISCOVER_LIMIT,
+                            limitReached = rem <= 0,
+                            wasCharged = false,
+                            isUnlimited = false
+                        )
+                    )
+                }
+
+                var wasCharged = false
+                var limitHit = false
+                val updatedUsed = firestore.runTransaction { tx ->
+                    val snap = tx.get(usageRef)
+                    val existingCount = if (snap.exists()) {
+                        (snap.getLong("discoverImpressionsCount") ?: 0L).toInt()
+                    } else 0
+                    val decision = DiscoverCreditPolicy.evaluateActionCredit(
+                        targetUid = cleanTarget,
+                        usedToday = existingCount,
+                        isAdmin = false,
+                        isTargetDeleted = false,
+                        alreadyChargedProfileIds = chargedSet,
+                        dailyLimit = DAILY_DISCOVER_LIMIT
+                    )
+                    when (decision) {
+                        is DiscoverCreditPolicy.Decision.LimitReached -> {
+                            limitHit = true
+                            existingCount
+                        }
+                        is DiscoverCreditPolicy.Decision.NoCharge -> existingCount
+                        is DiscoverCreditPolicy.Decision.ChargeOne -> {
+                            val nowTs = Timestamp.now()
+                            if (!snap.exists()) {
+                                tx.set(
+                                    usageRef,
+                                    mapOf(
+                                        "dateKey" to dateKey,
+                                        "messagesSent" to 0,
+                                        "connectedCallsCount" to 0,
+                                        "discoverImpressionsCount" to decision.nextUsedCount,
+                                        "updatedAt" to nowTs
+                                    )
+                                )
+                            } else {
+                                tx.update(
+                                    usageRef,
+                                    mapOf(
+                                        "dateKey" to dateKey,
+                                        "discoverImpressionsCount" to decision.nextUsedCount,
+                                        "updatedAt" to nowTs
+                                    )
+                                )
+                            }
+                            wasCharged = true
+                            decision.nextUsedCount
+                        }
+                    }
+                }.await()
+
+                if (wasCharged) {
+                    chargedSet.add(cleanTarget)
+                }
+                val remaining = (DAILY_DISCOVER_LIMIT - updatedUsed).coerceAtLeast(0)
+                if (limitHit) {
+                    Result.failure(Exception("You've reached your daily Discover limit ($DAILY_DISCOVER_LIMIT/$DAILY_DISCOVER_LIMIT). New profiles unlock at 12:00 AM IST."))
+                } else {
+                    Result.success(
+                        DiscoverCreditUpdate(
+                            usedToday = updatedUsed,
+                            remainingToday = remaining,
+                            dailyLimit = DAILY_DISCOVER_LIMIT,
+                            limitReached = remaining <= 0,
+                            wasCharged = wasCharged,
+                            isUnlimited = false
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+    }
+
     fun observeDiscoveryUsers(myGender: String, myPreference: String): Flow<List<UserProfile>> = callbackFlow {
         val myUid = currentUid
         val targetGenders = GenderDiscoveryPolicy.allowedTargetGendersFor(myGender, myPreference)
@@ -2255,10 +2462,11 @@ class BondlyRepository(
             return@callbackFlow
         }
 
+        var exclusionJob: Job? = null
         val reg = firestore.collection("public_profiles")
             .whereEqualTo("profileCompleted", true)
             .limit(60)
-            .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+            .addSnapshotListener(MetadataChanges.EXCLUDE) { snapshot, error ->
                 if (error != null) {
                     Log.e("BondlyRepo", "observeDiscoveryUsers snapshot error: ${error.message}")
                     trySend(emptyList())
@@ -2271,26 +2479,32 @@ class BondlyRepository(
                 }
 
                 val genderFiltered = snapshot?.documents?.mapNotNull { doc ->
-                    UserProfileParser.fromSnapshot(doc)
+                    UserProfileParser.fromSnapshot(doc)?.let { canonicalizeProfileUserId(it, doc.id) }
                 }?.filter { candidate ->
-                    val statusOk = candidate.accountStatus.isBlank() ||
-                        candidate.accountStatus.equals("active", ignoreCase = true)
                     candidate.userId != myUid &&
-                        statusOk &&
-                        candidate.profileCompleted &&
+                        DiscoverCreditPolicy.isProfileEligibleStatus(
+                            candidate.accountStatus,
+                            candidate.profileCompleted
+                        ) &&
                         candidate.displayName.isNotBlank() &&
                         candidate.age >= 18 &&
                         candidate.profilePhotoUrls.isNotEmpty() &&
                         GenderDiscoveryPolicy.isEligibleDiscoverGender(myGender, candidate.gender, myPreference)
                 } ?: emptyList()
 
-                launch {
+                // Cancel any previous in-flight exclusion job so stale snapshots containing
+                // deleted profiles can never overwrite newer snapshots.
+                exclusionJob?.cancel()
+                exclusionJob = launch {
                     val excluded = getExcludedUserIds(myUid)
                     val eligible = genderFiltered.filter { it.userId !in excluded }.distinctBy { it.userId }
                     trySend(eligible)
                 }
             }
-        awaitClose { reg.remove() }
+        awaitClose {
+            exclusionJob?.cancel()
+            reg.remove()
+        }
     }
 
     /**
@@ -2540,26 +2754,35 @@ class BondlyRepository(
                 return Result.failure(Exception("Match request is already pending for ${targetProfile.displayName}"))
             }
 
-            // Configurable Bcoin pre-check (only enforced when owner enables matchRequestDeductionsEnabled)
-            if (BcoinPolicy.activeConfig.matchRequestDeductionsEnabled) {
-                val wallet = bcoinRepository.getWalletOnce(myUid)
-                val available = wallet?.balance ?: 0L
-                val cost = BcoinPolicy.activeConfig.matchRequestCost
-                if (!BcoinPolicy.canAfford(available, cost)) {
-                    return Result.failure(
-                        InsufficientBcoinException(required = cost, available = available, actionLabel = "Match Request")
-                    )
-                }
+            val isAdmin = checkIsAdmin(myUid)
+            val chargeMatchRequest = !isAdmin && BcoinPolicy.activeConfig.matchRequestDeductionsEnabled
+            val matchRequestCost = BcoinPolicy.activeConfig.matchRequestCost
+
+            // Verify target profile still exists and is active right before charging/writing
+            if (!verifyPublicProfileActive(targetUid)) {
+                return Result.failure(Exception("This profile is no longer available."))
             }
 
             val reverseReqId = "${targetUid}_$myUid"
-            val reverseReqSnap = firestore.collection("match_requests").document(reverseReqId).get(Source.SERVER).await()
-            val reverseLikeSnap = firestore.collection("likes").document(reverseReqId).get(Source.SERVER).await()
+            val reverseReqRef = firestore.collection("match_requests").document(reverseReqId)
+            val reverseLikeRef = firestore.collection("likes").document(reverseReqId)
+            val matchRef = firestore.collection("matches").document(matchId)
+            val reqRef = firestore.collection("match_requests").document(reqId)
+            val likeRef = firestore.collection("likes").document(reqId)
+
+            val reverseReqSnap = reverseReqRef.get(Source.SERVER).await()
+            val reverseLikeSnap = reverseLikeRef.get(Source.SERVER).await()
 
             val isMutual = (reverseReqSnap.exists() && reverseReqSnap.getString("status") == "pending") ||
                 reverseLikeSnap.exists()
 
             val nowTs = Timestamp.now()
+            val reasonText = if (targetProfile.displayName.isNotBlank()) {
+                "Match request sent to ${targetProfile.displayName}"
+            } else {
+                "Match request sent"
+            }
+
             if (isMutual) {
                 val u1 = if (myUid < targetUid) myUid else targetUid
                 val u2 = if (myUid < targetUid) targetUid else myUid
@@ -2597,18 +2820,36 @@ class BondlyRepository(
                     updatedAt = nowTs
                 )
 
-                val matchRef = firestore.collection("matches").document(matchId)
                 try {
-                    val batch = firestore.batch()
-                    batch.set(matchRef, match)
-                    if (reverseReqSnap.exists() && reverseReqSnap.getString("status") == "pending") {
-                        batch.update(
-                            firestore.collection("match_requests").document(reverseReqId),
-                            mapOf("status" to "accepted", "updatedAt" to nowTs)
-                        )
-                    }
-                    batch.set(firestore.collection("match_requests").document(reqId), matchRequest)
-                    batch.commit().await()
+                    firestore.runTransaction { tx ->
+                        // READ PHASE
+                        val existingMatch = tx.get(matchRef)
+                        if (existingMatch.exists()) return@runTransaction
+                        val freshReverseReq = tx.get(reverseReqRef)
+                        val debitPlan = if (chargeMatchRequest) {
+                            bcoinRepository.readDebitPlanInTransaction(
+                                tx = tx,
+                                userId = myUid,
+                                txId = BcoinPolicy.matchRequestTxId(reqId),
+                                type = BcoinTransactionType.MATCH_REQUEST,
+                                cost = matchRequestCost,
+                                reason = reasonText,
+                                referenceId = reqId
+                            )
+                        } else null
+
+                        // WRITE PHASE
+                        tx.set(matchRef, match)
+                        if (freshReverseReq.exists() && freshReverseReq.getString("status") == "pending") {
+                            tx.update(reverseReqRef, mapOf("status" to "accepted", "updatedAt" to nowTs))
+                        }
+                        tx.set(reqRef, matchRequest)
+                        if (debitPlan != null) {
+                            bcoinRepository.applyDebitPlanInTransaction(tx, debitPlan)
+                        }
+                    }.await()
+                } catch (txErr: InsufficientBcoinException) {
+                    throw txErr
                 } catch (batchErr: Exception) {
                     // Handle concurrent mutual-match race idempotently without creating duplicates
                     val concurrentSnap = try {
@@ -2656,8 +2897,6 @@ class BondlyRepository(
                     createdAt = nowTs,
                     updatedAt = nowTs
                 )
-                firestore.collection("match_requests").document(reqId).set(matchRequest).await()
-
                 val like = Like(
                     id = reqId,
                     fromUserId = myUid,
@@ -2665,25 +2904,54 @@ class BondlyRepository(
                     type = type,
                     createdAt = nowTs
                 )
-                firestore.collection("likes").document(reqId).set(like).await()
+
+                // Atomically persist match_request, like, and exact 1 Bcoin debit in ONE transaction
+                firestore.runTransaction { tx ->
+                    // READ PHASE
+                    val existingReq = tx.get(reqRef)
+                    if (existingReq.exists() && existingReq.getString("status") == "pending") {
+                        return@runTransaction
+                    }
+                    val debitPlan = if (chargeMatchRequest) {
+                        bcoinRepository.readDebitPlanInTransaction(
+                            tx = tx,
+                            userId = myUid,
+                            txId = BcoinPolicy.matchRequestTxId(reqId),
+                            type = BcoinTransactionType.MATCH_REQUEST,
+                            cost = matchRequestCost,
+                            reason = reasonText,
+                            referenceId = reqId
+                        )
+                    } else null
+
+                    // WRITE PHASE
+                    tx.set(reqRef, matchRequest)
+                    tx.set(likeRef, like)
+                    if (debitPlan != null) {
+                        bcoinRepository.applyDebitPlanInTransaction(tx, debitPlan)
+                    }
+                }.await()
 
                 val senderDisplayName = myProfile.displayName.ifBlank { "Someone" }
-                createNotification(
-                    targetUid = targetUid,
-                    title = "New Match Request",
-                    message = "$senderDisplayName sent you a match request.",
-                    type = "match_request",
-                    targetId = myUid,
-                    senderName = senderDisplayName,
-                    senderPhotoUrl = myProfile.profilePhotoUrls.firstOrNull() ?: "",
-                    actionStatus = "pending",
-                    throwOnFailure = true
-                )
-                if (BcoinPolicy.activeConfig.matchRequestDeductionsEnabled) {
-                    bcoinRepository.deductForMatchRequest(myUid, reqId, targetProfile.displayName)
+                try {
+                    createNotification(
+                        targetUid = targetUid,
+                        title = "New Match Request",
+                        message = "$senderDisplayName sent you a match request.",
+                        type = "match_request",
+                        targetId = myUid,
+                        senderName = senderDisplayName,
+                        senderPhotoUrl = myProfile.profilePhotoUrls.firstOrNull() ?: "",
+                        actionStatus = "pending",
+                        throwOnFailure = false
+                    )
+                } catch (notifErr: Exception) {
+                    Log.w("BondlyRepo", "Non-fatal match request notification error: ${notifErr.message}")
                 }
                 Result.success(false)
             }
+        } catch (e: InsufficientBcoinException) {
+            Result.failure(e)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -3465,17 +3733,8 @@ class BondlyRepository(
                 return Result.failure(Exception("You are not a participant in this conversation."))
             }
 
-            // Configurable Bcoin pre-check (only enforced when owner enables messageDeductionsEnabled)
-            if (BcoinPolicy.activeConfig.messageDeductionsEnabled && !isAdmin) {
-                val wallet = bcoinRepository.getWalletOnce(myUid)
-                val available = wallet?.balance ?: 0L
-                val cost = BcoinPolicy.activeConfig.messageCost
-                if (!BcoinPolicy.canAfford(available, cost)) {
-                    return Result.failure(
-                        InsufficientBcoinException(required = cost, available = available, actionLabel = "Message")
-                    )
-                }
-            }
+            val chargeMessage = !isAdmin && BcoinPolicy.activeConfig.messageDeductionsEnabled
+            val messageCost = BcoinPolicy.activeConfig.messageCost
             val recipientUid = usersList.firstOrNull { it != myUid }.orEmpty()
             if (recipientUid.isNotBlank()) {
                 if (isBlockedPairServer(myUid, recipientUid)) {
@@ -3518,6 +3777,19 @@ class BondlyRepository(
                 if (!isAdmin && currentSent >= DAILY_MESSAGE_LIMIT) {
                     throw Exception("Daily message limit reached ($DAILY_MESSAGE_LIMIT/$DAILY_MESSAGE_LIMIT). Resets at 12:00 AM IST.")
                 }
+
+                // READ PHASE: Read Bcoin wallet and ledger tx BEFORE any writes in this transaction
+                val debitPlan = if (chargeMessage) {
+                    bcoinRepository.readDebitPlanInTransaction(
+                        tx = tx,
+                        userId = myUid,
+                        txId = BcoinPolicy.messageTxId(msgRef.id),
+                        type = BcoinTransactionType.MESSAGE_SENT,
+                        cost = messageCost,
+                        reason = "Message sent",
+                        referenceId = msgRef.id
+                    )
+                } else null
 
                 val nowTs = Timestamp.now()
                 val nowMs = System.currentTimeMillis()
@@ -3569,6 +3841,11 @@ class BondlyRepository(
                         )
                     }
                 }
+
+                // WRITE PHASE: Atomically deduct Bcoin + record immutable ledger entry
+                if (debitPlan != null) {
+                    bcoinRepository.applyDebitPlanInTransaction(tx, debitPlan)
+                }
             }.await()
 
             // Deliver real-time in-app/tray chat notification to recipient (non-fatal after verified send)
@@ -3597,12 +3874,9 @@ class BondlyRepository(
                 }
             }
 
-            // Deduct Bcoin atomically & idempotently only after confirmed send (never on duplicate/failure)
-            if (!wasDuplicate && !isAdmin && BcoinPolicy.activeConfig.messageDeductionsEnabled) {
-                bcoinRepository.deductForMessage(myUid, msgRef.id)
-            }
-
             Result.success(Unit)
+        } catch (e: InsufficientBcoinException) {
+            Result.failure(e)
         } catch (e: Exception) {
             Log.e("BondlyRepo", "sendMessage($cleanMatchId) failed: ${e.message}", e)
             val msg = e.message ?: "Failed to send message."
@@ -4477,26 +4751,121 @@ class BondlyRepository(
     }
 
     suspend fun isUserBusy(uid: String): Boolean {
+        val cleanUid = uid.trim()
+        if (cleanUid.isEmpty()) return false
+        val nowMs = System.currentTimeMillis()
         return try {
             val ringingAsReceiver = firestore.collection("calls")
-                .whereEqualTo("receiverUid", uid)
+                .whereEqualTo("receiverUid", cleanUid)
                 .whereEqualTo("status", "ringing")
-                .limit(1).get(Source.SERVER).await()
-            if (!ringingAsReceiver.isEmpty) return true
+                .limit(5).get(Source.SERVER).await()
+            for (doc in ringingAsReceiver.documents) {
+                val createdMs = doc.getTimestamp("createdAt")?.toDate()?.time
+                if (PresencePolicy.isRingingCallExpired(createdMs, nowMs)) {
+                    try {
+                        doc.reference.update(
+                            mapOf("status" to "missed", "endedAt" to Timestamp.now())
+                        ).await()
+                    } catch (e: Exception) {
+                        Log.w("BondlyRepo", "Stale ringing cleanup failed for ${doc.id}: ${e.message}")
+                    }
+                } else {
+                    return true
+                }
+            }
 
             val activeAsCaller = firestore.collection("calls")
-                .whereEqualTo("callerUid", uid)
+                .whereEqualTo("callerUid", cleanUid)
                 .whereIn("status", listOf("active", "accepted"))
-                .limit(1).get(Source.SERVER).await()
-            if (!activeAsCaller.isEmpty) return true
+                .limit(5).get(Source.SERVER).await()
+            for (doc in activeAsCaller.documents) {
+                val refMs = (doc.getTimestamp("acceptedAt") ?: doc.getTimestamp("createdAt"))?.toDate()?.time
+                if (PresencePolicy.isActiveCallOrphaned(refMs, nowMs)) {
+                    try {
+                        doc.reference.update(
+                            mapOf("status" to "ended", "endedAt" to Timestamp.now())
+                        ).await()
+                    } catch (e: Exception) {
+                        Log.w("BondlyRepo", "Orphaned active call cleanup failed for ${doc.id}: ${e.message}")
+                    }
+                } else {
+                    return true
+                }
+            }
 
             val activeAsReceiver = firestore.collection("calls")
-                .whereEqualTo("receiverUid", uid)
+                .whereEqualTo("receiverUid", cleanUid)
                 .whereIn("status", listOf("active", "accepted"))
-                .limit(1).get(Source.SERVER).await()
-            !activeAsReceiver.isEmpty
-        } catch (_: Exception) {
+                .limit(5).get(Source.SERVER).await()
+            for (doc in activeAsReceiver.documents) {
+                val refMs = (doc.getTimestamp("acceptedAt") ?: doc.getTimestamp("createdAt"))?.toDate()?.time
+                if (PresencePolicy.isActiveCallOrphaned(refMs, nowMs)) {
+                    try {
+                        doc.reference.update(
+                            mapOf("status" to "ended", "endedAt" to Timestamp.now())
+                        ).await()
+                    } catch (e: Exception) {
+                        Log.w("BondlyRepo", "Orphaned active call cleanup failed for ${doc.id}: ${e.message}")
+                    }
+                } else {
+                    return true
+                }
+            }
             false
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "isUserBusy($cleanUid) check warning: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * Checks recipient's fresh server-side presence before prompting for camera/mic permissions.
+     * Returns [RecipientOfflineException] if the recipient is offline (and records a deduplicated
+     * missed_call notification under /users/{targetUid}/notifications), or null if online / check skipped.
+     */
+    suspend fun checkRecipientOnlineForCall(
+        targetUid: String,
+        fallbackName: String,
+        isVideo: Boolean
+    ): RecipientOfflineException? {
+        val myUid = currentUid
+        val cleanTargetUid = targetUid.trim()
+        if (myUid.isEmpty() || cleanTargetUid.isEmpty() || myUid == cleanTargetUid) return null
+        if (!NetworkConnectivityManager.isConnected()) return null
+        return try {
+            val snap = firestore.collection("public_profiles")
+                .document(cleanTargetUid)
+                .get(Source.SERVER)
+                .await()
+            if (!snap.exists()) return null
+            val isOnlineFlag = snap.getBoolean("isOnline") ?: false
+            val lastActiveMs = snap.getTimestamp("lastActiveAt")?.toDate()?.time
+            if (PresencePolicy.isActuallyOnline(isOnlineFlag, lastActiveMs)) return null
+            val recipientName = snap.getString("displayName")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: fallbackName.trim().ifBlank { "এই ইউজার" }
+            val myProfile = try { getProfile(myUid) } catch (_: Exception) { null }
+            val callerName = myProfile?.displayName?.ifBlank { "Someone" } ?: "Someone"
+            try {
+                createNotification(
+                    targetUid = cleanTargetUid,
+                    title = if (isVideo) "Missed Video Call" else "Missed Voice Call",
+                    message = "$callerName tried to ${if (isVideo) "video" else "voice"} call you while you were offline.",
+                    type = "missed_call",
+                    targetId = cleanTargetUid,
+                    senderName = callerName,
+                    senderPhotoUrl = myProfile?.effectivePrimaryPhotoUrl.orEmpty(),
+                    customId = PresencePolicy.offlineCallNotificationId(myUid, cleanTargetUid),
+                    senderId = myUid
+                )
+            } catch (notifErr: Exception) {
+                Log.w("BondlyRepo", "Offline missed_call notification note: ${notifErr.message}")
+            }
+            RecipientOfflineException(recipientName)
+        } catch (e: Exception) {
+            Log.w("BondlyRepo", "checkRecipientOnlineForCall($cleanTargetUid) note: ${e.message}")
+            null
         }
     }
 
@@ -4531,6 +4900,48 @@ class BondlyRepository(
             // Verify mutual match unless caller is a verified active Firestore admin
             if (!isMutuallyMatched(cleanTargetUid)) {
                 return Result.failure(Exception("Calling is only available for mutually confirmed matches"))
+            }
+
+            // Check caller's Bcoin balance before initiating a call (verified admins exempt)
+            val isCallerAdmin = checkIsAdmin(myUid)
+            if (!isCallerAdmin) {
+                val insufficient = bcoinRepository.checkSufficientBalanceForCall(myUid, isVideo)
+                if (insufficient != null) {
+                    return Result.failure(insufficient)
+                }
+            }
+
+            // Verify recipient's real-time server presence before creating any call session.
+            // Never treat an FCM token, old lastSeen, or missing lastActiveAt as proof of being online.
+            val recipientPublicSnap = firestore.collection("public_profiles")
+                .document(cleanTargetUid)
+                .get(Source.SERVER)
+                .await()
+            val recipientIsOnlineFlag = recipientPublicSnap.getBoolean("isOnline") ?: false
+            val recipientLastActiveMs = recipientPublicSnap.getTimestamp("lastActiveAt")?.toDate()?.time
+            val recipientDisplayName = recipientPublicSnap.getString("displayName")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: targetProfile.displayName.trim().ifBlank { "এই ইউজার" }
+
+            if (!PresencePolicy.isActuallyOnline(recipientIsOnlineFlag, recipientLastActiveMs)) {
+                val callerName = myProfile?.displayName?.ifBlank { "Someone" } ?: "Someone"
+                try {
+                    createNotification(
+                        targetUid = cleanTargetUid,
+                        title = if (isVideo) "Missed Video Call" else "Missed Voice Call",
+                        message = "$callerName tried to ${if (isVideo) "video" else "voice"} call you while you were offline.",
+                        type = "missed_call",
+                        targetId = cleanTargetUid,
+                        senderName = callerName,
+                        senderPhotoUrl = myProfile?.effectivePrimaryPhotoUrl.orEmpty(),
+                        customId = PresencePolicy.offlineCallNotificationId(myUid, cleanTargetUid),
+                        senderId = myUid
+                    )
+                } catch (notifErr: Exception) {
+                    Log.w("BondlyRepo", "Offline missed_call notification note: ${notifErr.message}")
+                }
+                return Result.failure(RecipientOfflineException(recipientDisplayName))
             }
 
             // Check if caller or receiver is currently on another call (prevents duplicate calls)
@@ -4623,13 +5034,37 @@ class BondlyRepository(
                             Log.w("BondlyRepo", "Skipping malformed call doc=${doc.id}: ${e.message}")
                             null
                         } ?: continue
-                        val createdMs = parsed.createdAt?.toDate()?.time ?: 0L
-                        val ageMs = if (createdMs > 0L) nowMs - createdMs else 0L
-                        if (createdMs > 0L && ageMs > 75_000L) {
-                            // Expire stale uncollected ringing call cleanly so ghost dialogs never pop up
+                        val createdMs = parsed.createdAt?.toDate()?.time
+                        if (PresencePolicy.isRingingCallExpired(createdMs, nowMs)) {
+                            // Expire stale uncollected ringing call cleanly and record missed notification
                             doc.reference.update(
                                 mapOf("status" to "missed", "endedAt" to Timestamp.now())
-                            )
+                            ).addOnSuccessListener {
+                                if (parsed.receiverUid.isNotBlank() && parsed.callerUid.isNotBlank()) {
+                                    val isVideo = parsed.callType == "video"
+                                    val callerName = parsed.callerName.ifBlank { "Someone" }
+                                    val notifDocId = "missed_call_${doc.id}"
+                                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                                        try {
+                                            createNotification(
+                                                targetUid = parsed.receiverUid,
+                                                title = if (isVideo) "Missed Video Call" else "Missed Voice Call",
+                                                message = "You missed a ${if (isVideo) "video" else "voice"} call from $callerName.",
+                                                type = "missed_call",
+                                                targetId = doc.id,
+                                                senderName = callerName,
+                                                senderPhotoUrl = parsed.callerPhotoUrl,
+                                                customId = notifDocId,
+                                                senderId = parsed.callerUid
+                                            )
+                                        } catch (notifErr: Exception) {
+                                            Log.w("BondlyRepo", "Stale missed_call notification skipped: ${notifErr.message}")
+                                        }
+                                    }
+                                }
+                            }.addOnFailureListener { err ->
+                                Log.w("BondlyRepo", "Stale call expire failed for callId=${doc.id}: ${err.message}")
+                            }
                         } else {
                             validCalls.add(parsed)
                         }
@@ -4723,6 +5158,10 @@ class BondlyRepository(
     }
 
     suspend fun setCallOffer(callId: String, sdp: String): Result<Unit> {
+        val cleanId = callId.trim()
+        if (cleanId.isEmpty() || sdp.isBlank()) {
+            return Result.failure(IllegalArgumentException("Invalid offer signaling payload"))
+        }
         if (!NetworkConnectivityManager.isConnected()) {
             return Result.failure(NoInternetException("No internet connection. Please connect to the internet and try again."))
         }
@@ -4731,7 +5170,7 @@ class BondlyRepository(
                 "type" to "offer",
                 "sdp" to sdp
             )
-            firestore.collection("calls").document(callId).update("offer", offerMap).await()
+            firestore.collection("calls").document(cleanId).update("offer", offerMap).await()
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
@@ -4739,6 +5178,10 @@ class BondlyRepository(
     }
 
     suspend fun setCallAnswer(callId: String, sdp: String): Result<Unit> {
+        val cleanId = callId.trim()
+        if (cleanId.isEmpty() || sdp.isBlank()) {
+            return Result.failure(IllegalArgumentException("Invalid answer signaling payload"))
+        }
         if (!NetworkConnectivityManager.isConnected()) {
             return Result.failure(NoInternetException("No internet connection. Please connect to the internet and try again."))
         }
@@ -4747,11 +5190,11 @@ class BondlyRepository(
                 "type" to "answer",
                 "sdp" to sdp
             )
-            val callRef = firestore.collection("calls").document(callId)
+            val callRef = firestore.collection("calls").document(cleanId)
             firestore.runTransaction { tx ->
                 val snap = tx.get(callRef)
                 val currentStatus = snap.getString("status").orEmpty()
-                if (currentStatus in setOf("ended", "rejected", "missed", "busy", "timeout", "failed")) {
+                if (CallSignalingPolicy.isTerminalStatus(currentStatus)) {
                     throw IllegalStateException("Call is no longer active ($currentStatus)")
                 }
                 val updates = mutableMapOf<String, Any>("answer" to answerMap)
@@ -4763,17 +5206,21 @@ class BondlyRepository(
             }.await()
             Result.success(Unit)
         } catch (e: Exception) {
-            Log.w("BondlyRepo", "setCallAnswer($callId) error: ${e.message}")
+            Log.w("BondlyRepo", "setCallAnswer($cleanId) error: ${e.message}")
             Result.failure(e)
         }
     }
 
     suspend fun addCallerCandidate(callId: String, sdpMid: String, sdpMLineIndex: Int, sdp: String, serverUrl: String = ""): Result<Unit> {
+        val cleanId = callId.trim()
+        if (cleanId.isEmpty() || !CallSignalingPolicy.isValidIceCandidate(sdp)) {
+            return Result.success(Unit)
+        }
         if (!NetworkConnectivityManager.isConnected()) {
             return Result.failure(NoInternetException("No internet connection. Please connect to the internet and try again."))
         }
         return try {
-            val docRef = firestore.collection("calls").document(callId).collection("callerCandidates").document()
+            val docRef = firestore.collection("calls").document(cleanId).collection("callerCandidates").document()
             val candidate = IceCandidateModel(
                 id = docRef.id,
                 sdpMid = sdpMid,
@@ -4790,11 +5237,15 @@ class BondlyRepository(
     }
 
     suspend fun addReceiverCandidate(callId: String, sdpMid: String, sdpMLineIndex: Int, sdp: String, serverUrl: String = ""): Result<Unit> {
+        val cleanId = callId.trim()
+        if (cleanId.isEmpty() || !CallSignalingPolicy.isValidIceCandidate(sdp)) {
+            return Result.success(Unit)
+        }
         if (!NetworkConnectivityManager.isConnected()) {
             return Result.failure(NoInternetException("No internet connection. Please connect to the internet and try again."))
         }
         return try {
-            val docRef = firestore.collection("calls").document(callId).collection("receiverCandidates").document()
+            val docRef = firestore.collection("calls").document(cleanId).collection("receiverCandidates").document()
             val candidate = IceCandidateModel(
                 id = docRef.id,
                 sdpMid = sdpMid,

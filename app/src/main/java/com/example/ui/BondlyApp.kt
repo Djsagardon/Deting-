@@ -551,7 +551,7 @@ private fun AuthenticatedAppContent(
             AppLifecycleStateTracker.setActiveChat(null)
             AppLifecycleStateTracker.setCallScreenState(false, null)
             if (currentUserId.isNotEmpty()) {
-                coroutineScope.launch {
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                     repository.updatePresenceState(
                         isOnline = false,
                         appState = "background",
@@ -564,7 +564,7 @@ private fun AuthenticatedAppContent(
 
     LaunchedEffect(currentUserId, isOnline, isAppInForeground) {
         while (isOnline && isAppInForeground && currentUserId.isNotEmpty()) {
-            kotlinx.coroutines.delay(45_000L)
+            kotlinx.coroutines.delay(com.example.util.PresencePolicy.HEARTBEAT_INTERVAL_MS)
             repository.updatePresenceState(
                 isOnline = true,
                 appState = "foreground",
@@ -776,6 +776,12 @@ private fun AuthenticatedAppContent(
         navigateBack()
     }
 
+    var insufficientBcoinPrompt by remember {
+        mutableStateOf<com.example.ui.components.InsufficientBcoinPrompt?>(null)
+    }
+    var showAccountRequiredDialog by remember { mutableStateOf(false) }
+
+    var offlineCallMessage by remember { mutableStateOf<String?>(null) }
     // Call permissions launcher
     var pendingCallParams by remember { mutableStateOf<Triple<String, String, Boolean>?>(null) }
     val callPermissionLauncher = rememberLauncherForActivityResult(
@@ -792,8 +798,23 @@ private fun AuthenticatedAppContent(
                     val result = repository.initiateCall(targetUid, isVideo)
                     result.onSuccess { session ->
                         navigateTo(Screen.Call(session.callId, targetUid, targetName, isVideo, false, targetPhoto = session.receiverPhotoUrl))
-                    }.onFailure {
-                        Toast.makeText(context, "Could not start call: ${it.localizedMessage}", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        when (err) {
+                            is com.example.util.InsufficientBcoinException -> {
+                                insufficientBcoinPrompt = com.example.ui.components.InsufficientBcoinPrompt(
+                                    actionLabel = if (isVideo) "start a video call" else "start an audio call",
+                                    required = err.required,
+                                    available = err.available
+                                )
+                            }
+                            is com.example.util.RecipientOfflineException -> {
+                                offlineCallMessage = err.message
+                                    ?: com.example.util.PresencePolicy.offlineCallBengaliMessage(targetName)
+                            }
+                            else -> {
+                                Toast.makeText(context, "Could not start call: ${err.localizedMessage}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     }
                 }
             } else {
@@ -837,6 +858,24 @@ private fun AuthenticatedAppContent(
         }
 
         coroutineScope.launch {
+            // Check recipient's real-time online status before prompting for call permissions or ringing.
+            val recipientPresence = repository.checkRecipientOnlineForCall(targetUid, targetName, isVideo)
+            if (recipientPresence != null) {
+                offlineCallMessage = recipientPresence.message
+                    ?: com.example.util.PresencePolicy.offlineCallBengaliMessage(targetName)
+                return@launch
+            }
+            if (!isCurrentAdmin) {
+                val insufficient = repository.bcoinRepository.checkSufficientBalanceForCall(currentUserId, isVideo)
+                if (insufficient != null) {
+                    insufficientBcoinPrompt = com.example.ui.components.InsufficientBcoinPrompt(
+                        actionLabel = if (isVideo) "start a video call" else "start an audio call",
+                        required = insufficient.required,
+                        available = insufficient.available
+                    )
+                    return@launch
+                }
+            }
             val eligibility = repository.checkDailyCallEligibility()
             eligibility.onSuccess { status ->
                 if (!status.allowed && !status.isUnlimited) {
@@ -1124,7 +1163,9 @@ private fun AuthenticatedAppContent(
                             isCurrentAdmin = isCurrentAdmin,
                             onAdminDirectMessage = { targetUid ->
                                 handleAdminDirectMessage(targetUid)
-                            }
+                            },
+                            onInsufficientBcoin = { prompt -> insufficientBcoinPrompt = prompt },
+                            onAccountRequired = { showAccountRequiredDialog = true }
                         )
                         1 -> MatchesAndChatScreen(
                             currentUserId = currentUserId,
@@ -1139,7 +1180,9 @@ private fun AuthenticatedAppContent(
                             initialPartnerUid = pendingChatPartnerUid,
                             onClearInitialPartner = { sessionUiViewModel.setPendingChatPartner(null) },
                             onChatActiveChanged = { active -> isInActiveChat = active },
-                            onActiveMatchChanged = { matchId -> activeChatMatchId = matchId }
+                            onActiveMatchChanged = { matchId -> activeChatMatchId = matchId },
+                            onInsufficientBcoin = { prompt -> insufficientBcoinPrompt = prompt },
+                            onAccountRequired = { showAccountRequiredDialog = true }
                         )
                         2 -> NotificationsScreen(
                             currentUserId = currentUserId,
@@ -1172,7 +1215,9 @@ private fun AuthenticatedAppContent(
                         isCurrentAdmin = isCurrentAdmin,
                         onNavigateToChat = { targetUid ->
                             handleAdminDirectMessage(targetUid)
-                        }
+                        },
+                        onInsufficientBcoin = { prompt -> insufficientBcoinPrompt = prompt },
+                        onAccountRequired = { showAccountRequiredDialog = true }
                     )
                 }
 
@@ -1192,7 +1237,9 @@ private fun AuthenticatedAppContent(
                             sessionUiViewModel.setPendingChatPartner(targetUid)
                             sessionUiViewModel.resetToMainTab(1)
                         },
-                        adminStatusRefreshKey = "${liveProfile?.role.orEmpty()}:${liveProfile?.accountStatus.orEmpty()}"
+                        adminStatusRefreshKey = "${liveProfile?.role.orEmpty()}:${liveProfile?.accountStatus.orEmpty()}",
+                        onInsufficientBcoin = { prompt -> insufficientBcoinPrompt = prompt },
+                        onAccountRequired = { showAccountRequiredDialog = true }
                     )
                 }
 
@@ -1360,6 +1407,40 @@ private fun AuthenticatedAppContent(
                     )
                 }
             }
+        }
+
+        if (showAccountRequiredDialog) {
+            com.example.ui.components.AccountRequiredDialog(
+                onCreateAccount = {
+                    showAccountRequiredDialog = false
+                    onSignOut()
+                },
+                onDismiss = { showAccountRequiredDialog = false }
+            )
+        }
+
+        insufficientBcoinPrompt?.let { prompt ->
+            com.example.ui.components.InsufficientBcoinDialog(
+                prompt = prompt,
+                onEarnCoins = {
+                    insufficientBcoinPrompt = null
+                    navigateTo(Screen.BcoinCenter)
+                },
+                onDismiss = { insufficientBcoinPrompt = null }
+            )
+        }
+
+        offlineCallMessage?.let { msg ->
+            AlertDialog(
+                onDismissRequest = { offlineCallMessage = null },
+                title = { Text("কল করা যাচ্ছে না") },
+                text = { Text(msg) },
+                confirmButton = {
+                    TextButton(onClick = { offlineCallMessage = null }) {
+                        Text("ঠিক আছে")
+                    }
+                }
+            )
         }
     }
 }

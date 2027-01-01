@@ -15,18 +15,19 @@ import org.junit.Test
 class BcoinUnitTest {
 
     @Test
-    fun defaultPolicy_matchesRequestedAmounts_andKeepsDeductionsConfigurable() {
+    fun defaultPolicy_matchesRequestedAmounts_andEnablesDeductions() {
         val cfg = BcoinConfig()
         assertEquals(10L, cfg.welcomeBonusAmount)
+        assertEquals(1L, cfg.rewardedAdAmount)
         assertEquals(1L, cfg.matchRequestCost)
         assertEquals(1L, cfg.messageCost)
         assertEquals(5L, cfg.videoCallCostPerBlock)
         assertEquals(3L, cfg.audioCallCostPerBlock)
         assertEquals(300, cfg.callBlockDurationSeconds)
         assertTrue(cfg.welcomeBonusEnabled)
-        assertFalse(cfg.matchRequestDeductionsEnabled)
-        assertFalse(cfg.messageDeductionsEnabled)
-        assertFalse(cfg.callDeductionsEnabled)
+        assertTrue(cfg.matchRequestDeductionsEnabled)
+        assertTrue(cfg.messageDeductionsEnabled)
+        assertTrue(cfg.callDeductionsEnabled)
         assertFalse(cfg.chargePartialCallBlocks)
         assertFalse(cfg.chargeCallReceiver)
     }
