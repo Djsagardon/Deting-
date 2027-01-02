@@ -654,7 +654,30 @@ class BcoinRepository(
     }
 
     /**
+     * Verifies directly from the authoritative Firestore `/users/{uid}` document (`Source.SERVER`)
+     * whether the caller has an active account with `role == "admin"`.
+     * Never uses email matching, local preferences, hardcoded UIDs, or cached UI flags.
+     */
+    suspend fun isVerifiedAdminRoleForBcoinExemption(userId: String): Boolean {
+        val cleanUid = userId.trim()
+        if (cleanUid.isEmpty() || !requireMatchingAuthUid(cleanUid)) return false
+        if (!NetworkConnectivityManager.isConnected()) return false
+        return try {
+            val snap = firestore.collection("users").document(cleanUid).get(Source.SERVER).await()
+            if (!snap.exists()) return false
+            BcoinPolicy.isAdminBcoinExempt(
+                role = snap.getString("role"),
+                accountStatus = snap.getString("accountStatus")
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "isVerifiedAdminRoleForBcoinExemption($cleanUid) note: ${e.message}")
+            false
+        }
+    }
+
+    /**
      * Checks whether the caller has enough Bcoins for the first 5-minute block of a call.
+     * Verified active admins (`users/{uid}.role == "admin"`) are always exempt.
      * Returns null when eligible, or an InsufficientBcoinException when blocked.
      */
     suspend fun checkSufficientBalanceForCall(
@@ -663,9 +686,11 @@ class BcoinRepository(
     ): InsufficientBcoinException? {
         val config = BcoinPolicy.activeConfig
         if (!config.callDeductionsEnabled) return null
+        val cleanUid = userId.trim()
+        if (isVerifiedAdminRoleForBcoinExemption(cleanUid)) return null
         val cost = if (isVideo) config.videoCallCostPerBlock else config.audioCallCostPerBlock
         val actionLabel = if (isVideo) "start a video call" else "start an audio call"
-        val wallet = getWalletOnce(userId)
+        val wallet = getWalletOnce(cleanUid)
         val available = wallet?.balance ?: 0L
         return if (!BcoinPolicy.canAfford(available, cost)) {
             InsufficientBcoinException(
@@ -692,7 +717,8 @@ class BcoinRepository(
         val referenceId: String,
         val alreadyCharged: Boolean,
         val newBalance: Long,
-        val newSpent: Long
+        val newSpent: Long,
+        val isAdminExempt: Boolean = false
     )
 
     fun readDebitPlanInTransaction(
@@ -705,6 +731,27 @@ class BcoinRepository(
         referenceId: String
     ): PendingDebitPlan {
         val cleanUid = userId.trim()
+        // Authoritative role check directly inside the Firestore transaction so clients cannot
+        // spoof exemption and verified admins never spend Bcoins even under concurrent changes.
+        val userSnap = tx.get(firestore.collection("users").document(cleanUid))
+        if (userSnap.exists() && BcoinPolicy.isAdminBcoinExempt(
+                role = userSnap.getString("role"),
+                accountStatus = userSnap.getString("accountStatus")
+            )
+        ) {
+            return PendingDebitPlan(
+                userId = cleanUid,
+                txId = txId,
+                type = type,
+                cost = 0L,
+                reason = reason,
+                referenceId = referenceId,
+                alreadyCharged = true,
+                newBalance = 0L,
+                newSpent = 0L,
+                isAdminExempt = true
+            )
+        }
         val wRef = walletDoc(cleanUid)
         val tRef = txDoc(cleanUid, txId)
         val existingTx = tx.get(tRef)
@@ -755,7 +802,7 @@ class BcoinRepository(
         tx: com.google.firebase.firestore.Transaction,
         plan: PendingDebitPlan
     ) {
-        if (plan.alreadyCharged || plan.cost <= 0L) return
+        if (plan.isAdminExempt || plan.alreadyCharged || plan.cost <= 0L) return
         val wRef = walletDoc(plan.userId)
         val tRef = txDoc(plan.userId, plan.txId)
         val nowTs = Timestamp.now()
@@ -813,6 +860,15 @@ class BcoinRepository(
 
         return try {
             val updatedBalance = firestore.runTransaction { tx ->
+                // Enforce verified admin exemption strictly from authoritative /users/{uid}
+                val userSnap = tx.get(firestore.collection("users").document(cleanUid))
+                if (userSnap.exists() && BcoinPolicy.isAdminBcoinExempt(
+                        role = userSnap.getString("role"),
+                        accountStatus = userSnap.getString("accountStatus")
+                    )
+                ) {
+                    return@runTransaction -1L
+                }
                 val existingTx = tx.get(tRef)
                 if (existingTx.exists()) {
                     // Idempotent retry: already deducted once for this action

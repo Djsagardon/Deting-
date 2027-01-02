@@ -77,11 +77,11 @@ object PresencePolicy {
     }
 
     /**
-     * Exact user-facing Bengali message shown when attempting to call an offline recipient.
+     * User-facing English message shown when attempting to call an offline recipient.
      */
-    fun offlineCallBengaliMessage(recipientName: String): String {
-        val cleanName = recipientName.trim().ifBlank { "এই ইউজার" }
-        return "$cleanName এখন অনলাইনে নেই। তাই এই মুহূর্তে কল করা যাচ্ছে না।"
+    fun offlineCallMessage(recipientName: String): String {
+        val cleanName = recipientName.trim().ifBlank { "This user" }
+        return "$cleanName is currently offline. Unable to place a call right now."
     }
 }
 
@@ -90,5 +90,5 @@ object PresencePolicy {
  */
 class RecipientOfflineException(
     val recipientName: String,
-    message: String = PresencePolicy.offlineCallBengaliMessage(recipientName)
+    message: String = PresencePolicy.offlineCallMessage(recipientName)
 ) : Exception(message)

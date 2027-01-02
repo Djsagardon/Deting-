@@ -49,21 +49,22 @@ class PresenceAndCallPolicyUnitTest {
     }
 
     @Test
-    fun offlineCallBengaliMessage_includesRecipientNameExactly() {
+    fun offlineCallMessage_isEnglishOnlyAndIncludesRecipientName() {
         assertEquals(
-            "রাহুল এখন অনলাইনে নেই। তাই এই মুহূর্তে কল করা যাচ্ছে না।",
-            PresencePolicy.offlineCallBengaliMessage("রাহুল")
+            "Rahul is currently offline. Unable to place a call right now.",
+            PresencePolicy.offlineCallMessage("Rahul")
         )
         assertEquals(
-            "Ananya এখন অনলাইনে নেই। তাই এই মুহূর্তে কল করা যাচ্ছে না।",
-            PresencePolicy.offlineCallBengaliMessage(" Ananya ")
+            "Ananya is currently offline. Unable to place a call right now.",
+            PresencePolicy.offlineCallMessage(" Ananya ")
         )
         assertEquals(
-            "এই ইউজার এখন অনলাইনে নেই। তাই এই মুহূর্তে কল করা যাচ্ছে না।",
-            PresencePolicy.offlineCallBengaliMessage("   ")
+            "This user is currently offline. Unable to place a call right now.",
+            PresencePolicy.offlineCallMessage("   ")
         )
         val ex = RecipientOfflineException("Priya")
-        assertEquals("Priya এখন অনলাইনে নেই। তাই এই মুহূর্তে কল করা যাচ্ছে না।", ex.message)
+        assertEquals("Priya is currently offline. Unable to place a call right now.", ex.message)
+        assertFalse(Regex("[\\u0980-\\u09FF]").containsMatchIn(ex.message.orEmpty()))
     }
 
     @Test

@@ -1,6 +1,6 @@
 package com.example
 
-import com.example.ui.components.ACCOUNT_REQUIRED_BENGALI_MESSAGE
+import com.example.ui.components.ACCOUNT_REQUIRED_MESSAGE
 import com.example.util.DiscoverCreditPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -111,10 +111,11 @@ class DiscoverCreditAndDeletedProfileTest {
     }
 
     @Test
-    fun accountRequiredBengaliCopy_matchesExactRequiredMessage() {
+    fun accountRequiredMessage_isEnglishOnlyAndClear() {
         assertEquals(
-            "মেসেজ করতে এবং Mini Match-এর অন্যান্য সুবিধা ব্যবহার করতে প্রথমে আপনার অ্যাকাউন্ট তৈরি করুন। অ্যাকাউন্ট তৈরি করার পর Bcoin সংগ্রহ করে আপনার পছন্দের সুবিধাগুলো ব্যবহার করতে পারবেন।",
-            ACCOUNT_REQUIRED_BENGALI_MESSAGE
+            "Please create your account first to send messages and use other Mini Match features. Once your account is set up, you can earn Bcoins to unlock the features you enjoy.",
+            ACCOUNT_REQUIRED_MESSAGE
         )
+        assertFalse(Regex("[\\u0980-\\u09FF]").containsMatchIn(ACCOUNT_REQUIRED_MESSAGE))
     }
 }

@@ -18,11 +18,11 @@ import com.example.ui.theme.BondlyTheme
 import com.example.ui.theme.TextWhite
 
 /**
- * Exact Bengali copy shown when an unauthenticated or incomplete-profile user
+ * English copy shown when an unauthenticated or incomplete-profile user
  * attempts to message or use protected Mini Match features.
  */
-const val ACCOUNT_REQUIRED_BENGALI_MESSAGE =
-    "মেসেজ করতে এবং Mini Match-এর অন্যান্য সুবিধা ব্যবহার করতে প্রথমে আপনার অ্যাকাউন্ট তৈরি করুন। অ্যাকাউন্ট তৈরি করার পর Bcoin সংগ্রহ করে আপনার পছন্দের সুবিধাগুলো ব্যবহার করতে পারবেন।"
+const val ACCOUNT_REQUIRED_MESSAGE =
+    "Please create your account first to send messages and use other Mini Match features. Once your account is set up, you can earn Bcoins to unlock the features you enjoy."
 
 /**
  * Data representing an insufficient Bcoin prompt triggered by a blocked action.
@@ -62,7 +62,7 @@ fun AccountRequiredDialog(
         },
         text = {
             Text(
-                text = ACCOUNT_REQUIRED_BENGALI_MESSAGE,
+                text = ACCOUNT_REQUIRED_MESSAGE,
                 color = palette.textSecondary,
                 style = MaterialTheme.typography.bodyMedium
             )

@@ -155,15 +155,21 @@ fun CallScreen(
     val mediaErrorMessage by callManager.mediaErrorMessage.collectAsState()
 
     var lastChargedBlock by remember(callId) { mutableIntStateOf(0) }
+    var isVerifiedAdminCaller by remember(callId, repository.currentUid) { mutableStateOf(false) }
+    LaunchedEffect(callId, repository.currentUid) {
+        isVerifiedAdminCaller = if (repository.currentUid.isNotBlank()) {
+            repository.bcoinRepository.isVerifiedAdminRoleForBcoinExemption(repository.currentUid)
+        } else false
+    }
     LaunchedEffect(connectionState, callId) {
         if (!isIncoming && connectionState is CallConnectionState.Connected && !hasRecordedQuota && callId.isNotEmpty()) {
             hasRecordedQuota = true
             repository.recordConnectedCallQuota(callId)
         }
     }
-    LaunchedEffect(connectionState, callDuration, callId) {
+    LaunchedEffect(connectionState, callDuration, callId, isVerifiedAdminCaller) {
         val cfg = com.example.util.BcoinPolicy.activeConfig
-        if (cfg.callDeductionsEnabled && connectionState is CallConnectionState.Connected && callId.isNotEmpty()) {
+        if (!isVerifiedAdminCaller && cfg.callDeductionsEnabled && connectionState is CallConnectionState.Connected && callId.isNotEmpty()) {
             val completedBlocks = com.example.util.BcoinPolicy.calculateCallBlocks(
                 connectedDurationSeconds = callDuration,
                 blockDurationSeconds = cfg.callBlockDurationSeconds,

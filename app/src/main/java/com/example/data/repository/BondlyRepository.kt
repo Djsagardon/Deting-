@@ -48,7 +48,10 @@ import com.google.firebase.messaging.FirebaseMessaging
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -406,8 +409,14 @@ class BondlyRepository(
     }
 
     /**
-     * Verifies directly against the Firestore server that a target public profile still exists
-     * and belongs to an active, completed account.
+     * Verifies directly against the Firestore server that a target profile still exists in the
+     * authoritative `/users/{uid}` collection and is active and completed.
+     *
+     * - For regular users, Firestore `allow get` on `/public_profiles/{uid}` enforces that
+     *   `/users/{uid}` exists and has an active `accountStatus`, returning PERMISSION_DENIED
+     *   if deleted or disabled (handled here as `false`).
+     * - For verified admins (who bypass the rule gate for moderation), this also checks
+     *   `/users/{uid}` directly on the server so deleted/disabled profiles never appear in Discover.
      */
     suspend fun verifyPublicProfileActive(targetUid: String): Boolean {
         val cleanUid = targetUid.trim()
@@ -418,10 +427,39 @@ class BondlyRepository(
                 .get(Source.SERVER).await()
             if (!snap.exists()) return false
             val parsed = UserProfileParser.fromSnapshot(snap) ?: return false
-            DiscoverCreditPolicy.isProfileEligibleStatus(parsed.accountStatus, parsed.profileCompleted)
+            if (!DiscoverCreditPolicy.isProfileEligibleStatus(parsed.accountStatus, parsed.profileCompleted)) {
+                return false
+            }
+            if (isCurrentUserAdminCached() && cleanUid != currentUid) {
+                val authSnap = firestore.collection("users").document(cleanUid)
+                    .get(Source.SERVER).await()
+                if (!authSnap.exists()) return false
+                val authStatus = authSnap.getString("accountStatus")
+                val authCompleted = authSnap.getBoolean("profileCompleted") ?: parsed.profileCompleted
+                return DiscoverCreditPolicy.isProfileEligibleStatus(authStatus, authCompleted)
+            }
+            true
+        } catch (e: FirebaseFirestoreException) {
+            if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                // Authoritative rule denied read because /users/{uid} was deleted or disabled.
+                return false
+            }
+            Log.w("BondlyRepo", "verifyPublicProfileActive($cleanUid) error: ${e.code} ${e.message}")
+            false
         } catch (e: Exception) {
             Log.w("BondlyRepo", "verifyPublicProfileActive($cleanUid) error: ${e.message}")
             false
+        }
+    }
+
+    private suspend fun filterAuthoritativeActiveProfiles(candidates: List<UserProfile>): List<UserProfile> {
+        if (candidates.isEmpty()) return emptyList()
+        return coroutineScope {
+            candidates.map { candidate ->
+                async {
+                    if (verifyPublicProfileActive(candidate.userId)) candidate else null
+                }
+            }.awaitAll().filterNotNull()
         }
     }
 
@@ -503,7 +541,10 @@ class BondlyRepository(
                 .addSnapshotListener(MetadataChanges.EXCLUDE) { resolvedSnap, resolvedErr ->
                     if (closed.get()) return@addSnapshotListener
                     if (resolvedErr != null) {
-                        Log.w("BondlyRepo", "observePublicProfile($resolvedUid) error: ${resolvedErr.message}")
+                        Log.w("BondlyRepo", "observePublicProfile($resolvedUid) error: ${resolvedErr.code} ${resolvedErr.message}")
+                        if (resolvedErr.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                            trySend(null)
+                        }
                         return@addSnapshotListener
                     }
                     if (resolvedSnap != null && resolvedSnap.exists()) {
@@ -541,7 +582,12 @@ class BondlyRepository(
                 if (closed.get()) return@addSnapshotListener
                 if (error != null) {
                     Log.w("BondlyRepo", "observePublicProfile($cleanTargetUid) listener error: ${error.code} ${error.message}")
-                    triggerOneShotFallback()
+                    if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        // Authoritative /users/{uid} doc deleted or disabled: immediately clear UI.
+                        trySend(null)
+                    } else {
+                        triggerOneShotFallback()
+                    }
                     return@addSnapshotListener
                 }
                 if (snapshot != null && snapshot.exists()) {
@@ -2125,10 +2171,11 @@ class BondlyRepository(
                     val uid = (map["userId"] as? String).orEmpty()
                     if (uid.isBlank() || uid == myUid) null else parseCallableProfile(uid, map)
                 }.distinctBy { it.userId }
+                val verifiedProfiles = filterAuthoritativeActiveProfiles(parsedProfiles)
 
                 return Result.success(
                     DiscoverBatchResult(
-                        profiles = parsedProfiles,
+                        profiles = verifiedProfiles,
                         remainingDailyImpressions = (data["remainingDailyImpressions"] as? Number)?.toInt() ?: 0,
                         dailyLimit = (data["dailyLimit"] as? Number)?.toInt() ?: DAILY_DISCOVER_LIMIT,
                         usedToday = (data["usedToday"] as? Number)?.toInt() ?: 0,
@@ -2201,13 +2248,14 @@ class BondlyRepository(
                     if (doc.id == myUid || doc.id in hardExcluded || doc.id in seenIds) continue
                     val parsedCandidate = UserProfileParser.fromSnapshot(doc) ?: continue
                     val candidate = canonicalizeProfileUserId(parsedCandidate, doc.id)
-                    val statusOk = candidate.accountStatus.isBlank() ||
-                        candidate.accountStatus.equals("active", ignoreCase = true)
+                    val statusOk = DiscoverCreditPolicy.isProfileEligibleStatus(
+                        candidate.accountStatus,
+                        candidate.profileCompleted
+                    )
                     if (
                         candidate.userId != myUid &&
                         candidate.userId !in hardExcluded &&
                         statusOk &&
-                        candidate.profileCompleted &&
                         candidate.displayName.isNotBlank() &&
                         candidate.age >= 18 &&
                         candidate.profilePhotoUrls.isNotEmpty() &&
@@ -2258,12 +2306,14 @@ class BondlyRepository(
                 }
             }
 
-            // Prefer profiles not excluded by current refresh session; if pool is small, still return remaining un-acted profiles
+            // Prefer profiles not excluded by current refresh session; verify every candidate
+            // against the authoritative Firestore server so deleted or disabled accounts never appear.
             val freshFirst = candidatePool.filter { it.userId !in sessionExcluded }
-            val chosen = (if (freshFirst.isNotEmpty()) freshFirst else candidatePool)
+            val orderedCandidates = (if (freshFirst.isNotEmpty()) freshFirst else candidatePool)
                 .distinctBy { it.userId }
                 .sortedByDescending { it.createdAt?.seconds ?: 0L }
-                .take(maxToTake)
+                .take(maxToTake * 2)
+            val chosen = filterAuthoritativeActiveProfiles(orderedCandidates).take(maxToTake)
 
             // Never deduct Discover credits when opening, loading, refreshing, or retrying Discover.
             // Credits are deducted atomically strictly on intentional profile actions via
@@ -2497,7 +2547,8 @@ class BondlyRepository(
                 exclusionJob?.cancel()
                 exclusionJob = launch {
                     val excluded = getExcludedUserIds(myUid)
-                    val eligible = genderFiltered.filter { it.userId !in excluded }.distinctBy { it.userId }
+                    val prelim = genderFiltered.filter { it.userId !in excluded }.distinctBy { it.userId }
+                    val eligible = filterAuthoritativeActiveProfiles(prelim)
                     trySend(eligible)
                 }
             }
@@ -3733,7 +3784,8 @@ class BondlyRepository(
                 return Result.failure(Exception("You are not a participant in this conversation."))
             }
 
-            val chargeMessage = !isAdmin && BcoinPolicy.activeConfig.messageDeductionsEnabled
+            val isBcoinExemptAdmin = bcoinRepository.isVerifiedAdminRoleForBcoinExemption(myUid)
+            val chargeMessage = !isBcoinExemptAdmin && BcoinPolicy.activeConfig.messageDeductionsEnabled
             val messageCost = BcoinPolicy.activeConfig.messageCost
             val recipientUid = usersList.firstOrNull { it != myUid }.orEmpty()
             if (recipientUid.isNotBlank()) {
@@ -4844,7 +4896,7 @@ class BondlyRepository(
             val recipientName = snap.getString("displayName")
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
-                ?: fallbackName.trim().ifBlank { "এই ইউজার" }
+                ?: fallbackName.trim().ifBlank { "This user" }
             val myProfile = try { getProfile(myUid) } catch (_: Exception) { null }
             val callerName = myProfile?.displayName?.ifBlank { "Someone" } ?: "Someone"
             try {
@@ -4902,9 +4954,9 @@ class BondlyRepository(
                 return Result.failure(Exception("Calling is only available for mutually confirmed matches"))
             }
 
-            // Check caller's Bcoin balance before initiating a call (verified admins exempt)
-            val isCallerAdmin = checkIsAdmin(myUid)
-            if (!isCallerAdmin) {
+            // Check caller's Bcoin balance before initiating a call (verified users/{uid} role == "admin" exempt)
+            val isCallerBcoinExemptAdmin = bcoinRepository.isVerifiedAdminRoleForBcoinExemption(myUid)
+            if (!isCallerBcoinExemptAdmin) {
                 val insufficient = bcoinRepository.checkSufficientBalanceForCall(myUid, isVideo)
                 if (insufficient != null) {
                     return Result.failure(insufficient)
@@ -4922,7 +4974,7 @@ class BondlyRepository(
             val recipientDisplayName = recipientPublicSnap.getString("displayName")
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
-                ?: targetProfile.displayName.trim().ifBlank { "এই ইউজার" }
+                ?: targetProfile.displayName.trim().ifBlank { "This user" }
 
             if (!PresencePolicy.isActuallyOnline(recipientIsOnlineFlag, recipientLastActiveMs)) {
                 val callerName = myProfile?.displayName?.ifBlank { "Someone" } ?: "Someone"
@@ -5509,21 +5561,29 @@ class BondlyRepository(
                 if (memberId.isNotEmpty()) {
                     try {
                         firestore.collection("public_user_index").document(memberId).delete().await()
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        Log.w("BondlyRepo", "deleteAccount public_user_index/$memberId cleanup note: ${e.message}")
+                    }
                 }
                 if (profile?.publicUserId?.isNotEmpty() == true && profile.publicUserId != memberId) {
                     try {
                         firestore.collection("public_user_index").document(profile.publicUserId).delete().await()
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        Log.w("BondlyRepo", "deleteAccount public_user_index/${profile.publicUserId} cleanup note: ${e.message}")
+                    }
                 }
                 try {
                     firestore.collection("public_profiles").document(uid).delete().await()
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    Log.w("BondlyRepo", "deleteAccount public_profiles/$uid cleanup note: ${e.message}")
+                }
                 try {
                     firestore.collection("users").document(uid)
                         .collection("private").document("account")
                         .delete().await()
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    Log.w("BondlyRepo", "deleteAccount private/account cleanup note: ${e.message}")
+                }
                 firestore.collection("users").document(uid).delete().await()
             }
             auth.currentUser?.delete()?.await()
@@ -6035,7 +6095,15 @@ class BondlyRepository(
                     mapOf("userId" to targetUid, "accountStatus" to newStatus, "updatedAt" to nowTs),
                     SetOptions.merge()
                 ).await()
-            } catch (_: Exception) {}
+                if (isAccountActive(newStatus)) {
+                    val refreshedSnap = firestore.collection("users").document(targetUid).get(Source.SERVER).await()
+                    UserProfileParser.fromSnapshot(refreshedSnap)?.let { refreshed ->
+                        syncPublicProjection(refreshed)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("BondlyRepo", "updateAccountStatusByAdmin public_profiles sync note for $targetUid: ${e.message}")
+            }
 
             recordAdminAudit(
                 action = "UPDATE_STATUS_$newStatus",
@@ -6174,7 +6242,9 @@ class BondlyRepository(
                     mapOf("userId" to targetUid, "accountStatus" to "banned", "updatedAt" to nowTs),
                     SetOptions.merge()
                 ).await()
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                Log.w("BondlyRepo", "banUser public_profiles sync note for $targetUid: ${e.message}")
+            }
             dismissReport(reportId)
             recordAdminAudit("BAN_USER", targetUid, "Banned via report: $reportId")
             Result.success(Unit)

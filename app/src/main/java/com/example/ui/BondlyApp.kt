@@ -809,7 +809,7 @@ private fun AuthenticatedAppContent(
                             }
                             is com.example.util.RecipientOfflineException -> {
                                 offlineCallMessage = err.message
-                                    ?: com.example.util.PresencePolicy.offlineCallBengaliMessage(targetName)
+                                    ?: com.example.util.PresencePolicy.offlineCallMessage(targetName)
                             }
                             else -> {
                                 Toast.makeText(context, "Could not start call: ${err.localizedMessage}", Toast.LENGTH_SHORT).show()
@@ -862,7 +862,7 @@ private fun AuthenticatedAppContent(
             val recipientPresence = repository.checkRecipientOnlineForCall(targetUid, targetName, isVideo)
             if (recipientPresence != null) {
                 offlineCallMessage = recipientPresence.message
-                    ?: com.example.util.PresencePolicy.offlineCallBengaliMessage(targetName)
+                    ?: com.example.util.PresencePolicy.offlineCallMessage(targetName)
                 return@launch
             }
             if (!isCurrentAdmin) {
@@ -1433,11 +1433,11 @@ private fun AuthenticatedAppContent(
         offlineCallMessage?.let { msg ->
             AlertDialog(
                 onDismissRequest = { offlineCallMessage = null },
-                title = { Text("কল করা যাচ্ছে না") },
+                title = { Text("Unable to Place Call") },
                 text = { Text(msg) },
                 confirmButton = {
                     TextButton(onClick = { offlineCallMessage = null }) {
-                        Text("ঠিক আছে")
+                        Text("OK")
                     }
                 }
             )

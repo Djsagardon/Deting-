@@ -62,15 +62,15 @@ fun DiscoverScreen(
     }
     val historyPrefKey = remember(currentUserId, todayKey) { "${currentUserId}_$todayKey" }
 
-    var batchProfiles by remember { mutableStateOf<List<UserProfile>>(emptyList()) }
+    var batchProfiles by remember(currentUserId) { mutableStateOf<List<UserProfile>>(emptyList()) }
     var actedIds by remember(historyPrefKey) {
         val saved = if (currentUserId.isNotBlank()) {
             historyPrefs.getStringSet(historyPrefKey, emptySet())?.toSet().orEmpty()
         } else emptySet()
         mutableStateOf(saved)
     }
-    var deletedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var sessionSeenIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var deletedIds by remember(currentUserId) { mutableStateOf<Set<String>>(emptySet()) }
+    var sessionSeenIds by remember(currentUserId) { mutableStateOf<Set<String>>(emptySet()) }
     var isLoading by remember { mutableStateOf(true) }
     var isRefreshing by remember { mutableStateOf(false) }
     var limitReached by remember { mutableStateOf(false) }
@@ -165,7 +165,7 @@ fun DiscoverScreen(
             it.userId != currentUserId &&
                 it.userId !in actedIds &&
                 it.userId !in deletedIds &&
-                it.profileCompleted &&
+                com.example.util.DiscoverCreditPolicy.isProfileEligibleStatus(it.accountStatus, it.profileCompleted) &&
                 it.profilePhotoUrls.isNotEmpty()
         }
     }
@@ -371,38 +371,6 @@ fun DiscoverScreen(
                         .align(Alignment.CenterHorizontally),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Bengali Discover credit & gesture instruction banner (matches Swipe Up to Pass)
-                    if (!isUnlimited) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = palette.cardElevated,
-                            border = BorderStroke(1.dp, palette.border),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("discover_credit_instruction_banner")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Info,
-                                    contentDescription = null,
-                                    tint = palette.brandPrimary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = "প্রথম প্রোফাইল দেখা ফ্রি। এরপর প্রতিটি অ্যাকশনে (উপরে সোয়াইপ / Pass / Match Request / Super Like) ১টি Discover ক্রেডিট খরচ হবে।",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.textSecondary
-                                )
-                            }
-                        }
-                    }
-
                     ProfileCard(
                         profile = currentCandidate,
                         isProcessing = isSwiping,

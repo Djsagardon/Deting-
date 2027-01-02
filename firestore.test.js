@@ -4022,6 +4022,162 @@ test("55. Firestore /users/{uid}.role == 'admin' bypasses mutual match safely wh
   );
 });
 
+// =============================================================================
+// 56. Authoritative /public_profiles/{userId} Read Rules (Deleted / Disabled)
+// =============================================================================
+
+test("56. /public_profiles/{userId} allow get enforces authoritative /users/{userId} existence and active status", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+
+    // 1. Existing active user + active public profile
+    await db.collection("users").doc("activeUser").set({
+      userId: "activeUser",
+      displayName: "Active User",
+      role: "user",
+      accountStatus: "active",
+      profileCompleted: true,
+    });
+    await db.collection("public_profiles").doc("activeUser").set({
+      userId: "activeUser",
+      displayName: "Active User",
+      accountStatus: "active",
+      profileCompleted: true,
+    });
+
+    // 2. Deleted user document with stale active public profile
+    await db.collection("public_profiles").doc("deletedUser").set({
+      userId: "deletedUser",
+      displayName: "Deleted User",
+      accountStatus: "active",
+      profileCompleted: true,
+    });
+
+    // 3. Suspended user document with stale active public profile
+    await db.collection("users").doc("suspendedUser").set({
+      userId: "suspendedUser",
+      displayName: "Suspended User",
+      role: "user",
+      accountStatus: "suspended",
+      profileCompleted: true,
+    });
+    await db.collection("public_profiles").doc("suspendedUser").set({
+      userId: "suspendedUser",
+      displayName: "Suspended User",
+      accountStatus: "active",
+      profileCompleted: true,
+    });
+
+    // 4. Banned user document + banned public profile
+    await db.collection("users").doc("bannedUser").set({
+      userId: "bannedUser",
+      displayName: "Banned User",
+      role: "user",
+      accountStatus: "banned",
+      profileCompleted: true,
+    });
+    await db.collection("public_profiles").doc("bannedUser").set({
+      userId: "bannedUser",
+      displayName: "Banned User",
+      accountStatus: "banned",
+      profileCompleted: true,
+    });
+
+    // 5. Active user document with stale suspended public profile
+    await db.collection("users").doc("publicDisabledOnly").set({
+      userId: "publicDisabledOnly",
+      displayName: "Public Disabled",
+      role: "user",
+      accountStatus: "active",
+      profileCompleted: true,
+    });
+    await db.collection("public_profiles").doc("publicDisabledOnly").set({
+      userId: "publicDisabledOnly",
+      displayName: "Public Disabled",
+      accountStatus: "suspended",
+      profileCompleted: true,
+    });
+
+    // 6. Regular authenticated viewer & verified admins
+    await db.collection("users").doc("regularViewer").set({
+      userId: "regularViewer",
+      displayName: "Viewer",
+      role: "user",
+      accountStatus: "active",
+    });
+    await db.collection("users").doc("roleAdmin").set({
+      userId: "roleAdmin",
+      displayName: "Role Admin",
+      role: "admin",
+      accountStatus: "active",
+    });
+    await db.collection("admins").doc("allowlistAdmin").set({
+      active: true,
+      role: "super_admin",
+    });
+    await db.collection("users").doc("suspendedRoleAdmin").set({
+      userId: "suspendedRoleAdmin",
+      displayName: "Suspended Admin",
+      role: "admin",
+      accountStatus: "suspended",
+    });
+  });
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const viewerDb = testEnv.authenticatedContext("regularViewer").firestore();
+  const deletedOwnerDb = testEnv.authenticatedContext("deletedUser").firestore();
+  const suspendedOwnerDb = testEnv.authenticatedContext("suspendedUser").firestore();
+  const bannedOwnerDb = testEnv.authenticatedContext("bannedUser").firestore();
+  const claimAdminDb = testEnv.authenticatedContext("claimAdmin", { role: "admin" }).firestore();
+  const roleAdminDb = testEnv.authenticatedContext("roleAdmin").firestore();
+  const allowlistAdminDb = testEnv.authenticatedContext("allowlistAdmin").firestore();
+  const suspendedRoleAdminDb = testEnv.authenticatedContext("suspendedRoleAdmin").firestore();
+
+  // Unauthenticated user: denied on get (active, deleted, disabled) and list
+  await assertFails(unauthDb.collection("public_profiles").doc("activeUser").get());
+  await assertFails(unauthDb.collection("public_profiles").doc("deletedUser").get());
+  await assertFails(unauthDb.collection("public_profiles").doc("suspendedUser").get());
+  await assertFails(unauthDb.collection("public_profiles").doc("bannedUser").get());
+  await assertFails(unauthDb.collection("public_profiles").get());
+
+  // Regular authenticated user: allowed active, denied deleted/disabled/missing
+  await assertSucceeds(viewerDb.collection("public_profiles").doc("activeUser").get());
+  await assertFails(viewerDb.collection("public_profiles").doc("deletedUser").get());
+  await assertFails(viewerDb.collection("public_profiles").doc("suspendedUser").get());
+  await assertFails(viewerDb.collection("public_profiles").doc("bannedUser").get());
+  await assertFails(viewerDb.collection("public_profiles").doc("publicDisabledOnly").get());
+  await assertFails(viewerDb.collection("public_profiles").doc("nonExistentUser").get());
+
+  // Regular authenticated user: Discover query (allow list) remains evaluable
+  await assertSucceeds(
+    viewerDb.collection("public_profiles")
+      .where("accountStatus", "==", "active")
+      .where("profileCompleted", "==", true)
+      .get()
+  );
+
+  // Profile owners: retain get access to own doc for self-healing/cleanup
+  await assertSucceeds(deletedOwnerDb.collection("public_profiles").doc("deletedUser").get());
+  await assertSucceeds(suspendedOwnerDb.collection("public_profiles").doc("suspendedUser").get());
+  await assertSucceeds(bannedOwnerDb.collection("public_profiles").doc("bannedUser").get());
+
+  // Verified admins (custom claim, /admins allowlist, and active /users/{uid}.role == 'admin'): allowed
+  for (const adminDb of [claimAdminDb, roleAdminDb, allowlistAdminDb]) {
+    await assertSucceeds(adminDb.collection("public_profiles").doc("activeUser").get());
+    await assertSucceeds(adminDb.collection("public_profiles").doc("deletedUser").get());
+    await assertSucceeds(adminDb.collection("public_profiles").doc("suspendedUser").get());
+    await assertSucceeds(adminDb.collection("public_profiles").doc("bannedUser").get());
+    await assertSucceeds(adminDb.collection("public_profiles").doc("publicDisabledOnly").get());
+  }
+
+  // Suspended admin: loses admin privilege and is denied deleted/disabled profiles
+  await assertSucceeds(suspendedRoleAdminDb.collection("public_profiles").doc("activeUser").get());
+  await assertFails(suspendedRoleAdminDb.collection("public_profiles").doc("deletedUser").get());
+  await assertFails(suspendedRoleAdminDb.collection("public_profiles").doc("suspendedUser").get());
+  await assertFails(suspendedRoleAdminDb.collection("public_profiles").doc("bannedUser").get());
+});
+
+
 
 
 

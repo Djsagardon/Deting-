@@ -107,6 +107,17 @@ object BcoinPolicy {
         return cost >= 0L && balance >= cost
     }
 
+    /**
+     * Authoritative rule determining whether a user is exempt from spending Bcoins.
+     * ONLY an active account whose trusted Firestore user document has `role == "admin"`
+     * qualifies. Never use email addresses, local preferences, hardcoded UIDs, or UI flags.
+     */
+    fun isAdminBcoinExempt(role: String?, accountStatus: String?): Boolean {
+        val normalizedStatus = accountStatus?.trim()?.lowercase().orEmpty()
+        val isActive = normalizedStatus.isEmpty() || normalizedStatus == "active"
+        return isActive && role?.trim() == "admin"
+    }
+
     fun formatAmount(amount: Long): String = "$amount Bcoin"
 
     fun formatSignedAmount(amount: Long, isCredit: Boolean): String {

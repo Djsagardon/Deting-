@@ -989,8 +989,21 @@ service cloud.firestore {
         );
       }
 
-      // Authenticated users may read approved public profiles (phone numbers & private fields strictly excluded).
-      allow read: if isAuthenticated();
+      // Single-document reads enforce authoritative /users/{userId} existence and active status
+      // so deleted or admin-disabled accounts cannot be loaded from stale public_profiles docs
+      // (owners and verified admins retain access for self-healing and moderation).
+      allow get: if isAuthenticated() && (
+        isOwner(userId) ||
+        isAdmin() ||
+        (
+          exists(/databases/$(database)/documents/users/$(userId)) &&
+          get(/databases/$(database)/documents/users/$(userId)).data.get('accountStatus', 'active') in [null, '', 'active'] &&
+          resource.data.get('accountStatus', 'active') in [null, '', 'active']
+        )
+      );
+      // Collection queries stay statically evaluable; clients verify each returned candidate
+      // with an authoritative single-document Server GET before display or interaction.
+      allow list: if isAuthenticated();
 
       allow create: if isValidId(userId) &&
         isValidPublicProfile(incoming(), userId) &&

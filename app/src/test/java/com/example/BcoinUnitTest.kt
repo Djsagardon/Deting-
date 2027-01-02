@@ -166,4 +166,36 @@ class BcoinUnitTest {
         )
         assertTrue(repo.name.endsWith("BcoinRepository"))
     }
+
+    @Test
+    fun adminBcoinExemption_requiresActiveTrustedAdminRole() {
+        assertTrue(BcoinPolicy.isAdminBcoinExempt("admin", "active"))
+        assertTrue(BcoinPolicy.isAdminBcoinExempt(" admin ", "ACTIVE"))
+        assertTrue(BcoinPolicy.isAdminBcoinExempt("admin", null))
+        assertTrue(BcoinPolicy.isAdminBcoinExempt("admin", ""))
+
+        // Non-admin roles never receive exemption
+        assertFalse(BcoinPolicy.isAdminBcoinExempt("user", "active"))
+        assertFalse(BcoinPolicy.isAdminBcoinExempt("moderator", "active"))
+        assertFalse(BcoinPolicy.isAdminBcoinExempt("ADMIN", "active"))
+        assertFalse(BcoinPolicy.isAdminBcoinExempt(null, "active"))
+        assertFalse(BcoinPolicy.isAdminBcoinExempt("", "active"))
+
+        // Inactive/suspended/banned/disabled/deleted admin accounts lose exemption
+        assertFalse(BcoinPolicy.isAdminBcoinExempt("admin", "suspended"))
+        assertFalse(BcoinPolicy.isAdminBcoinExempt("admin", "banned"))
+        assertFalse(BcoinPolicy.isAdminBcoinExempt("admin", "disabled"))
+        assertFalse(BcoinPolicy.isAdminBcoinExempt("admin", "deleted"))
+        assertFalse(BcoinPolicy.isAdminBcoinExempt("admin", "inactive"))
+
+        // Regular user costs and deductions remain unchanged
+        val cfg = BcoinPolicy.activeConfig
+        assertTrue(cfg.matchRequestDeductionsEnabled)
+        assertTrue(cfg.messageDeductionsEnabled)
+        assertTrue(cfg.callDeductionsEnabled)
+        assertEquals(1L, cfg.matchRequestCost)
+        assertEquals(1L, cfg.messageCost)
+        assertEquals(3L, cfg.audioCallCostPerBlock)
+        assertEquals(5L, cfg.videoCallCostPerBlock)
+    }
 }
